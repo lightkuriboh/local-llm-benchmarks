@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/bench-core",
+    "crates/bench-telemetry",
 ]
 
 [workspace.package]

@@ -1,0 +1,65 @@
+//! P3 Windows telemetry backend (NVML + planned DXGI/PDH fallback).
+//! See docs/PLATFORM_WINDOWS.md for details.
+
+use crate::{GpuTelemetryBackend, NullGpuBackend};
+use bench_core::GpuSnapshot;
+use nvml_wrapper::enum_wrappers::device::{Clock, TemperatureSensor};
+use nvml_wrapper::Nvml;
+
+pub fn create_windows_gpu_backend() -> Box<dyn GpuTelemetryBackend> {
+    if let Ok(nvml) = Nvml::init() {
+        if nvml.device_count().unwrap_or(0) > 0 {
+            return Box::new(WinNvmlBackend { nvml });
+        }
+    }
+    Box::new(NullGpuBackend)
+}
+
+struct WinNvmlBackend {
+    nvml: Nvml,
+}
+
+unsafe impl Send for WinNvmlBackend {}
+unsafe impl Sync for WinNvmlBackend {}
+
+impl GpuTelemetryBackend for WinNvmlBackend {
+    fn backend_name(&self) -> &'static str {
+        "windows-nvml"
+    }
+
+    fn sample_gpus(&self) -> Vec<GpuSnapshot> {
+        let count = self.nvml.device_count().unwrap_or(0);
+        let mut out = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let Ok(dev) = self.nvml.device_by_index(i) else {
+                continue;
+            };
+            let name = dev.name().unwrap_or_else(|_| format!("NVIDIA GPU {}", i));
+            let mem = dev.memory_info().ok();
+            let util = dev.utilization_rates().ok();
+            out.push(GpuSnapshot {
+                index: i,
+                name,
+                vendor: "NVIDIA".to_string(),
+                vram_used_mib: mem
+                    .as_ref()
+                    .map(|m| (m.used as f64) / (1024.0 * 1024.0))
+                    .unwrap_or(0.0),
+                vram_total_mib: mem
+                    .as_ref()
+                    .map(|m| (m.total as f64) / (1024.0 * 1024.0))
+                    .unwrap_or(0.0),
+                gpu_util_pct: util.as_ref().map(|u| u.gpu as f32).unwrap_or(0.0),
+                mem_util_pct: util.as_ref().map(|u| u.memory as f32).unwrap_or(0.0),
+                power_watts: dev.power_usage().ok().map(|mw| (mw as f32) / 1000.0),
+                temp_celsius: dev
+                    .temperature(TemperatureSensor::Gpu)
+                    .ok()
+                    .map(|t| t as f32),
+                gpu_clock_mhz: dev.clock_info(Clock::Graphics).ok(),
+                mem_clock_mhz: dev.clock_info(Clock::Memory).ok(),
+            });
+        }
+        out
+    }
+}
