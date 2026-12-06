@@ -1,0 +1,676 @@
+use crate::models::{
+    BenchmarkRun, EngineKind, HardwareEnvironment, HarnessConfig, McpServerConfig, ModelTarget,
+    PromptSuite, TelemetrySample, TelemetrySummary, TrialMetrics, TrialResult, TrialStatus,
+};
+use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
+use rusqlite::{params, Connection};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+#[derive(Clone)]
+pub struct BenchmarkStore {
+    conn: Arc<Mutex<Connection>>,
+    db_path: PathBuf,
+}
+
+impl BenchmarkStore {
+    pub fn open(db_path: impl AsRef<Path>) -> Result<Self> {
+        let db_path = db_path.as_ref().to_path_buf();
+        if let Some(parent) = db_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(&db_path)
+            .with_context(|| format!("Failed to open SQLite DB at {}", db_path.display()))?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON;",
+        )?;
+
+        let store = Self {
+            conn: Arc::new(Mutex::new(conn)),
+            db_path,
+        };
+        store.migrate()?;
+        Ok(store)
+    }
+
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
+    }
+
+    fn migrate(&self) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS benchmark_runs (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                suite_name TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                finished_at TEXT,
+                status TEXT NOT NULL,
+                system_prompt_hash TEXT NOT NULL,
+                output_root_dir TEXT NOT NULL,
+                environment_json TEXT NOT NULL,
+                notes TEXT NOT NULL DEFAULT ''
+            );
+
+            CREATE TABLE IF NOT EXISTS trial_results (
+                id TEXT PRIMARY KEY,
+                run_id TEXT NOT NULL REFERENCES benchmark_runs(id) ON DELETE CASCADE,
+                engine TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                config_name TEXT NOT NULL,
+                harness_name TEXT NOT NULL,
+                prompt_id TEXT NOT NULL,
+                prompt_title TEXT NOT NULL,
+                iteration INTEGER NOT NULL,
+                is_warmup INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL,
+                error_message TEXT,
+                started_at TEXT NOT NULL,
+                finished_at TEXT NOT NULL,
+                metrics_json TEXT NOT NULL,
+                telemetry_json TEXT NOT NULL,
+                output_dir TEXT NOT NULL,
+                workspace_dir TEXT NOT NULL,
+                files_created_json TEXT NOT NULL,
+                output_bytes_written INTEGER NOT NULL DEFAULT 0,
+                response_preview TEXT NOT NULL DEFAULT '',
+                recipe_json TEXT NOT NULL DEFAULT '{}'
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_trials_run_id ON trial_results(run_id);
+            CREATE INDEX IF NOT EXISTS idx_trials_model ON trial_results(model_id, config_name);
+
+            CREATE TABLE IF NOT EXISTS telemetry_samples (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                trial_id TEXT NOT NULL REFERENCES trial_results(id) ON DELETE CASCADE,
+                elapsed_ms REAL NOT NULL,
+                sample_json TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_telemetry_trial ON telemetry_samples(trial_id);
+
+            CREATE TABLE IF NOT EXISTS saved_configs (
+                kind TEXT NOT NULL,
+                name TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (kind, name)
+            );
+            ",
+        )?;
+        Ok(())
+    }
+
+    pub fn insert_run(&self, run: &BenchmarkRun) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO benchmark_runs
+             (id, name, suite_name, created_at, finished_at, status, system_prompt_hash, output_root_dir, environment_json, notes)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                run.id,
+                run.name,
+                run.suite_name,
+                run.created_at.to_rfc3339(),
+                run.finished_at.map(|t| t.to_rfc3339()),
+                run.status,
+                run.system_prompt_hash,
+                run.output_root_dir.to_string_lossy().to_string(),
+                serde_json::to_string(&run.environment)?,
+                run.notes,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn finish_run(&self, run_id: &str, status: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE benchmark_runs SET finished_at = ?1, status = ?2 WHERE id = ?3",
+            params![Utc::now().to_rfc3339(), status, run_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn insert_trial(&self, trial: &TrialResult, samples: &[TelemetrySample]) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO trial_results
+             (id, run_id, engine, model_id, config_name, harness_name, prompt_id, prompt_title,
+              iteration, is_warmup, status, error_message, started_at, finished_at,
+              metrics_json, telemetry_json, output_dir, workspace_dir, files_created_json,
+              output_bytes_written, response_preview, recipe_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+            params![
+                trial.id,
+                trial.run_id,
+                trial.engine.as_str(),
+                trial.model_id,
+                trial.config_name,
+                trial.harness_name,
+                trial.prompt_id,
+                trial.prompt_title,
+                trial.iteration,
+                if trial.is_warmup { 1 } else { 0 },
+                serde_json::to_string(&trial.status)?,
+                trial.error_message,
+                trial.started_at.to_rfc3339(),
+                trial.finished_at.to_rfc3339(),
+                serde_json::to_string(&trial.metrics)?,
+                serde_json::to_string(&trial.telemetry)?,
+                trial.output_dir.to_string_lossy().to_string(),
+                trial.workspace_dir.to_string_lossy().to_string(),
+                serde_json::to_string(&trial.files_created)?,
+                trial.output_bytes_written as i64,
+                trial.response_preview,
+                trial.recipe_json,
+            ],
+        )?;
+
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO telemetry_samples (trial_id, elapsed_ms, sample_json) VALUES (?1, ?2, ?3)",
+            )?;
+            for sample in samples {
+                stmt.execute(params![
+                    trial.id,
+                    sample.elapsed_ms,
+                    serde_json::to_string(sample)?
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_runs(&self, limit: usize) -> Result<Vec<BenchmarkRun>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, suite_name, created_at, finished_at, status, system_prompt_hash,
+                    output_root_dir, environment_json, notes
+             FROM benchmark_runs
+             ORDER BY created_at DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |row| {
+            let created_s: String = row.get(3)?;
+            let finished_s: Option<String> = row.get(4)?;
+            let env_json: String = row.get(8)?;
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                created_s,
+                finished_s,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, String>(7)?,
+                env_json,
+                row.get::<_, String>(9)?,
+            ))
+        })?;
+
+        let mut runs = Vec::new();
+        for r in rows {
+            let (id, name, suite_name, created_s, finished_s, status, hash, out_dir, env_j, notes) =
+                r?;
+            let created_at = DateTime::parse_from_rfc3339(&created_s)
+                .map(|d| d.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now());
+            let finished_at = finished_s.and_then(|s| {
+                DateTime::parse_from_rfc3339(&s)
+                    .ok()
+                    .map(|d| d.with_timezone(&Utc))
+            });
+            let environment: HardwareEnvironment = serde_json::from_str(&env_j)?;
+            runs.push(BenchmarkRun {
+                id,
+                name,
+                suite_name,
+                created_at,
+                finished_at,
+                status,
+                system_prompt_hash: hash,
+                output_root_dir: PathBuf::from(out_dir),
+                environment,
+                notes,
+            });
+        }
+        Ok(runs)
+    }
+
+    pub fn get_trials_for_run(&self, run_id: &str) -> Result<Vec<TrialResult>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, run_id, engine, model_id, config_name, harness_name, prompt_id, prompt_title,
+                    iteration, is_warmup, status, error_message, started_at, finished_at,
+                    metrics_json, telemetry_json, output_dir, workspace_dir, files_created_json,
+                    output_bytes_written, response_preview, recipe_json
+             FROM trial_results
+             WHERE run_id = ?1
+             ORDER BY started_at ASC",
+        )?;
+        let rows = stmt.query_map(params![run_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, u32>(8)?,
+                row.get::<_, i32>(9)?,
+                row.get::<_, String>(10)?,
+                row.get::<_, Option<String>>(11)?,
+                row.get::<_, String>(12)?,
+                row.get::<_, String>(13)?,
+                row.get::<_, String>(14)?,
+                row.get::<_, String>(15)?,
+                row.get::<_, String>(16)?,
+                row.get::<_, String>(17)?,
+                row.get::<_, String>(18)?,
+                row.get::<_, i64>(19)?,
+                row.get::<_, String>(20)?,
+                row.get::<_, String>(21)?,
+            ))
+        })?;
+
+        let mut results = Vec::new();
+        for r in rows {
+            let (
+                id,
+                run_id,
+                engine_s,
+                model_id,
+                config_name,
+                harness_name,
+                prompt_id,
+                prompt_title,
+                iteration,
+                is_warmup,
+                status_s,
+                error_message,
+                started_s,
+                finished_s,
+                metrics_j,
+                telemetry_j,
+                output_dir,
+                workspace_dir,
+                files_j,
+                output_bytes,
+                response_preview,
+                recipe_json,
+            ) = r?;
+
+            let engine = match engine_s.as_str() {
+                "ollama" => EngineKind::Ollama,
+                "llamacpp" => EngineKind::LlamaCpp,
+                "vllm" => EngineKind::Vllm,
+                "mlx" => EngineKind::Mlx,
+                _ => EngineKind::Ollama,
+            };
+            let status: TrialStatus =
+                serde_json::from_str(&status_s).unwrap_or(TrialStatus::Failed);
+            let metrics: TrialMetrics = serde_json::from_str(&metrics_j)?;
+            let telemetry: TelemetrySummary = serde_json::from_str(&telemetry_j)?;
+            let files_created: Vec<String> = serde_json::from_str(&files_j).unwrap_or_default();
+            let started_at = DateTime::parse_from_rfc3339(&started_s)
+                .map(|d| d.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now());
+            let finished_at = DateTime::parse_from_rfc3339(&finished_s)
+                .map(|d| d.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now());
+
+            results.push(TrialResult {
+                id,
+                run_id,
+                engine,
+                model_id,
+                config_name,
+                harness_name,
+                prompt_id,
+                prompt_title,
+                iteration,
+                is_warmup: is_warmup != 0,
+                status,
+                error_message,
+                started_at,
+                finished_at,
+                metrics,
+                telemetry,
+                output_dir: PathBuf::from(output_dir),
+                workspace_dir: PathBuf::from(workspace_dir),
+                files_created,
+                output_bytes_written: output_bytes.max(0) as u64,
+                response_preview,
+                recipe_json,
+            });
+        }
+        Ok(results)
+    }
+
+    pub fn get_trial_by_id(&self, trial_id: &str) -> Result<Option<TrialResult>> {
+        let conn = self.conn.lock().unwrap();
+        let run_id: Option<String> = conn
+            .query_row(
+                "SELECT run_id FROM trial_results WHERE id = ?1",
+                params![trial_id],
+                |r| r.get(0),
+            )
+            .ok();
+        drop(conn);
+        if let Some(rid) = run_id {
+            let trials = self.get_trials_for_run(&rid)?;
+            return Ok(trials.into_iter().find(|t| t.id == trial_id));
+        }
+        Ok(None)
+    }
+
+    pub fn get_telemetry_samples(&self, trial_id: &str) -> Result<Vec<TelemetrySample>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT sample_json FROM telemetry_samples WHERE trial_id = ?1 ORDER BY elapsed_ms ASC",
+        )?;
+        let rows = stmt.query_map(params![trial_id], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            let json = r?;
+            if let Ok(sample) = serde_json::from_str::<TelemetrySample>(&json) {
+                out.push(sample);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn delete_run(&self, run_id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM benchmark_runs WHERE id = ?1", params![run_id])?;
+        Ok(())
+    }
+
+    // --- Saved user configs (recipes, harnesses, prompt suites, MCP servers) ---
+
+    pub fn save_config<T: serde::Serialize>(&self, kind: &str, name: &str, value: &T) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO saved_configs (kind, name, payload_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(kind, name) DO UPDATE SET payload_json = excluded.payload_json, updated_at = excluded.updated_at",
+            params![kind, name, serde_json::to_string(value)?, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_configs<T: serde::de::DeserializeOwned>(&self, kind: &str) -> Result<Vec<T>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT payload_json FROM saved_configs WHERE kind = ?1 ORDER BY name ASC",
+        )?;
+        let rows = stmt.query_map(params![kind], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            if let Ok(item) = serde_json::from_str::<T>(&r?) {
+                out.push(item);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn delete_config(&self, kind: &str, name: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM saved_configs WHERE kind = ?1 AND name = ?2",
+            params![kind, name],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_saved_targets(&self) -> Result<Vec<ModelTarget>> {
+        self.load_configs("model_target")
+    }
+
+    pub fn load_saved_harnesses(&self) -> Result<Vec<HarnessConfig>> {
+        self.load_configs("harness")
+    }
+
+    pub fn load_saved_suites(&self) -> Result<Vec<PromptSuite>> {
+        self.load_configs("prompt_suite")
+    }
+
+    pub fn load_saved_mcp_servers(&self) -> Result<Vec<McpServerConfig>> {
+        self.load_configs("mcp_server")
+    }
+
+    /// Export all trials for a run into a flat CSV file for spreadsheets/pandas analysis.
+    pub fn export_run_csv(&self, run_id: &str, path: impl AsRef<Path>) -> Result<()> {
+        let trials = self.get_trials_for_run(run_id)?;
+        let mut wtr = csv::Writer::from_path(path)?;
+        wtr.write_record([
+            "trial_id",
+            "run_id",
+            "engine",
+            "model_id",
+            "config_name",
+            "harness_name",
+            "prompt_id",
+            "iteration",
+            "is_warmup",
+            "status",
+            "decode_tps",
+            "prefill_tps",
+            "gross_prefill_tps",
+            "e2e_tps",
+            "ttft_ms",
+            "load_ms",
+            "prefill_ms",
+            "decode_ms",
+            "e2e_ms",
+            "tpot_ms",
+            "itl_p50_ms",
+            "itl_p95_ms",
+            "itl_p99_ms",
+            "prompt_tokens",
+            "cached_prompt_tokens",
+            "completion_tokens",
+            "token_source",
+            "llm_turns",
+            "peak_vram_mib",
+            "vram_delta_mib",
+            "cpu_mean_pct",
+            "energy_joules",
+            "tokens_per_joule",
+            "tokens_per_watt",
+            "files_created",
+            "output_dir",
+        ])?;
+
+        for t in trials {
+            wtr.write_record(&[
+                t.id,
+                t.run_id,
+                t.engine.as_str().to_string(),
+                t.model_id,
+                t.config_name,
+                t.harness_name,
+                t.prompt_id,
+                t.iteration.to_string(),
+                t.is_warmup.to_string(),
+                format!("{:?}", t.status),
+                format!("{:.2}", t.metrics.decode_tps),
+                format!("{:.2}", t.metrics.prefill_tps),
+                format!("{:.2}", t.metrics.gross_prefill_tps),
+                format!("{:.2}", t.metrics.e2e_tps),
+                format!("{:.2}", t.metrics.ttft_ms),
+                format!("{:.2}", t.metrics.load_duration_ms),
+                format!("{:.2}", t.metrics.prefill_duration_ms),
+                format!("{:.2}", t.metrics.decode_duration_ms),
+                format!("{:.2}", t.metrics.e2e_duration_ms),
+                format!("{:.2}", t.metrics.tpot_ms),
+                format!("{:.2}", t.metrics.itl_p50_ms),
+                format!("{:.2}", t.metrics.itl_p95_ms),
+                format!("{:.2}", t.metrics.itl_p99_ms),
+                t.metrics.prompt_tokens.to_string(),
+                t.metrics.cached_prompt_tokens.to_string(),
+                t.metrics.completion_tokens.to_string(),
+                format!("{:?}", t.metrics.token_count_source),
+                t.metrics.llm_turns.to_string(),
+                format!("{:.1}", t.telemetry.total_vram_peak_mib),
+                format!("{:.1}", t.telemetry.total_vram_delta_mib),
+                format!("{:.1}", t.telemetry.cpu_util_mean_pct),
+                t.telemetry
+                    .total_energy_joules
+                    .map(|v| format!("{:.2}", v))
+                    .unwrap_or_default(),
+                t.metrics
+                    .tokens_per_joule
+                    .map(|v| format!("{:.3}", v))
+                    .unwrap_or_default(),
+                t.metrics
+                    .tokens_per_watt
+                    .map(|v| format!("{:.3}", v))
+                    .unwrap_or_default(),
+                t.files_created.len().to_string(),
+                t.output_dir.to_string_lossy().to_string(),
+            ])?;
+        }
+        wtr.flush()?;
+        Ok(())
+    }
+
+    pub fn export_run_json(&self, run_id: &str, path: impl AsRef<Path>) -> Result<()> {
+        let runs = self.list_runs(500)?;
+        let run = runs.into_iter().find(|r| r.id == run_id);
+        let trials = self.get_trials_for_run(run_id)?;
+        let aggregated = crate::metrics::aggregate_trials(&trials);
+        let payload = serde_json::json!({
+            "run": run,
+            "aggregated": aggregated,
+            "trials": trials,
+        });
+        std::fs::write(path, serde_json::to_string_pretty(&payload)?)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{GpuSnapshot, TelemetrySample};
+
+    #[test]
+    fn test_sqlite_store_roundtrip_and_export() {
+        let tmp = std::env::temp_dir().join(format!("llm_bench_db_{}", uuid::Uuid::new_v4()));
+        let store = BenchmarkStore::open(tmp.join("test.db")).unwrap();
+
+        let run = BenchmarkRun {
+            id: "run_test_1".into(),
+            name: "Unit Test Run".into(),
+            suite_name: "Suite".into(),
+            created_at: Utc::now(),
+            finished_at: None,
+            status: "running".into(),
+            system_prompt_hash: "abc123".into(),
+            output_root_dir: tmp.join("runs/run_test_1"),
+            environment: HardwareEnvironment {
+                os_name: "Linux".into(),
+                os_version: "Ubuntu 24.04".into(),
+                kernel_version: "7.0".into(),
+                arch: "x86_64".into(),
+                cpu_brand: "Test CPU".into(),
+                cpu_cores_logical: 8,
+                ram_total_mib: 32768.0,
+                gpus: Vec::new(),
+                telemetry_backend: "test".into(),
+            },
+            notes: "test".into(),
+        };
+        store.insert_run(&run).unwrap();
+
+        let trial = TrialResult {
+            id: "trial_1".into(),
+            run_id: "run_test_1".into(),
+            engine: EngineKind::Ollama,
+            model_id: "qwen2.5-coder:0.5b-q8".into(),
+            config_name: "default".into(),
+            harness_name: "direct".into(),
+            prompt_id: "p1".into(),
+            prompt_title: "Prompt 1".into(),
+            iteration: 1,
+            is_warmup: false,
+            status: TrialStatus::Succeeded,
+            error_message: None,
+            started_at: Utc::now(),
+            finished_at: Utc::now(),
+            metrics: TrialMetrics {
+                decode_tps: 300.0,
+                prefill_tps: 5000.0,
+                ttft_ms: 42.0,
+                prompt_tokens: 100,
+                completion_tokens: 150,
+                decode_duration_ms: 500.0,
+                prefill_duration_ms: 20.0,
+                e2e_duration_ms: 550.0,
+                ..Default::default()
+            },
+            telemetry: TelemetrySummary::default(),
+            output_dir: tmp.join("runs/run_test_1/t1"),
+            workspace_dir: tmp.join("runs/run_test_1/t1/workspace"),
+            files_created: vec!["main.rs".into()],
+            output_bytes_written: 128,
+            response_preview: "ok".into(),
+            recipe_json: "{}".into(),
+        };
+        let samples = vec![TelemetrySample {
+            timestamp_ms: 1000,
+            elapsed_ms: 0.0,
+            cpu_util_pct: 12.0,
+            ram_used_mib: 8192.0,
+            ram_total_mib: 32768.0,
+            swap_used_mib: 0.0,
+            gpus: vec![GpuSnapshot {
+                index: 0,
+                name: "RTX 3090".into(),
+                vendor: "NVIDIA".into(),
+                vram_used_mib: 2048.0,
+                vram_total_mib: 24576.0,
+                gpu_util_pct: 80.0,
+                mem_util_pct: 70.0,
+                power_watts: Some(180.0),
+                temp_celsius: Some(61.0),
+                gpu_clock_mhz: Some(1800),
+                mem_clock_mhz: Some(9500),
+            }],
+        }];
+        store.insert_trial(&trial, &samples).unwrap();
+        store.finish_run("run_test_1", "completed").unwrap();
+
+        let runs = store.list_runs(10).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].status, "completed");
+
+        let loaded_trials = store.get_trials_for_run("run_test_1").unwrap();
+        assert_eq!(loaded_trials.len(), 1);
+        assert_eq!(loaded_trials[0].files_created, vec!["main.rs".to_string()]);
+
+        let loaded_samples = store.get_telemetry_samples("trial_1").unwrap();
+        assert_eq!(loaded_samples.len(), 1);
+
+        let csv_path = tmp.join("out.csv");
+        let json_path = tmp.join("out.json");
+        store.export_run_csv("run_test_1", &csv_path).unwrap();
+        store.export_run_json("run_test_1", &json_path).unwrap();
+        assert!(std::fs::read_to_string(&csv_path).unwrap().contains("qwen2.5-coder:0.5b-q8"));
+        assert!(std::fs::read_to_string(&json_path).unwrap().contains("weighted_decode_tps"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
+
