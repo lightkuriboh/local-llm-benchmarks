@@ -4,6 +4,8 @@ members = [
     "crates/bench-core",
     "crates/bench-telemetry",
     "crates/bench-engines",
+    "crates/bench-proxy",
+    "crates/bench-harness",
 ]
 
 [workspace.package]
