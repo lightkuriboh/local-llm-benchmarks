@@ -8,6 +8,7 @@ members = [
     "crates/bench-harness",
     "crates/bench-mcp",
     "crates/bench-runner",
+    "crates/bench-app",
 ]
 
 [workspace.package]

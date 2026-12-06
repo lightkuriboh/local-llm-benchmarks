@@ -1,0 +1,562 @@
+mod presets;
+mod ui;
+
+use anyhow::{anyhow, Result};
+use bench_core::{
+    aggregate_trials, default_data_dir, BenchmarkPlan, BenchmarkStore, EngineRecipe,
+    HarnessConfig, LlamaCppRecipe, ModelTarget, PromptItem, PromptSuite, SamplingParams,
+    DEFAULT_SYSTEM_PROMPT,
+};
+use bench_engines::llamacpp::find_llama_server_binary;
+use bench_engines::ollama::discover_ollama_models;
+use bench_harness::{default_harness_presets, detect_harness_availability, discover_zed_external_agents};
+use bench_mcp::run_stdio_mcp_server;
+use bench_runner::{BenchmarkRunner, RunnerEvent, RunnerMcpBackend};
+use bench_telemetry::HardwareMonitor;
+use clap::{Parser, Subcommand};
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use tokio::sync::mpsc;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "llm-bench",
+    version,
+    about = "Cross-platform Rust Desktop & CLI Benchmark Suite for Local LLMs (Ollama, llama.cpp, vLLM, MLX) + Agentic Harnesses + MCP"
+)]
+struct Cli {
+    /// Custom data directory (defaults to XDG data dir / LLM_BENCH_DATA_DIR)
+    #[arg(long, global = true)]
+    data_dir: Option<PathBuf>,
+
+    /// Ollama server base URL
+    #[arg(long, global = true, default_value = "http://127.0.0.1:11434")]
+    ollama_url: String,
+
+    #[command(subcommand)]
+    command: Option<Commands>,
+}
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// Launch the native desktop GUI (default when no subcommand is given)
+    Gui,
+    /// Discover local Ollama models, GGUF blobs, llama-server, and harnesses
+    Models,
+    /// Display live multi-GPU and host CPU/RAM/Swap hardware telemetry
+    Hw,
+    /// Run a sequential benchmark suite from the CLI
+    Run {
+        #[arg(long, default_value = "cli-benchmark")]
+        name: String,
+        /// Engine: ollama | llamacpp | vllm | mlx
+        #[arg(long, default_value = "ollama")]
+        engine: String,
+        /// Model IDs (repeatable). For llamacpp, pass a .gguf path or ollama://<tag>
+        #[arg(long = "model", required = true)]
+        models: Vec<String>,
+        /// Inline prompt(s) (repeatable). Uses built-in trial suite if omitted and --prompts-file unset.
+        #[arg(long = "prompt")]
+        prompts: Vec<String>,
+        /// Optional TOML PromptSuite file
+        #[arg(long)]
+        prompts_file: Option<PathBuf>,
+        /// Harness name(s): direct, opencode, zed-acp, zed-workspace, aider, kilo, cline, goose...
+        #[arg(long = "harness", default_value = "direct")]
+        harnesses: Vec<String>,
+        /// Optional custom system prompt template
+        #[arg(long)]
+        system_prompt: Option<String>,
+        /// Recipe config name label
+        #[arg(long, default_value = "default")]
+        config_name: String,
+        #[arg(long, default_value_t = 256)]
+        max_tokens: u32,
+        #[arg(long, default_value_t = 0.0)]
+        temperature: f32,
+        #[arg(long, default_value_t = 1)]
+        iterations: u32,
+        #[arg(long, default_value_t = 0)]
+        warmup: u32,
+        #[arg(long, default_value_t = 500)]
+        cooldown_ms: u64,
+        /// llama.cpp specific flags
+        #[arg(long, default_value_t = 99)]
+        llama_ngl: i32,
+        #[arg(long, default_value_t = 4096)]
+        llama_ctx: u32,
+        #[arg(long, default_value = "on")]
+        llama_fa: String,
+        #[arg(long)]
+        llama_ctk: Option<String>,
+        #[arg(long)]
+        llama_ctv: Option<String>,
+        #[arg(long)]
+        llama_tensor_split: Option<String>,
+        /// Export results to CSV / JSON after completion
+        #[arg(long)]
+        export_csv: Option<PathBuf>,
+        #[arg(long)]
+        export_json: Option<PathBuf>,
+    },
+    /// List stored benchmark runs in SQLite
+    Runs {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Inspect detailed metrics and output paths for a stored run
+    Show {
+        run_id: String,
+    },
+    /// Export a stored benchmark run to CSV and/or JSON
+    Export {
+        run_id: String,
+        #[arg(long)]
+        csv: Option<PathBuf>,
+        #[arg(long)]
+        json: Option<PathBuf>,
+    },
+    /// Run built-in MCP (Model Context Protocol) JSON-RPC 2.0 server over stdio
+    McpServe,
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+
+    // IMPORTANT: For MCP stdio server, logs MUST go to stderr so stdout stays pure JSON-RPC 2.0!
+    let is_mcp = matches!(cli.command, Some(Commands::McpServe));
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+                if is_mcp {
+                    "warn".into()
+                } else {
+                    "info,wgpu=warn,eframe=warn".into()
+                }
+            }),
+        )
+        .init();
+
+    let data_dir = cli.data_dir.unwrap_or_else(default_data_dir);
+    std::fs::create_dir_all(&data_dir)?;
+    let store = BenchmarkStore::open(data_dir.join("benchmarks.db"))?;
+    let monitor = Arc::new(HardwareMonitor::new());
+
+    match cli.command.unwrap_or(Commands::Gui) {
+        Commands::Gui => {
+            let rt = Arc::new(tokio::runtime::Runtime::new()?);
+            ui::launch_gui(rt, store, monitor, data_dir, cli.ollama_url)
+        }
+        other => {
+            let rt = tokio::runtime::Runtime::new()?;
+            rt.block_on(run_cli_command(other, store, monitor, data_dir, cli.ollama_url))
+        }
+    }
+}
+
+async fn run_cli_command(
+    cmd: Commands,
+    store: BenchmarkStore,
+    monitor: Arc<HardwareMonitor>,
+    data_dir: PathBuf,
+    ollama_url: String,
+) -> Result<()> {
+    match cmd {
+        Commands::Gui => unreachable!(),
+        Commands::Models => {
+            println!("=== Local Inference Environment ===");
+            println!(
+                "llama-server: {}",
+                find_llama_server_binary(None)
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "not found".to_string())
+            );
+            println!("Ollama URL:   {}", ollama_url);
+            match discover_ollama_models(&ollama_url).await {
+                Ok(models) => {
+                    println!("\nDiscovered {} Ollama models:", models.len());
+                    println!(
+                        "{:<36} {:>9} {:<10} {:<10} {}",
+                        "MODEL", "SIZE", "PARAMS", "QUANT", "GGUF BLOB"
+                    );
+                    for m in models {
+                        let gb = (m.size_bytes as f64) / 1e9;
+                        println!(
+                            "{:<36} {:>7.2}GB {:<10} {:<10} {}",
+                            m.model_id,
+                            gb,
+                            m.parameter_size.as_deref().unwrap_or("-"),
+                            m.quantization.as_deref().unwrap_or("-"),
+                            m.gguf_path
+                                .as_ref()
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_else(|| "-".into())
+                        );
+                    }
+                }
+                Err(e) => println!("Ollama discovery failed: {}", e),
+            }
+
+            println!("\n=== Configured Harnesses ===");
+            let presets = default_harness_presets();
+            for h in detect_harness_availability(&presets) {
+                println!(
+                    "  [{:<2}] {:<15} {:<10} {}",
+                    h.priority,
+                    h.name,
+                    if h.available { "READY" } else { "missing" },
+                    h.detected_path
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default()
+                );
+            }
+            let zed_agents = discover_zed_external_agents();
+            if !zed_agents.is_empty() {
+                println!("Zed External ACP Agents: {}", zed_agents.join(", "));
+            }
+        }
+        Commands::Hw => {
+            let env = monitor.environment_snapshot();
+            let sample = monitor.sample(0.0);
+            println!("=== Hardware Telemetry ({}) ===", env.telemetry_backend);
+            println!(
+                "OS:   {} {} ({})",
+                env.os_name, env.os_version, env.arch
+            );
+            println!(
+                "CPU:  {} ({} logical cores) | Util: {:.1}%",
+                env.cpu_brand, env.cpu_cores_logical, sample.cpu_util_pct
+            );
+            println!(
+                "RAM:  {:.0} / {:.0} MiB | Swap: {:.0} MiB",
+                sample.ram_used_mib, sample.ram_total_mib, sample.swap_used_mib
+            );
+            for g in &sample.gpus {
+                println!(
+                    "GPU {}: {} | VRAM {:.0}/{:.0} MiB | GPU {:.0}% | MEM {:.0}% | Power {} | Temp {} | Clk {}",
+                    g.index,
+                    g.name,
+                    g.vram_used_mib,
+                    g.vram_total_mib,
+                    g.gpu_util_pct,
+                    g.mem_util_pct,
+                    g.power_watts
+                        .map(|w| format!("{:.1}W", w))
+                        .unwrap_or_else(|| "-".into()),
+                    g.temp_celsius
+                        .map(|t| format!("{:.0}C", t))
+                        .unwrap_or_else(|| "-".into()),
+                    g.gpu_clock_mhz
+                        .map(|c| format!("{}MHz", c))
+                        .unwrap_or_else(|| "-".into()),
+                );
+            }
+        }
+        Commands::Run {
+            name,
+            engine,
+            models,
+            prompts,
+            prompts_file,
+            harnesses,
+            system_prompt,
+            config_name,
+            max_tokens,
+            temperature,
+            iterations,
+            warmup,
+            cooldown_ms,
+            llama_ngl,
+            llama_ctx,
+            llama_fa,
+            llama_ctk,
+            llama_ctv,
+            llama_tensor_split,
+            export_csv,
+            export_json,
+        } => {
+            let mut suite = if let Some(pf) = prompts_file {
+                let raw = std::fs::read_to_string(&pf)?;
+                toml::from_str::<PromptSuite>(&raw)?
+            } else if prompts.is_empty() {
+                presets::builtin_trial_prompt_suite()
+            } else {
+                PromptSuite {
+                    id: "cli-prompts".into(),
+                    name: "CLI Prompt List".into(),
+                    description: "Prompts supplied via CLI flags".into(),
+                    system_prompt_template: DEFAULT_SYSTEM_PROMPT.into(),
+                    skill_files: Vec::new(),
+                    prompts: prompts
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, p)| PromptItem {
+                            id: format!("prompt_{}", i + 1),
+                            title: format!("Prompt {}", i + 1),
+                            category: "cli".into(),
+                            prompt: p,
+                            system_prompt_override: None,
+                            seed_dir: None,
+                            max_tokens_override: None,
+                        })
+                        .collect(),
+                }
+            };
+            if let Some(sp) = system_prompt {
+                suite.system_prompt_template = sp;
+            }
+
+            let sampling = SamplingParams {
+                temperature,
+                max_tokens,
+                ..Default::default()
+            };
+
+            let mut targets = Vec::new();
+            for m in models {
+                let mut t = match engine.to_ascii_lowercase().as_str() {
+                    "ollama" => {
+                        let mut t = ModelTarget::ollama(&m, &config_name);
+                        if let EngineRecipe::Ollama(ref mut r) = t.recipe {
+                            r.base_url = ollama_url.clone();
+                        }
+                        t
+                    }
+                    "llamacpp" | "llama.cpp" => {
+                        let mut recipe = LlamaCppRecipe::default();
+                        recipe.model_source = if m.ends_with(".gguf") || m.starts_with('/') {
+                            m.clone()
+                        } else if m.starts_with("ollama://") {
+                            m.clone()
+                        } else {
+                            format!("ollama://{}", m)
+                        };
+                        recipe.n_gpu_layers = llama_ngl;
+                        recipe.ctx_size = llama_ctx;
+                        recipe.flash_attn = llama_fa.clone();
+                        if llama_ctk.is_some() {
+                            recipe.cache_type_k = llama_ctk.clone();
+                        }
+                        if llama_ctv.is_some() {
+                            recipe.cache_type_v = llama_ctv.clone();
+                        }
+                        recipe.tensor_split = llama_tensor_split.clone();
+                        ModelTarget::llamacpp(&m, &config_name, recipe)
+                    }
+                    "vllm" => {
+                        let mut recipe = bench_core::VllmRecipe::default();
+                        recipe.model = m.clone();
+                        ModelTarget {
+                            id: format!("vllm:{}:{}", m, config_name),
+                            config_name: config_name.clone(),
+                            model_id: m,
+                            recipe: EngineRecipe::Vllm(recipe),
+                            sampling: sampling.clone(),
+                        }
+                    }
+                    "mlx" => {
+                        let mut recipe = bench_core::MlxRecipe::default();
+                        recipe.model = m.clone();
+                        ModelTarget {
+                            id: format!("mlx:{}:{}", m, config_name),
+                            config_name: config_name.clone(),
+                            model_id: m,
+                            recipe: EngineRecipe::Mlx(recipe),
+                            sampling: sampling.clone(),
+                        }
+                    }
+                    other => return Err(anyhow!("Unknown engine '{}'", other)),
+                };
+                t.sampling = sampling.clone();
+                targets.push(t);
+            }
+
+            let all_presets = default_harness_presets();
+            let chosen_harnesses: Vec<HarnessConfig> = harnesses
+                .iter()
+                .map(|hname| {
+                    all_presets
+                        .iter()
+                        .find(|p| p.name.eq_ignore_ascii_case(hname))
+                        .cloned()
+                        .unwrap_or_else(HarnessConfig::direct)
+                })
+                .collect();
+
+            let plan = BenchmarkPlan {
+                run_name: name,
+                suite,
+                targets,
+                harnesses: chosen_harnesses,
+                mcp_servers: Vec::new(),
+                iterations,
+                warmup_runs: warmup,
+                cooldown_ms,
+                telemetry_interval_ms: 250,
+                notes: "CLI execution".into(),
+            };
+
+            let runner = BenchmarkRunner::new(store.clone(), monitor, data_dir);
+            let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+            let printer = tokio::spawn(async move {
+                while let Some(ev) = ev_rx.recv().await {
+                    match ev {
+                        RunnerEvent::RunStarted {
+                            run_id,
+                            total_steps,
+                        } => {
+                            println!("Started run {} ({} steps)", run_id, total_steps);
+                        }
+                        RunnerEvent::Status { message } => println!("  [status] {}", message),
+                        RunnerEvent::TrialStarted {
+                            step_index,
+                            total_steps,
+                            model_id,
+                            config_name,
+                            harness_name,
+                            prompt_title,
+                            is_warmup,
+                        } => {
+                            println!(
+                                "  [{}/{}] {} ({}) via {} -> {}{}",
+                                step_index,
+                                total_steps,
+                                model_id,
+                                config_name,
+                                harness_name,
+                                prompt_title,
+                                if is_warmup { " [WARMUP]" } else { "" }
+                            );
+                        }
+                        RunnerEvent::TrialCompleted { trial } => {
+                            println!(
+                                "      -> {:?} | decode: {:.1} tok/s | prefill: {:.1} tok/s | TTFT: {:.0} ms | ITL p95: {:.1} ms | tokens: {}+{} | VRAM peak: {:.0} MiB | E: {}",
+                                trial.status,
+                                trial.metrics.decode_tps,
+                                trial.metrics.prefill_tps,
+                                trial.metrics.ttft_ms,
+                                trial.metrics.itl_p95_ms,
+                                trial.metrics.prompt_tokens,
+                                trial.metrics.completion_tokens,
+                                trial.telemetry.total_vram_peak_mib,
+                                trial.telemetry.total_energy_joules.map(|j| format!("{:.1}J ({:.2} tok/J)", j, trial.metrics.tokens_per_joule.unwrap_or(0.0))).unwrap_or_else(|| "-".into()),
+                            );
+                            if let Some(err) = &trial.error_message {
+                                println!("      !! ERROR: {}", err);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            });
+
+            let report = runner
+                .execute_plan(&plan, Arc::new(AtomicBool::new(false)), Some(ev_tx))
+                .await?;
+            let _ = printer.await;
+
+            println!("\n=== Aggregated Results (Run {}) ===", report.run.id);
+            println!(
+                "{:<10} {:<26} {:<14} {:<10} {:>10} {:>11} {:>9} {:>10} {:>8}",
+                "ENGINE", "MODEL", "CONFIG", "HARNESS", "DEC tok/s", "PRE tok/s", "TTFT ms", "VRAM MiB", "tok/J"
+            );
+            for a in &report.aggregated {
+                println!(
+                    "{:<10} {:<26} {:<14} {:<10} {:>10.1} {:>11.1} {:>9.0} {:>10.0} {:>8}",
+                    a.engine.as_str(),
+                    a.model_id,
+                    a.config_name,
+                    a.harness_name,
+                    a.weighted_decode_tps,
+                    a.weighted_prefill_tps,
+                    a.mean_ttft_ms,
+                    a.peak_vram_mib,
+                    a.agg_tokens_per_joule
+                        .map(|v| format!("{:.2}", v))
+                        .unwrap_or_else(|| "-".into()),
+                );
+            }
+            println!("Output root: {}", report.run.output_root_dir.display());
+            println!("Database:    {}", store.db_path().display());
+
+            if let Some(csv_p) = export_csv {
+                store.export_run_csv(&report.run.id, &csv_p)?;
+                println!("Exported CSV: {}", csv_p.display());
+            }
+            if let Some(json_p) = export_json {
+                store.export_run_json(&report.run.id, &json_p)?;
+                println!("Exported JSON: {}", json_p.display());
+            }
+        }
+        Commands::Runs { limit } => {
+            let runs = store.list_runs(limit)?;
+            println!(
+                "{:<24} {:<24} {:<12} {:<22} {}",
+                "RUN ID", "NAME", "STATUS", "CREATED", "OUTPUT DIR"
+            );
+            for r in runs {
+                println!(
+                    "{:<24} {:<24} {:<12} {:<22} {}",
+                    r.id,
+                    r.name,
+                    r.status,
+                    r.created_at.format("%Y-%m-%d %H:%M:%S"),
+                    r.output_root_dir.display()
+                );
+            }
+        }
+        Commands::Show { run_id } => {
+            let trials = store.get_trials_for_run(&run_id)?;
+            let agg = aggregate_trials(&trials);
+            println!("=== Aggregated Leaderboard ({}) ===", run_id);
+            for a in &agg {
+                println!(
+                    "  {} | {} ({}) via {} | weighted decode {:.1} tok/s | weighted prefill {:.1} tok/s | TTFT {:.0} ms | VRAM {:.0} MiB | tok/J {:?} | {}/{} ok",
+                    a.engine,
+                    a.model_id,
+                    a.config_name,
+                    a.harness_name,
+                    a.weighted_decode_tps,
+                    a.weighted_prefill_tps,
+                    a.mean_ttft_ms,
+                    a.peak_vram_mib,
+                    a.agg_tokens_per_joule,
+                    a.trials_succeeded,
+                    a.trials_attempted
+                );
+            }
+            println!("\n=== Trials ({}) ===", trials.len());
+            for t in &trials {
+                println!(
+                    "  {} | {} | {} | {:?} | dec {:.1} | pre {:.1} | ttft {:.0}ms | dir: {}",
+                    t.model_id,
+                    t.config_name,
+                    t.prompt_id,
+                    t.status,
+                    t.metrics.decode_tps,
+                    t.metrics.prefill_tps,
+                    t.metrics.ttft_ms,
+                    t.output_dir.display()
+                );
+            }
+        }
+        Commands::Export { run_id, csv, json } => {
+            if let Some(p) = csv {
+                store.export_run_csv(&run_id, &p)?;
+                println!("Exported CSV to {}", p.display());
+            }
+            if let Some(p) = json {
+                store.export_run_json(&run_id, &p)?;
+                println!("Exported JSON to {}", p.display());
+            }
+        }
+        Commands::McpServe => {
+            let runner = Arc::new(BenchmarkRunner::new(store, monitor, data_dir));
+            let backend = Arc::new(RunnerMcpBackend::new(runner, ollama_url));
+            run_stdio_mcp_server(backend).await?;
+        }
+    }
+    Ok(())
+}
