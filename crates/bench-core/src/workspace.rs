@@ -288,5 +288,67 @@ mod tests {
 
         let _ = fs::remove_dir_all(&tmp_root);
     }
+
+    #[test]
+    fn test_slugify_seed_copy_skill_file_and_data_dir() {
+        assert_eq!(slugify("Qwen2.5-Coder:0.5b/Q8_0!!", 20), "qwen2-5-coder-0-5b-q");
+        assert_eq!(slugify("---hello___world---", 40), "hello-world");
+        assert!(!default_data_dir().as_os_str().is_empty());
+
+        let tmp = std::env::temp_dir().join(format!("llm_bench_seed_{}", uuid::Uuid::new_v4()));
+        let seed = tmp.join("seed");
+        fs::create_dir_all(seed.join("sub")).unwrap();
+        fs::write(seed.join("sub/existing.txt"), "v1").unwrap();
+
+        let skill = tmp.join("rust_skill.md");
+        fs::write(&skill, "Use idiomatic Rust.").unwrap();
+
+        let (out_dir, ws_dir, before) = prepare_trial_workspace(
+            &tmp.join("runs"),
+            "run2",
+            "llamacpp",
+            "model",
+            "cfg",
+            "direct",
+            1,
+            "task",
+            2,
+            Some(&seed),
+        )
+        .unwrap();
+        assert!(out_dir.to_string_lossy().contains("iter2"));
+        assert!(ws_dir.join("sub/existing.txt").exists());
+
+        // Modify seeded file + add a new file
+        fs::write(ws_dir.join("sub/existing.txt"), "v2-updated").unwrap();
+        fs::write(ws_dir.join("new.txt"), "brand-new").unwrap();
+        let manifest = scan_workspace_manifest(&out_dir, &ws_dir, &before).unwrap();
+        assert_eq!(manifest.files_created, vec!["new.txt".to_string()]);
+        assert_eq!(
+            manifest.files_modified,
+            vec!["sub/existing.txt".to_string()]
+        );
+
+        let (rendered, _) = render_system_prompt(
+            "Run={{run_id}} Out={{output_dir}}",
+            &[skill, tmp.join("missing.md")],
+            "run2",
+            "model",
+            "cfg",
+            "task",
+            &out_dir,
+            &ws_dir,
+        )
+        .unwrap();
+        assert!(rendered.contains("Attached Skill: rust_skill.md"));
+        assert!(rendered.contains("Use idiomatic Rust."));
+
+        // Missing directory snapshot returns empty map
+        assert!(snapshot_workspace_hashes(&tmp.join("does_not_exist"))
+            .unwrap()
+            .is_empty());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }
 

@@ -134,3 +134,61 @@ impl Drop for MlxSession {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn test_mlx_spawn_lifecycle_and_premature_exit() {
+        let tmp = std::env::temp_dir().join(format!("llm_bench_mlx_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mock_mlx_tmp = tmp.join("mock_mlx.py.tmp");
+        let mock_mlx = tmp.join("mock_mlx.py");
+        std::fs::write(
+            &mock_mlx_tmp,
+            r#"#!/usr/bin/env python3
+import sys, http.server
+port = int(sys.argv[sys.argv.index("--port") + 1])
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args): pass
+    def do_GET(self):
+        self.send_response(200); self.end_headers(); self.wfile.write(b'{"data":[]}')
+http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_mlx_tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::rename(&mock_mlx_tmp, &mock_mlx).unwrap();
+
+        let recipe = MlxRecipe {
+            base_url: None,
+            python_or_binary: Some(mock_mlx),
+            model: "mlx-community/Qwen2.5-0.5B".into(),
+            adapter_path: Some(tmp.join("adapter")),
+            kv_bits: Some(8),
+            kv_group_size: Some(64),
+            max_kv_size: Some(4096),
+            extra_args: vec!["--trust-remote-code".into()],
+            port: 0,
+        };
+        let mut sess = MlxSession::start(&recipe, "fallback").await.unwrap();
+        assert!(sess.base_url().starts_with("http://127.0.0.1:"));
+        assert_eq!(sess.model_name(), "mlx-community/Qwen2.5-0.5B");
+        assert!(sess.startup_load_ms().is_some());
+        sess.shutdown().await.unwrap();
+
+        let crash = tmp.join("crash.sh");
+        std::fs::write(&crash, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&crash, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let bad = MlxRecipe {
+            python_or_binary: Some(crash),
+            ..Default::default()
+        };
+        assert!(MlxSession::start(&bad, "m").await.is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
+

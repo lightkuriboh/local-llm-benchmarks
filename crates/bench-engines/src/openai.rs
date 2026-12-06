@@ -283,3 +283,108 @@ where
         turn,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::StatusCode;
+    use axum::routing::post;
+    use axum::Router;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn test_stream_openai_chat_sse_with_timings_reasoning_and_tools() {
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                let sse = concat!(
+                    "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"plan \"}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"Ans\"}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"wer\",\"tool_calls\":[{\"index\":0,\"id\":\"tc_1\",\"function\":{\"name\":\"get_hw\",\"arguments\":\"{\\\"a\\\":\"}}]}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"1}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":30,\"prompt_tokens_details\":{\"cached_tokens\":20}},\"timings\":{\"prompt_n\":100,\"cache_n\":20,\"prompt_ms\":15.0,\"predicted_n\":30,\"predicted_ms\":150.0}}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                    sse,
+                )
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let msgs = vec![
+            ChatMessage {
+                role: "user".into(),
+                content: "test".into(),
+                tool_call_id: None,
+                tool_calls: None,
+            },
+            ChatMessage {
+                role: "tool".into(),
+                content: "ok".into(),
+                tool_call_id: Some("tc_0".into()),
+                tool_calls: None,
+            },
+        ];
+        let mut streamed = String::new();
+        let out = stream_openai_chat(
+            &base,
+            "mock-model",
+            &msgs,
+            &SamplingParams::default(),
+            &[json!({"type":"function","function":{"name":"get_hw"}})],
+            Some(128),
+            true,
+            |d| streamed.push_str(d),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(streamed, "Answer");
+        assert_eq!(out.reasoning, "plan ");
+        assert_eq!(out.tool_calls.len(), 1);
+        assert_eq!(out.tool_calls[0].id, "tc_1");
+        assert_eq!(out.tool_calls[0].name, "get_hw");
+        assert_eq!(out.tool_calls[0].arguments, json!({"a": 1}));
+        assert_eq!(out.turn.prompt_tokens, Some(120));
+        assert_eq!(out.turn.cached_prompt_tokens, 20);
+        assert_eq!(out.turn.completion_tokens, Some(30));
+        assert_eq!(out.turn.engine_prefill_ms, Some(15.0));
+        assert_eq!(out.turn.engine_decode_ms, Some(150.0));
+        assert_eq!(out.turn.stop_reason.as_deref(), Some("tool_calls"));
+    }
+
+    #[tokio::test]
+    async fn test_stream_openai_chat_http_error() {
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "boom") }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let err = stream_openai_chat(
+            &base,
+            "m",
+            &[],
+            &SamplingParams::default(),
+            &[],
+            None,
+            false,
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("500"));
+    }
+}
+

@@ -670,6 +670,47 @@ mod tests {
         assert!(std::fs::read_to_string(&csv_path).unwrap().contains("qwen2.5-coder:0.5b-q8"));
         assert!(std::fs::read_to_string(&json_path).unwrap().contains("weighted_decode_tps"));
 
+        // get_trial_by_id (hit + miss), saved_configs CRUD, delete_run cascade
+        assert!(store.db_path().ends_with("test.db"));
+        assert!(store.get_trial_by_id("trial_1").unwrap().is_some());
+        assert!(store.get_trial_by_id("nonexistent").unwrap().is_none());
+
+        let target = ModelTarget::ollama("phi4:mini", "default");
+        store.save_config("model_target", &target.id, &target).unwrap();
+        store.save_config("model_target", &target.id, &target).unwrap(); // upsert
+        assert_eq!(store.load_saved_targets().unwrap().len(), 1);
+        store.delete_config("model_target", &target.id).unwrap();
+        assert!(store.load_saved_targets().unwrap().is_empty());
+
+        let h = HarnessConfig::direct();
+        store.save_config("harness", &h.name, &h).unwrap();
+        assert_eq!(store.load_saved_harnesses().unwrap().len(), 1);
+
+        let suite = PromptSuite {
+            id: "s1".into(),
+            name: "S1".into(),
+            description: "d".into(),
+            system_prompt_template: "sys".into(),
+            skill_files: vec![],
+            prompts: vec![],
+        };
+        store.save_config("prompt_suite", &suite.id, &suite).unwrap();
+        assert_eq!(store.load_saved_suites().unwrap().len(), 1);
+
+        let mcp = McpServerConfig {
+            name: "fs".into(),
+            command: "npx".into(),
+            args: vec![],
+            env: Default::default(),
+            enabled: true,
+        };
+        store.save_config("mcp_server", &mcp.name, &mcp).unwrap();
+        assert_eq!(store.load_saved_mcp_servers().unwrap().len(), 1);
+
+        store.delete_run("run_test_1").unwrap();
+        assert!(store.list_runs(10).unwrap().is_empty());
+        assert!(store.get_trials_for_run("run_test_1").unwrap().is_empty());
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -229,3 +229,142 @@ impl ActiveEngineSession {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::routing::{get, post};
+    use axum::Router;
+    use bench_core::{MlxRecipe, OllamaRecipe, VllmRecipe};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn test_active_session_ollama_vllm_and_mlx_guard() {
+        // Mock server supporting both Ollama and OpenAI/vLLM endpoints
+        let app = Router::new()
+            .route("/api/version", get(|| async { r#"{"version":"0.40"}"# }))
+            .route("/api/generate", post(|| async { r#"{"done":true}"# }))
+            .route("/api/ps", get(|| async { r#"{"models":[]}"# }))
+            .route(
+                "/api/chat",
+                post(|| async {
+                    "{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"},\"done\":false}\n{\"done\":true,\"prompt_eval_count\":5,\"eval_count\":1,\"eval_duration\":10000000}\n"
+                }),
+            )
+            .route("/v1/models", get(|| async { r#"{"data":[]}"# }))
+            .route(
+                "/v1/chat/completions",
+                post(|| async {
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"vllm-ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n",
+                    )
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // 1. Ollama ActiveEngineSession
+        let mut t_ollama = ModelTarget::ollama("tiny", "cfg");
+        t_ollama.recipe = EngineRecipe::Ollama(OllamaRecipe {
+            base_url: base.clone(),
+            ..Default::default()
+        });
+        let sess = ActiveEngineSession::prepare(&t_ollama).await.unwrap();
+        assert_eq!(sess.api_style(), ApiStyle::Ollama);
+        assert_eq!(sess.model_name(), "tiny");
+        assert_eq!(sess.base_url(), base);
+        assert_eq!(sess.startup_load_ms(), None);
+        let out = sess
+            .stream_chat(
+                &[ChatMessage {
+                    role: "user".into(),
+                    content: "hi".into(),
+                    tool_call_id: None,
+                    tool_calls: None,
+                }],
+                &SamplingParams::default(),
+                &[],
+                None,
+                |_| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.content, "ok");
+        sess.teardown().await.unwrap();
+
+        // 2. vLLM ActiveEngineSession via existing base_url
+        let t_vllm = ModelTarget {
+            id: "vllm:m:c".into(),
+            config_name: "c".into(),
+            model_id: "m".into(),
+            recipe: EngineRecipe::Vllm(VllmRecipe {
+                base_url: Some(base.clone()),
+                model: "m".into(),
+                ..Default::default()
+            }),
+            sampling: SamplingParams::default(),
+        };
+        let vsess = ActiveEngineSession::prepare(&t_vllm).await.unwrap();
+        assert_eq!(vsess.api_style(), ApiStyle::OpenAiCompatible);
+        assert_eq!(vsess.model_name(), "m");
+        assert_eq!(vsess.startup_load_ms(), None);
+        let vout = vsess
+            .stream_chat(
+                &[ChatMessage {
+                    role: "user".into(),
+                    content: "hi".into(),
+                    tool_call_id: None,
+                    tool_calls: None,
+                }],
+                &SamplingParams::default(),
+                &[],
+                None,
+                |_| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(vout.content, "vllm-ok");
+        vsess.teardown().await.unwrap();
+
+        // 3. MLX platform guard on non-macOS
+        #[cfg(not(target_os = "macos"))]
+        {
+            let t_mlx = ModelTarget {
+                id: "mlx:m:c".into(),
+                config_name: "c".into(),
+                model_id: "m".into(),
+                recipe: EngineRecipe::Mlx(MlxRecipe {
+                    base_url: Some(base.clone()),
+                    model: "m".into(),
+                    ..Default::default()
+                }),
+                sampling: SamplingParams::default(),
+            };
+            assert!(ActiveEngineSession::prepare(&t_mlx).await.is_err());
+        }
+
+        // 4. MlxSession direct connector with base_url
+        let mut ms = mlx::MlxSession::start(
+            &MlxRecipe {
+                base_url: Some(base.clone()),
+                model: "mlx-m".into(),
+                ..Default::default()
+            },
+            "mlx-m",
+        )
+        .await
+        .unwrap();
+        assert_eq!(ms.base_url(), base);
+        assert_eq!(ms.model_name(), "mlx-m");
+        assert_eq!(ms.startup_load_ms(), None);
+        ms.shutdown().await.unwrap();
+
+        assert!(pick_ephemeral_port().unwrap() > 0);
+    }
+}
+

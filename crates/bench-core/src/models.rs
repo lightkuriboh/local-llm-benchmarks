@@ -713,3 +713,88 @@ pub struct DiscoveredModel {
     /// Resolved local GGUF file path if available (allows running Ollama models via llama.cpp!)
     pub gguf_path: Option<PathBuf>,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_engine_and_harness_kinds() {
+        let engines = [
+            (EngineKind::Ollama, "ollama", "Ollama (P0)"),
+            (EngineKind::LlamaCpp, "llamacpp", "llama.cpp (P0)"),
+            (EngineKind::Vllm, "vllm", "vLLM (P1)"),
+            (EngineKind::Mlx, "mlx", "MLX (P1 macOS)"),
+        ];
+        for (k, s, d) in engines {
+            assert_eq!(k.as_str(), s);
+            assert_eq!(k.display_name(), d);
+            assert_eq!(k.to_string(), s);
+        }
+        assert!(EngineKind::Ollama.is_supported_on_current_os());
+        assert!(EngineKind::LlamaCpp.is_supported_on_current_os());
+        assert!(EngineKind::Vllm.is_supported_on_current_os());
+        assert_eq!(
+            EngineKind::Mlx.is_supported_on_current_os(),
+            cfg!(target_os = "macos")
+        );
+
+        let harnesses = [
+            HarnessKind::Direct,
+            HarnessKind::OpenCode,
+            HarnessKind::ZedAcp,
+            HarnessKind::ZedWorkspace,
+            HarnessKind::Kilo,
+            HarnessKind::Cline,
+            HarnessKind::Aider,
+            HarnessKind::Goose,
+            HarnessKind::Codex,
+            HarnessKind::ClaudeCode,
+            HarnessKind::Custom,
+        ];
+        for h in harnesses {
+            assert!(!h.as_str().is_empty());
+            assert!(!h.display_name().is_empty());
+        }
+    }
+
+    #[test]
+    fn test_defaults_and_constructors() {
+        let s = SamplingParams::default();
+        assert_eq!(s.temperature, 0.0);
+        assert_eq!(s.max_tokens, 512);
+
+        let o = OllamaRecipe::default();
+        assert_eq!(o.base_url, "http://127.0.0.1:11434");
+        assert!(o.flush_after_model);
+
+        let l = LlamaCppRecipe::default();
+        assert_eq!(l.n_gpu_layers, 99);
+        assert_eq!(l.flash_attn, "on");
+
+        let v = VllmRecipe::default();
+        assert_eq!(v.tensor_parallel_size, 1);
+
+        let m = MlxRecipe::default();
+        assert_eq!(m.port, 0);
+
+        assert_eq!(EngineRecipe::Ollama(o).kind(), EngineKind::Ollama);
+        assert_eq!(EngineRecipe::LlamaCpp(l.clone()).kind(), EngineKind::LlamaCpp);
+        assert_eq!(EngineRecipe::Vllm(v).kind(), EngineKind::Vllm);
+        assert_eq!(EngineRecipe::Mlx(m).kind(), EngineKind::Mlx);
+
+        let t_o = ModelTarget::ollama("qwen:0.5b", "cfg");
+        assert_eq!(t_o.id, "ollama:qwen:0.5b:cfg");
+        let t_l = ModelTarget::llamacpp("qwen:0.5b", "fa", l);
+        assert_eq!(t_l.id, "llamacpp:qwen:0.5b:fa");
+
+        let d = HarnessConfig::direct();
+        assert_eq!(d.kind, HarnessKind::Direct);
+        assert_eq!(d.name, "direct");
+
+        let tm = TrialMetrics::default();
+        assert_eq!(tm.llm_turns, 1);
+        assert_eq!(tm.token_count_source, TokenCountSource::EngineExact);
+    }
+}
+

@@ -313,3 +313,148 @@ pub fn find_llama_server_binary(explicit: Option<&Path>) -> Option<PathBuf> {
     }
     None
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_build_llama_server_args_all_options() {
+        let recipe = LlamaCppRecipe {
+            binary_path: None,
+            model_source: "/models/test.gguf".into(),
+            n_gpu_layers: 40,
+            ctx_size: 8192,
+            batch_size: 1024,
+            ubatch_size: 256,
+            flash_attn: "on".into(),
+            cache_type_k: Some("q8_0".into()),
+            cache_type_v: Some("q4_0".into()),
+            split_mode: Some("layer".into()),
+            tensor_split: Some("0.4,0.6".into()),
+            threads: Some(8),
+            threads_batch: Some(12),
+            load_mode: Some("mmap".into()),
+            jinja: false,
+            no_warmup: false,
+            spec_draft_model: Some(PathBuf::from("/models/draft.gguf")),
+            extra_args: vec!["--mlock".into(), "".into()],
+            port: 9001,
+        };
+        let args = build_llama_server_args(&recipe, Path::new("/models/test.gguf"), 9001);
+        let joined = args.join(" ");
+        assert!(joined.contains("-m /models/test.gguf"));
+        assert!(joined.contains("--port 9001"));
+        assert!(joined.contains("-ngl 40"));
+        assert!(joined.contains("-c 8192"));
+        assert!(joined.contains("-ctk q8_0"));
+        assert!(joined.contains("-ctv q4_0"));
+        assert!(joined.contains("--split-mode layer"));
+        assert!(joined.contains("-ts 0.4,0.6"));
+        assert!(joined.contains("-t 8"));
+        assert!(joined.contains("-tb 12"));
+        assert!(joined.contains("--load-mode mmap"));
+        assert!(joined.contains("--no-jinja"));
+        assert!(!joined.contains("--no-warmup"));
+        assert!(joined.contains("-md /models/draft.gguf"));
+        assert!(joined.contains("--mlock"));
+    }
+
+    #[test]
+    fn test_resolve_model_path_and_find_binary() {
+        assert!(resolve_model_path("").is_err());
+        assert!(resolve_model_path("/nonexistent/path/model.gguf").is_err());
+        assert!(resolve_model_path("ollama://nonexistent_model_xyz:latest").is_err());
+
+        let tmp = std::env::temp_dir().join(format!("llm_bench_gguf_{}.gguf", std::process::id()));
+        std::fs::write(&tmp, b"GGUF").unwrap();
+        assert_eq!(resolve_model_path(&tmp.to_string_lossy()).unwrap(), tmp);
+        assert_eq!(find_llama_server_binary(Some(&tmp)).unwrap(), tmp);
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_llama_cpp_session_lifecycle_and_premature_exit() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!("llm_bench_ls_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let gguf = tmp.join("dummy.gguf");
+        std::fs::write(&gguf, b"GGUF").unwrap();
+
+        // 1. Mock llama-server script serving /health and /v1/chat/completions
+        let server_py_tmp = tmp.join("mock_llama_server.py.tmp");
+        let server_py = tmp.join("mock_llama_server.py");
+        std::fs::write(
+            &server_py_tmp,
+            r#"#!/usr/bin/env python3
+import sys, http.server
+port = int(sys.argv[sys.argv.index("--port") + 1])
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args): pass
+    def do_GET(self):
+        self.send_response(200); self.end_headers(); self.wfile.write(b'{"status":"ok"}')
+    def do_POST(self):
+        l = int(self.headers.get("Content-Length", 0)); self.rfile.read(l)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        self.wfile.write(b'data: {"choices":[{"delta":{"content":"llama-ok"},"finish_reason":"stop"}]}\n\ndata: {"choices":[],"timings":{"prompt_n":10,"cache_n":0,"prompt_ms":5.0,"predicted_n":2,"predicted_ms":10.0}}\n\ndata: [DONE]\n\n')
+http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&server_py_tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::rename(&server_py_tmp, &server_py).unwrap();
+
+        let recipe = LlamaCppRecipe {
+            binary_path: Some(server_py.clone()),
+            model_source: gguf.to_string_lossy().to_string(),
+            port: 0,
+            ..Default::default()
+        };
+        let mut sess = LlamaCppSession::start(&recipe, "dummy-model").await.unwrap();
+        assert!(sess.base_url().starts_with("http://127.0.0.1:"));
+        assert_eq!(sess.model_name(), "dummy-model");
+        assert!(sess.startup_load_ms() >= 0.0);
+
+        // Exercise ActiveEngineSession::LlamaCpp end-to-end
+        let target = bench_core::ModelTarget::llamacpp("dummy-model", "cfg", recipe.clone());
+        let active = crate::ActiveEngineSession::prepare(&target).await.unwrap();
+        assert_eq!(active.api_style(), crate::ApiStyle::OpenAiCompatible);
+        assert!(active.startup_load_ms().is_some());
+        let out = active
+            .stream_chat(
+                &[crate::ChatMessage {
+                    role: "user".into(),
+                    content: "hi".into(),
+                    tool_call_id: None,
+                    tool_calls: None,
+                }],
+                &bench_core::SamplingParams::default(),
+                &[],
+                None,
+                |_| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.content, "llama-ok");
+        active.teardown().await.unwrap();
+        sess.shutdown().await.unwrap();
+
+        // 2. Premature exit error path
+        let crash_sh = tmp.join("crash.sh");
+        std::fs::write(&crash_sh, "#!/bin/sh\necho 'fatal oom' >&2\nexit 1\n").unwrap();
+        std::fs::set_permissions(&crash_sh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let bad_recipe = LlamaCppRecipe {
+            binary_path: Some(crash_sh),
+            model_source: gguf.to_string_lossy().to_string(),
+            ..Default::default()
+        };
+        let err = LlamaCppSession::start(&bad_recipe, "crash").await.err().unwrap();
+        assert!(err.to_string().contains("exited prematurely"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
+

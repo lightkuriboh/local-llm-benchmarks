@@ -613,4 +613,200 @@ mod tests {
         // Tokens/Joule: 100 / 200J = 0.5
         assert!((m.tokens_per_joule.unwrap() - 0.5).abs() < 1e-6);
     }
+
+    #[test]
+    fn test_metrics_edge_cases_and_aggregation() {
+        use crate::models::{GpuSnapshot, TelemetrySample};
+        use chrono::Utc;
+        use std::path::PathBuf;
+
+        // Empty / single-element math helpers
+        assert_eq!(estimate_tokens_from_chars(0), 0);
+        assert_eq!(estimate_tokens_from_chars(38), 10);
+        assert_eq!(percentile(&[], 50.0), 0.0);
+        assert_eq!(percentile(&[42.0], 95.0), 42.0);
+        assert!((percentile(&[10.0, 20.0], 25.0) - 12.5).abs() < 1e-6);
+        assert_eq!(mean(&[]), 0.0);
+        assert_eq!(stddev(&[]), 0.0);
+        assert_eq!(stddev(&[5.0]), 0.0);
+        assert!(stddev(&[2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0]) > 2.0);
+        assert_eq!(trapezoidal_energy_joules(&[(0.0, 100.0)]), None);
+
+        // Empty telemetry summary
+        let empty_tel = summarize_telemetry(&[], None);
+        assert_eq!(empty_tel.sample_count, 0);
+
+        // Multi-GPU telemetry summary (one GPU with power/temp/clk, one without)
+        let s0 = TelemetrySample {
+            timestamp_ms: 0,
+            elapsed_ms: 0.0,
+            cpu_util_pct: 10.0,
+            ram_used_mib: 1000.0,
+            ram_total_mib: 16000.0,
+            swap_used_mib: 50.0,
+            gpus: vec![
+                GpuSnapshot {
+                    index: 0,
+                    name: "GPU0".into(),
+                    vendor: "NVIDIA".into(),
+                    vram_used_mib: 500.0,
+                    vram_total_mib: 16384.0,
+                    gpu_util_pct: 20.0,
+                    mem_util_pct: 10.0,
+                    power_watts: Some(50.0),
+                    temp_celsius: Some(45.0),
+                    gpu_clock_mhz: Some(1500),
+                    mem_clock_mhz: Some(7000),
+                },
+                GpuSnapshot {
+                    index: 1,
+                    name: "GPU1".into(),
+                    vendor: "AMD".into(),
+                    vram_used_mib: 100.0,
+                    vram_total_mib: 8192.0,
+                    gpu_util_pct: 0.0,
+                    mem_util_pct: 0.0,
+                    power_watts: None,
+                    temp_celsius: None,
+                    gpu_clock_mhz: None,
+                    mem_clock_mhz: None,
+                },
+            ],
+        };
+        let s1 = TelemetrySample {
+            timestamp_ms: 2000,
+            elapsed_ms: 2000.0,
+            cpu_util_pct: 30.0,
+            ram_used_mib: 1500.0,
+            ram_total_mib: 16000.0,
+            swap_used_mib: 100.0,
+            gpus: vec![
+                GpuSnapshot {
+                    index: 0,
+                    name: "GPU0".into(),
+                    vendor: "NVIDIA".into(),
+                    vram_used_mib: 2500.0,
+                    vram_total_mib: 16384.0,
+                    gpu_util_pct: 80.0,
+                    mem_util_pct: 90.0,
+                    power_watts: Some(150.0),
+                    temp_celsius: Some(62.0),
+                    gpu_clock_mhz: Some(1900),
+                    mem_clock_mhz: Some(7000),
+                },
+                GpuSnapshot {
+                    index: 1,
+                    name: "GPU1".into(),
+                    vendor: "AMD".into(),
+                    vram_used_mib: 200.0,
+                    vram_total_mib: 8192.0,
+                    gpu_util_pct: 10.0,
+                    mem_util_pct: 5.0,
+                    power_watts: None,
+                    temp_celsius: None,
+                    gpu_clock_mhz: None,
+                    mem_clock_mhz: None,
+                },
+            ],
+        };
+        let sum = summarize_telemetry(&[s0.clone(), s1], Some(&s0));
+        assert_eq!(sum.sample_count, 2);
+        assert_eq!(sum.gpus.len(), 2);
+        assert!((sum.total_energy_joules.unwrap() - 200.0).abs() < 1e-3);
+        assert!((sum.ram_delta_mib - 500.0).abs() < 1e-3);
+        assert_eq!(sum.gpus[1].gpu_clock_mean_mhz, None);
+
+        // Empty turns compute_trial_metrics
+        let m_empty = compute_trial_metrics(&[], 500.0, 25.0, &sum);
+        assert_eq!(m_empty.llm_turns, 0);
+        assert_eq!(m_empty.mcp_tool_duration_ms, 25.0);
+
+        // Heuristic fallback + proxy flag + single token TPOT
+        let heuristic_turn = RawTurnCapture {
+            ttft_ms: 50.0,
+            client_decode_ms: 100.0,
+            e2e_ms: 150.0,
+            prompt_tokens: None,
+            completion_tokens: None,
+            prompt_chars: 38,
+            content_chars: 1,
+            reasoning_chars: 0,
+            from_proxy: true,
+            stop_reason: Some("stop".into()),
+            ..Default::default()
+        };
+        let m_heur = compute_trial_metrics(&[heuristic_turn], 200.0, 10.0, &sum);
+        assert_eq!(m_heur.token_count_source, TokenCountSource::EstimatedHeuristic);
+        assert_eq!(m_heur.completion_tokens, 1);
+        assert!((m_heur.tpot_ms - 100.0).abs() < 1e-6);
+
+        // ProxyExact token source
+        let proxy_turn = RawTurnCapture {
+            ttft_ms: 40.0,
+            engine_prefill_ms: Some(20.0),
+            engine_decode_ms: Some(1000.0),
+            e2e_ms: 1040.0,
+            prompt_tokens: Some(100),
+            cached_prompt_tokens: 100,
+            completion_tokens: Some(50),
+            from_proxy: true,
+            ..Default::default()
+        };
+        let m_proxy = compute_trial_metrics(&[proxy_turn], 1050.0, 0.0, &sum);
+        assert_eq!(m_proxy.token_count_source, TokenCountSource::ProxyExact);
+        assert!((m_proxy.kv_cache_hit_ratio - 1.0).abs() < 1e-6);
+
+        // Aggregation across succeeded + failed + warmup trials
+        let mk_trial = |id: &str, model: &str, warmup: bool, status: TrialStatus, dec_tps: f64| {
+            TrialResult {
+                id: id.into(),
+                run_id: "r1".into(),
+                engine: EngineKind::Ollama,
+                model_id: model.into(),
+                config_name: "cfg".into(),
+                harness_name: "direct".into(),
+                prompt_id: "p1".into(),
+                prompt_title: "P1".into(),
+                iteration: 1,
+                is_warmup: warmup,
+                status,
+                error_message: None,
+                started_at: Utc::now(),
+                finished_at: Utc::now(),
+                metrics: TrialMetrics {
+                    decode_tps: dec_tps,
+                    prefill_tps: 1000.0,
+                    ttft_ms: 50.0,
+                    prompt_tokens: 100,
+                    completion_tokens: (dec_tps as u64),
+                    decode_duration_ms: 1000.0,
+                    prefill_duration_ms: 100.0,
+                    e2e_duration_ms: 1100.0,
+                    tokens_per_watt: Some(2.0),
+                    ..Default::default()
+                },
+                telemetry: sum.clone(),
+                output_dir: PathBuf::from("/tmp/o"),
+                workspace_dir: PathBuf::from("/tmp/w"),
+                files_created: vec!["a.rs".into()],
+                output_bytes_written: 10,
+                response_preview: "hi".into(),
+                recipe_json: "{}".into(),
+            }
+        };
+
+        let trials = vec![
+            mk_trial("w", "fast", true, TrialStatus::Succeeded, 999.0), // excluded
+            mk_trial("t1", "fast", false, TrialStatus::Succeeded, 200.0),
+            mk_trial("t2", "fast", false, TrialStatus::Failed, 0.0),
+            mk_trial("t3", "slow", false, TrialStatus::Succeeded, 50.0),
+        ];
+        let agg = aggregate_trials(&trials);
+        assert_eq!(agg.len(), 2);
+        assert_eq!(agg[0].model_id, "fast");
+        assert!((agg[0].success_rate_pct - 50.0).abs() < 1e-6);
+        assert_eq!(agg[0].total_files_created, 1);
+        assert_eq!(agg[1].model_id, "slow");
+        assert!((agg[1].success_rate_pct - 100.0).abs() < 1e-6);
+    }
 }

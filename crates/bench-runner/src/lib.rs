@@ -759,3 +759,248 @@ impl BenchmarkRunner {
         Ok(trial)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::routing::{get, post};
+    use axum::Router;
+    use bench_core::{EngineRecipe, OllamaRecipe, PromptSuite, DEFAULT_SYSTEM_PROMPT};
+    use bench_mcp::McpBenchmarkBackend;
+    use std::collections::BTreeMap;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::AtomicUsize;
+    use tokio::net::TcpListener;
+
+    async fn spawn_mock_ollama() -> String {
+        let call_counter = Arc::new(AtomicUsize::new(0));
+        let cc = Arc::clone(&call_counter);
+
+        let app = Router::new()
+            .route("/api/version", get(|| async { r#"{"version":"0.40-test"}"# }))
+            .route(
+                "/api/tags",
+                get(|| async { r#"{"models":[{"name":"mock:0.5b","size":1000}]}"# }),
+            )
+            .route("/api/generate", post(|| async { r#"{"done":true}"# }))
+            .route("/api/ps", get(|| async { r#"{"models":[]}"# }))
+            .route(
+                "/api/chat",
+                post(move |body: String| {
+                    let cc = Arc::clone(&cc);
+                    async move {
+                        let n = cc.fetch_add(1, Ordering::SeqCst);
+                        // If tools were supplied and this is the first turn, emit a tool call!
+                        if body.contains("\"tools\"") && !body.contains("\"role\":\"tool\"") {
+                            return concat!(
+                                "{\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"function\":{\"name\":\"add\",\"arguments\":{\"a\":2,\"b\":3}}}]},\"done\":false}\n",
+                                "{\"done\":true,\"done_reason\":\"tool_calls\",\"prompt_eval_count\":20,\"prompt_eval_duration\":5000000,\"eval_count\":8,\"eval_duration\":20000000}\n"
+                            ).to_string();
+                        }
+                        format!(
+                            "{{\"message\":{{\"role\":\"assistant\",\"content\":\"reply-{}\"}},\"done\":false}}\n{{\"done\":true,\"done_reason\":\"stop\",\"load_duration\":1000000,\"prompt_eval_count\":30,\"prompt_eval_duration\":5000000,\"eval_count\":12,\"eval_duration\":40000000}}\n",
+                            n
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(|| async {
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"proxy-reply\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":15,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n",
+                    )
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn test_runner_sequential_warmup_mcp_external_harness_and_errors() {
+        let base_url = spawn_mock_ollama().await;
+        let tmp = std::env::temp_dir().join(format!("llm_bench_run_{}", Uuid::new_v4()));
+        let store = BenchmarkStore::open(tmp.join("test.db")).unwrap();
+        let monitor = Arc::new(HardwareMonitor::new());
+        let runner = BenchmarkRunner::new(store.clone(), Arc::clone(&monitor), tmp.clone());
+        assert_eq!(runner.data_dir(), &tmp);
+
+        // Create mock stdio MCP server
+        let mcp_script = tmp.join("mock_mcp.py");
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(
+            &mcp_script,
+            r#"#!/usr/bin/env python3
+import sys, json
+for line in sys.stdin:
+    msg = json.loads(line)
+    if "id" not in msg:
+        continue
+    m = msg["method"]
+    i = msg["id"]
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":i,"result":{"protocolVersion":"2024-11-05","capabilities":{}}}), flush=True)
+    elif m == "tools/list":
+        print(json.dumps({"jsonrpc":"2.0","id":i,"result":{"tools":[{"name":"add","description":"add","inputSchema":{"type":"object"}}]}}), flush=True)
+    elif m == "tools/call":
+        print(json.dumps({"jsonrpc":"2.0","id":i,"result":{"content":[{"type":"text","text":"5"}]}}), flush=True)
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&mcp_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Create mock external harness script that calls bench-proxy and writes a file in workspace
+        let h_script = tmp.join("mock_harness.sh");
+        fs::write(
+            &h_script,
+            "#!/bin/sh\necho 'generated' > out.txt\ncurl -s --noproxy '*' -X POST \"$OPENAI_BASE_URL/chat/completions\" -H 'Content-Type: application/json' -d '{\"model\":\"mock:0.5b\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}' >/dev/null\necho 'harness-done'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&h_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut good_target = ModelTarget::ollama("mock:0.5b", "cfg1");
+        good_target.recipe = EngineRecipe::Ollama(OllamaRecipe {
+            base_url: base_url.clone(),
+            ..Default::default()
+        });
+        let mut bad_target = ModelTarget::ollama("bad:0.5b", "unreachable");
+        bad_target.recipe = EngineRecipe::Ollama(OllamaRecipe {
+            base_url: "http://127.0.0.1:1".into(),
+            ..Default::default()
+        });
+
+        let custom_harness = HarnessConfig {
+            name: "mock-sh".into(),
+            kind: HarnessKind::Custom,
+            binary: Some(h_script.to_string_lossy().to_string()),
+            args_template: vec![],
+            env: BTreeMap::from([("OPENAI_BASE_URL".into(), "{{proxy_openai_url}}".into())]),
+            timeout_secs: 20,
+            inject_mcp_servers: false,
+            notes: String::new(),
+        };
+
+        let plan = BenchmarkPlan {
+            run_name: "e2e-unit-run".into(),
+            suite: PromptSuite {
+                id: "s1".into(),
+                name: "S1".into(),
+                description: String::new(),
+                system_prompt_template: DEFAULT_SYSTEM_PROMPT.into(),
+                skill_files: vec![],
+                prompts: vec![PromptItem {
+                    id: "p1".into(),
+                    title: "Prompt 1".into(),
+                    category: "test".into(),
+                    prompt: "Compute 2+3".into(),
+                    system_prompt_override: None,
+                    seed_dir: None,
+                    max_tokens_override: Some(32),
+                }],
+            },
+            targets: vec![good_target, bad_target],
+            harnesses: vec![HarnessConfig::direct(), custom_harness],
+            mcp_servers: vec![McpServerConfig {
+                name: "math".into(),
+                command: mcp_script.to_string_lossy().to_string(),
+                args: vec![],
+                env: BTreeMap::new(),
+                enabled: true,
+            }],
+            iterations: 1,
+            warmup_runs: 1,
+            cooldown_ms: 10,
+            telemetry_interval_ms: 100,
+            notes: "unit".into(),
+        };
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let report = runner
+            .execute_plan(&plan, Arc::new(AtomicBool::new(false)), Some(tx))
+            .await
+            .unwrap();
+        assert_eq!(report.run.status, "completed");
+
+        // Verify Direct MCP multi-turn trial + external harness trial + failed prepare trials
+        let direct_measured = report
+            .trials
+            .iter()
+            .find(|t| t.harness_name == "direct" && !t.is_warmup && t.model_id == "mock:0.5b")
+            .unwrap();
+        assert_eq!(direct_measured.status, TrialStatus::Succeeded);
+        assert_eq!(direct_measured.metrics.llm_turns, 2);
+        assert_eq!(direct_measured.metrics.tool_calls_count, 1);
+
+        let harness_measured = report
+            .trials
+            .iter()
+            .find(|t| t.harness_name == "mock-sh" && !t.is_warmup && t.model_id == "mock:0.5b")
+            .unwrap();
+        assert_eq!(harness_measured.status, TrialStatus::Succeeded);
+        assert_eq!(harness_measured.files_created, vec!["out.txt".to_string()]);
+        assert_eq!(harness_measured.metrics.prompt_tokens, 15);
+
+        let failed_trials: Vec<_> = report
+            .trials
+            .iter()
+            .filter(|t| t.model_id == "bad:0.5b")
+            .collect();
+        assert_eq!(failed_trials.len(), 2);
+        assert!(failed_trials.iter().all(|t| t.status == TrialStatus::Failed));
+
+        // Drain runner events
+        let mut got_finished = false;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, RunnerEvent::RunFinished { .. }) {
+                got_finished = true;
+            }
+        }
+        assert!(got_finished);
+
+        // Test RunnerMcpBackend across all 9 MCP methods
+        let mcp_backend = RunnerMcpBackend::new(Arc::new(runner), base_url.clone());
+        assert!(mcp_backend.list_models(None).await.is_ok());
+        assert!(mcp_backend.get_hardware_status().await.is_ok());
+        assert!(mcp_backend.list_recipes().await.is_ok());
+        assert!(mcp_backend.list_harnesses().await.is_ok());
+        assert!(mcp_backend.list_runs(10).await.is_ok());
+        assert!(mcp_backend.get_run_metrics(&report.run.id).await.is_ok());
+        assert!(mcp_backend
+            .compare_runs(vec![report.run.id.clone()])
+            .await
+            .is_ok());
+        assert!(mcp_backend
+            .inspect_output(&direct_measured.id, true)
+            .await
+            .is_ok());
+        let mcp_run = mcp_backend
+            .run_benchmark(json!({
+                "run_name": "mcp-unit",
+                "engine": "ollama",
+                "models": ["mock:0.5b"],
+                "prompts": ["hello"],
+                "max_tokens": 16
+            }))
+            .await
+            .unwrap();
+        assert_eq!(mcp_run["status"], "completed");
+
+        // Test cancellation path
+        let cancel_runner = BenchmarkRunner::new(store, monitor, tmp.clone());
+        let cancel_flag = Arc::new(AtomicBool::new(true));
+        let cancelled = cancel_runner
+            .execute_plan(&plan, cancel_flag, None)
+            .await
+            .unwrap();
+        assert_eq!(cancelled.run.status, "cancelled");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}
+

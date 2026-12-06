@@ -155,3 +155,63 @@ impl Drop for VllmSession {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn test_vllm_spawn_lifecycle_and_premature_exit() {
+        let tmp = std::env::temp_dir().join(format!("llm_bench_vllm_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mock_vllm_tmp = tmp.join("mock_vllm.py.tmp");
+        let mock_vllm = tmp.join("mock_vllm.py");
+        std::fs::write(
+            &mock_vllm_tmp,
+            r#"#!/usr/bin/env python3
+import sys, http.server
+port = int(sys.argv[sys.argv.index("--port") + 1])
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args): pass
+    def do_GET(self):
+        self.send_response(200); self.end_headers(); self.wfile.write(b'ok')
+http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_vllm_tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::rename(&mock_vllm_tmp, &mock_vllm).unwrap();
+
+        let recipe = VllmRecipe {
+            base_url: None,
+            binary_path: Some(mock_vllm),
+            model: "Qwen/Qwen2.5-0.5B".into(),
+            tensor_parallel_size: 1,
+            gpu_memory_utilization: 0.85,
+            max_model_len: Some(4096),
+            quantization: Some("awq".into()),
+            kv_cache_dtype: Some("fp8".into()),
+            enable_prefix_caching: true,
+            extra_args: vec!["--disable-log-requests".into()],
+            port: 0,
+        };
+        let mut sess = VllmSession::start(&recipe, "fallback").await.unwrap();
+        assert!(sess.base_url().starts_with("http://127.0.0.1:"));
+        assert_eq!(sess.model_name(), "Qwen/Qwen2.5-0.5B");
+        assert!(sess.startup_load_ms().is_some());
+        sess.shutdown().await.unwrap();
+
+        let crash = tmp.join("crash.sh");
+        std::fs::write(&crash, "#!/bin/sh\nexit 2\n").unwrap();
+        std::fs::set_permissions(&crash, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let bad = VllmRecipe {
+            binary_path: Some(crash),
+            ..Default::default()
+        };
+        assert!(VllmSession::start(&bad, "m").await.is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
+

@@ -691,5 +691,112 @@ mod tests {
         proxy.shutdown().await;
         let _ = std::fs::remove_file(&trace_path);
     }
+
+    #[tokio::test]
+    async fn test_telemetry_proxy_ollama_ndjson_nonstreaming_and_passthrough() {
+        use axum::routing::get;
+
+        let mock_app = Router::new()
+            .route("/v1/models", get(|| async { r#"{"data":[{"id":"m1"}]}"# }))
+            .route(
+                "/api/chat",
+                post(|| async {
+                    concat!(
+                        "{\"message\":{\"role\":\"assistant\",\"thinking\":\"t\",\"content\":\"Hi \",\"tool_calls\":[{\"function\":{\"name\":\"f\"}}]},\"done\":false}\n",
+                        "{\"done\":true,\"done_reason\":\"stop\",\"load_duration\":5000000,\"prompt_eval_count\":30,\"prompt_eval_duration\":2000000,\"eval_count\":10,\"eval_duration\":40000000}\n"
+                    )
+                }),
+            )
+            .route(
+                "/api/generate",
+                post(|| async {
+                    concat!(
+                        "{\"response\":\"gen-ok\",\"done\":false}\n",
+                        "{\"done\":true,\"prompt_eval_count\":12,\"eval_count\":4}\n"
+                    )
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(|| async {
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "application/json")],
+                        r#"{"choices":[{"message":{"role":"assistant","content":"non-stream","tool_calls":[{"id":"1"}]},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":4}}}"#,
+                    )
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let proxy = TelemetryProxy::start(format!("http://127.0.0.1:{}", port), false, None)
+            .await
+            .unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // 1. Non-inference passthrough
+        let m_resp = client
+            .get(format!("{}/models", proxy.openai_base_url()))
+            .send()
+            .await
+            .unwrap();
+        assert!(m_resp.text().await.unwrap().contains("m1"));
+        assert!(proxy.captured_turns().is_empty());
+
+        // 2. Ollama /api/chat NDJSON
+        let _ = client
+            .post(format!("{}/api/chat", proxy.ollama_base_url()))
+            .json(&json!({"model": "m1", "messages": [{"role": "user", "content": "hi"}]}))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let turns = proxy.captured_turns();
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].prompt_tokens, Some(30));
+        assert_eq!(turns[0].completion_tokens, Some(10));
+        assert_eq!(turns[0].load_duration_ms, Some(5.0));
+        assert_eq!(turns[0].tool_calls_count, 1);
+
+        // 3. Reset trial + Ollama /api/generate
+        proxy.reset_trial(None);
+        assert!(proxy.captured_turns().is_empty());
+        let _ = client
+            .post(format!("{}/api/generate", proxy.base_url()))
+            .json(&json!({"model": "m1", "prompt": "go"}))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(proxy.captured_turns().len(), 1);
+        assert_eq!(proxy.last_response_text(), "gen-ok");
+
+        // 4. Non-streaming OpenAI /v1/chat/completions
+        proxy.reset_trial(None);
+        let ns = client
+            .post(format!("{}/chat/completions", proxy.openai_base_url()))
+            .json(&json!({"model": "m1", "stream": false, "messages": [{"role": "user", "content": "hi"}]}))
+            .send()
+            .await
+            .unwrap();
+        assert!(ns.text().await.unwrap().contains("non-stream"));
+        let ns_turns = proxy.captured_turns();
+        assert_eq!(ns_turns.len(), 1);
+        assert_eq!(ns_turns[0].prompt_tokens, Some(20));
+        assert_eq!(ns_turns[0].cached_prompt_tokens, 4);
+        assert_eq!(ns_turns[0].completion_tokens, Some(5));
+        assert_eq!(ns_turns[0].tool_calls_count, 1);
+
+        proxy.shutdown().await;
+    }
 }
 

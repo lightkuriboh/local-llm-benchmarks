@@ -314,6 +314,7 @@ name = "bench-engines"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
  "bench-core",
  "bytes",
  "futures",
@@ -372,6 +373,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "axum",
  "bench-core",
  "bench-engines",
  "bench-harness",

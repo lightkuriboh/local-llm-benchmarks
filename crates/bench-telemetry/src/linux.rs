@@ -197,3 +197,24 @@ impl GpuTelemetryBackend for AmdSysfsBackend {
         gpus
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_linux_backends_smoke() {
+        let backend = create_linux_gpu_backend();
+        assert!(!backend.backend_name().is_empty());
+        let _ = backend.sample_gpus();
+
+        let smi = NvidiaSmiBackend;
+        assert_eq!(smi.backend_name(), "linux-nvidia-smi");
+        let _ = smi.sample_gpus();
+
+        let amd = AmdSysfsBackend;
+        assert_eq!(amd.backend_name(), "linux-amd-sysfs");
+        let _ = amd.sample_gpus();
+    }
+}
+

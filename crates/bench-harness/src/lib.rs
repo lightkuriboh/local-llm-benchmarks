@@ -694,3 +694,178 @@ fn extract_harness_response(kind: HarnessKind, stdout: &str) -> String {
     }
     stdout.to_string()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn make_exec_script(path: &Path, body: &str) {
+        fs::write(path, body).unwrap();
+        let mut perms = fs::metadata(path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(path, perms).unwrap();
+    }
+
+    #[test]
+    fn test_presets_availability_placeholders_and_extract() {
+        let presets = default_harness_presets();
+        assert!(presets.len() >= 10);
+        let avail = detect_harness_availability(&presets);
+        assert!(avail.iter().any(|a| a.name == "direct" && a.available));
+        let _ = discover_zed_external_agents();
+        assert!(find_binary_on_path("sh").is_some());
+
+        let ctx = HarnessRunContext {
+            workspace_dir: PathBuf::from("/tmp/ws"),
+            output_dir: PathBuf::from("/tmp/out"),
+            proxy_base_url: "http://127.0.0.1:9000".into(),
+            proxy_openai_url: "http://127.0.0.1:9000/v1".into(),
+            proxy_ollama_url: "http://127.0.0.1:9000".into(),
+            model_id: "qwen:0.5b".into(),
+            prompt: "hello".into(),
+            system_prompt: "sys".into(),
+            mcp_servers: Vec::new(),
+        };
+        let sub = substitute_placeholders(
+            "{{proxy_url}}|{{proxy_openai_url}}|{{proxy_ollama_url}}|{{model}}|{{workspace}}|{{output_dir}}|{{prompt}}|{{prompt_file}}|{{system_prompt}}|{{system_prompt_file}}",
+            &ctx,
+            Path::new("/tmp/p.txt"),
+            Path::new("/tmp/s.txt"),
+        );
+        assert!(sub.contains("http://127.0.0.1:9000/v1"));
+        assert!(sub.contains("qwen:0.5b"));
+        assert!(sub.contains("/tmp/p.txt"));
+
+        assert_eq!(
+            extract_harness_response(HarnessKind::OpenCode, r#"{"response":"done!"}"#),
+            "done!"
+        );
+        assert_eq!(
+            extract_harness_response(HarnessKind::ClaudeCode, r#"{"result":"ok"}"#),
+            "ok"
+        );
+        assert_eq!(
+            extract_harness_response(HarnessKind::Aider, "plain text"),
+            "plain text"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_run_external_harness_opencode_zed_workspace_and_acp() {
+        let tmp = std::env::temp_dir().join(format!("llm_bench_h_{}", std::process::id()));
+        let ws = tmp.join("workspace");
+        let out = tmp.join("output");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&out).unwrap();
+
+        let mcp = vec![McpServerConfig {
+            name: "demo".into(),
+            command: "echo".into(),
+            args: vec!["ok".into()],
+            env: BTreeMap::from([("K".into(), "V".into())]),
+            enabled: true,
+        }];
+        let ctx = HarnessRunContext {
+            workspace_dir: ws.clone(),
+            output_dir: out.clone(),
+            proxy_base_url: "http://127.0.0.1:9999".into(),
+            proxy_openai_url: "http://127.0.0.1:9999/v1".into(),
+            proxy_ollama_url: "http://127.0.0.1:9999".into(),
+            model_id: "tiny:q8".into(),
+            prompt: "create file".into(),
+            system_prompt: "be concise".into(),
+            mcp_servers: mcp,
+        };
+
+        // 1. OpenCode mock script
+        let oc_script = tmp.join("mock_opencode.sh");
+        make_exec_script(
+            &oc_script,
+            "#!/bin/sh\necho '{\"response\":\"opencode-answer\"}'\n",
+        );
+        let oc_cfg = HarnessConfig {
+            name: "opencode-test".into(),
+            kind: HarnessKind::OpenCode,
+            binary: Some(oc_script.to_string_lossy().to_string()),
+            args_template: vec!["-c".into(), "{{workspace}}".into()],
+            env: BTreeMap::from([("TEST_MODEL".into(), "{{model}}".into())]),
+            timeout_secs: 15,
+            inject_mcp_servers: true,
+            notes: String::new(),
+        };
+        let res = run_external_harness(&oc_cfg, &ctx).await.unwrap();
+        assert_eq!(res.exit_code, 0);
+        assert_eq!(res.extracted_response, "opencode-answer");
+        assert!(ws.join(".opencode.json").exists());
+        assert!(out.join("harness.log").exists());
+
+        // 2. ZedWorkspace mock script
+        let zw_script = tmp.join("mock_zed.sh");
+        make_exec_script(&zw_script, "#!/bin/sh\necho 'zed-closed'\n");
+        let zw_cfg = HarnessConfig {
+            name: "zed-ws-test".into(),
+            kind: HarnessKind::ZedWorkspace,
+            binary: Some(zw_script.to_string_lossy().to_string()),
+            args_template: vec!["{{workspace}}".into()],
+            env: BTreeMap::new(),
+            timeout_secs: 15,
+            inject_mcp_servers: true,
+            notes: String::new(),
+        };
+        let zres = run_external_harness(&zw_cfg, &ctx).await.unwrap();
+        assert_eq!(zres.exit_code, 0);
+        assert!(ws.join(".zed/settings.json").exists());
+        assert!(ws.join("BENCHMARK_PROMPT.md").exists());
+
+        // 3. Zed ACP stdio JSON-RPC mock script
+        let acp_script = tmp.join("mock_acp.py");
+        make_exec_script(
+            &acp_script,
+            r#"#!/usr/bin/env python3
+import sys, json
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    i = msg.get("id")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":i,"result":{"protocolVersion":1}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({"jsonrpc":"2.0","id":i,"result":{"sessionId":"s1"}}), flush=True)
+    elif m == "session/prompt":
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"update":{"content":{"text":"acp-hello"}}}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":i,"result":{"stopReason":"end_turn"}}), flush=True)
+        break
+"#,
+        );
+        let acp_cfg = HarnessConfig {
+            name: "zed-acp-test".into(),
+            kind: HarnessKind::ZedAcp,
+            binary: Some(acp_script.to_string_lossy().to_string()),
+            args_template: vec![],
+            env: BTreeMap::from([("OPENAI_BASE_URL".into(), "{{proxy_openai_url}}".into())]),
+            timeout_secs: 15,
+            inject_mcp_servers: true,
+            notes: String::new(),
+        };
+        let ares = run_external_harness(&acp_cfg, &ctx).await.unwrap();
+        assert_eq!(ares.exit_code, 0);
+        assert_eq!(ares.extracted_response, "acp-hello");
+
+        // 4. Missing binary error
+        let bad_cfg = HarnessConfig {
+            name: "bad".into(),
+            kind: HarnessKind::Custom,
+            binary: Some("definitely_nonexistent_bin_xyz".into()),
+            args_template: vec![],
+            env: BTreeMap::new(),
+            timeout_secs: 10,
+            inject_mcp_servers: false,
+            notes: String::new(),
+        };
+        assert!(run_external_harness(&bad_cfg, &ctx).await.is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}
+

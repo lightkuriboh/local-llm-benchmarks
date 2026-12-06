@@ -201,3 +201,33 @@ impl GpuTelemetryBackend for NullGpuBackend {
         Vec::new()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_hardware_monitor_and_trial_recorder() {
+        let mon = Arc::new(HardwareMonitor::default());
+        assert!(!mon.backend_name().is_empty());
+
+        let env = mon.environment_snapshot();
+        assert!(env.cpu_cores_logical >= 1);
+        assert!(env.ram_total_mib > 0.0);
+
+        let sample = mon.sample(12.5);
+        assert_eq!(sample.elapsed_ms, 12.5);
+        assert!(sample.ram_total_mib > 0.0);
+
+        let handle = mon.start_trial_recorder(100);
+        tokio::time::sleep(Duration::from_millis(260)).await;
+        let (samples, summary) = handle.stop().await;
+        assert!(samples.len() >= 2);
+        assert_eq!(summary.sample_count, samples.len());
+
+        let null = NullGpuBackend;
+        assert_eq!(null.backend_name(), "none");
+        assert!(null.sample_gpus().is_empty());
+    }
+}
+

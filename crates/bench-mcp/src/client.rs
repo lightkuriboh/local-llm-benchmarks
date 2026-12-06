@@ -215,3 +215,64 @@ impl McpClient {
         let _ = self.child.wait().await;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn test_mcp_client_stdio_roundtrip() {
+        let script = std::env::temp_dir().join(format!("mock_mcp_{}.py", std::process::id()));
+        std::fs::write(
+            &script,
+            r#"#!/usr/bin/env python3
+import sys, json
+for line in sys.stdin:
+    msg = json.loads(line)
+    if "id" not in msg:
+        continue
+    m = msg["method"]
+    i = msg["id"]
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":i,"result":{"protocolVersion":"2024-11-05","capabilities":{}}}), flush=True)
+    elif m == "tools/list":
+        print(json.dumps({"jsonrpc":"2.0","id":i,"result":{"tools":[{"name":"add","description":"Add two numbers","inputSchema":{"type":"object","properties":{"a":{"type":"number"},"b":{"type":"number"}}}}]}}), flush=True)
+    elif m == "tools/call":
+        args = msg["params"]["arguments"]
+        if msg["params"]["name"] == "add":
+            res = str(args["a"] + args["b"])
+            print(json.dumps({"jsonrpc":"2.0","id":i,"result":{"content":[{"type":"text","text":res}]}}), flush=True)
+        else:
+            print(json.dumps({"jsonrpc":"2.0","id":i,"error":{"code":-32000,"message":"unknown tool"}}), flush=True)
+"#,
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let cfg = McpServerConfig {
+            name: "mock-math".into(),
+            command: script.to_string_lossy().to_string(),
+            args: vec![],
+            env: BTreeMap::from([("PYTHONUNBUFFERED".into(), "1".into())]),
+            enabled: true,
+        };
+        let mut client = McpClient::connect(&cfg).await.unwrap();
+        let tools = client.list_tools().await.unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "add");
+        let oai = tools[0].to_openai_tool();
+        assert_eq!(oai["function"]["name"], "add");
+
+        let sum = client.call_tool("add", json!({"a": 19, "b": 23})).await.unwrap();
+        assert_eq!(sum, "42");
+        assert!(client.call_tool("bad", json!({})).await.is_err());
+
+        client.close().await;
+        let _ = std::fs::remove_file(&script);
+    }
+}
+

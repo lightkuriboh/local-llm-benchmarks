@@ -421,3 +421,135 @@ pub fn split_inline_think_tags(text: &str) -> (String, String) {
     }
     (text.to_string(), String::new())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::routing::{get, post};
+    use axum::Router;
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn test_split_inline_think_tags_and_manifest_parser() {
+        let (clean, think) = split_inline_think_tags("<think>step 1</think>final answer");
+        assert_eq!(clean, "final answer");
+        assert_eq!(think, "step 1");
+
+        let (plain, no_think) = split_inline_think_tags("no tags here");
+        assert_eq!(plain, "no tags here");
+        assert!(no_think.is_empty());
+
+        // Test parse_ollama_manifest_gguf with temp OCI manifest + blob
+        let tmp = std::env::temp_dir().join(format!("llm_bench_om_{}", std::process::id()));
+        let blobs = tmp.join("blobs");
+        let manifest_dir = tmp.join("manifests/registry.ollama.ai/library/tiny");
+        std::fs::create_dir_all(&blobs).unwrap();
+        std::fs::create_dir_all(&manifest_dir).unwrap();
+        let blob_file = blobs.join("sha256-deadbeef");
+        std::fs::write(&blob_file, b"GGUF").unwrap();
+        let manifest_file = manifest_dir.join("q4");
+        std::fs::write(
+            &manifest_file,
+            r#"{"layers":[{"mediaType":"application/vnd.ollama.image.model","digest":"sha256:deadbeef"}]}"#,
+        )
+        .unwrap();
+
+        let parsed = parse_ollama_manifest_gguf(&tmp, &manifest_file).unwrap();
+        assert_eq!(parsed, blob_file);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_mock_ollama_endpoints_and_streaming() {
+        let app = Router::new()
+            .route(
+                "/api/version",
+                get(|| async { r#"{"version":"0.40.0-mock"}"# }),
+            )
+            .route(
+                "/api/tags",
+                get(|| async {
+                    r#"{"models":[{"name":"tiny:q8","size":512000000,"details":{"family":"qwen","parameter_size":"0.5B","quantization_level":"Q8_0"}}]}"#
+                }),
+            )
+            .route("/api/generate", post(|| async { r#"{"done":true}"# }))
+            .route("/api/ps", get(|| async { r#"{"models":[]}"# }))
+            .route(
+                "/api/chat",
+                post(|| async {
+                    concat!(
+                        "{\"message\":{\"role\":\"assistant\",\"thinking\":\"hmm \",\"content\":\"\"},\"done\":false}\n",
+                        "{\"message\":{\"role\":\"assistant\",\"content\":\"Hel\"},\"done\":false}\n",
+                        "{\"message\":{\"role\":\"assistant\",\"content\":\"lo!\",\"tool_calls\":[{\"function\":{\"name\":\"calc\",\"arguments\":{\"x\":1}}}]},\"done\":false}\n",
+                        "{\"done\":true,\"done_reason\":\"stop\",\"load_duration\":50000000,\"prompt_eval_count\":42,\"prompt_eval_duration\":10000000,\"eval_count\":12,\"eval_duration\":100000000}\n"
+                    )
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        assert_eq!(check_ollama_health(&base).await.unwrap(), "0.40.0-mock");
+        let models = discover_ollama_models(&base).await.unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].model_id, "tiny:q8");
+        assert_eq!(models[0].quantization.as_deref(), Some("Q8_0"));
+
+        let mut recipe = OllamaRecipe::default();
+        recipe.base_url = base.clone();
+        recipe.num_gpu = Some(99);
+        recipe.num_thread = Some(8);
+        let mut sampling = SamplingParams::default();
+        sampling.repeat_penalty = Some(1.1);
+
+        let msgs = vec![
+            ChatMessage {
+                role: "user".into(),
+                content: "hi".into(),
+                tool_call_id: None,
+                tool_calls: None,
+            },
+            ChatMessage {
+                role: "assistant".into(),
+                content: "".into(),
+                tool_call_id: None,
+                tool_calls: Some(vec![ToolCallRequest {
+                    id: "c1".into(),
+                    name: "calc".into(),
+                    arguments: json!({"x": 1}),
+                }]),
+            },
+        ];
+
+        let mut streamed = String::new();
+        let out = stream_ollama_chat(
+            &base,
+            "tiny:q8",
+            &recipe,
+            &msgs,
+            &sampling,
+            &[json!({"type":"function","function":{"name":"calc"}})],
+            Some(64),
+            |d| streamed.push_str(d),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(streamed, "Hello!");
+        assert_eq!(out.content, "Hello!");
+        assert_eq!(out.reasoning, "hmm ");
+        assert_eq!(out.tool_calls.len(), 1);
+        assert_eq!(out.tool_calls[0].name, "calc");
+        assert_eq!(out.turn.prompt_tokens, Some(42));
+        assert_eq!(out.turn.completion_tokens, Some(12));
+        assert_eq!(out.turn.load_duration_ms, Some(50.0));
+        assert_eq!(out.turn.engine_prefill_ms, Some(10.0));
+        assert_eq!(out.turn.engine_decode_ms, Some(100.0));
+
+        flush_ollama_model(&base, "tiny:q8").await.unwrap();
+    }
+}
+

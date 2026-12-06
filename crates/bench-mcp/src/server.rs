@@ -330,3 +330,123 @@ fn tool_definitions() -> Value {
         }
     ])
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MockBackend;
+
+    #[async_trait]
+    impl McpBenchmarkBackend for MockBackend {
+        async fn list_models(&self, engine_filter: Option<String>) -> Result<Value> {
+            Ok(json!({ "filter": engine_filter.unwrap_or_else(|| "all".into()) }))
+        }
+        async fn get_hardware_status(&self) -> Result<Value> {
+            Ok(json!({ "gpus": 2 }))
+        }
+        async fn list_recipes(&self) -> Result<Value> {
+            Ok(json!({ "recipes": [] }))
+        }
+        async fn list_harnesses(&self) -> Result<Value> {
+            Ok(json!({ "harnesses": ["direct"] }))
+        }
+        async fn run_benchmark(&self, args: Value) -> Result<Value> {
+            Ok(json!({ "ran": args }))
+        }
+        async fn list_runs(&self, limit: usize) -> Result<Value> {
+            Ok(json!({ "limit": limit }))
+        }
+        async fn get_run_metrics(&self, run_id: &str) -> Result<Value> {
+            Ok(json!({ "run_id": run_id }))
+        }
+        async fn compare_runs(&self, run_ids: Vec<String>) -> Result<Value> {
+            Ok(json!({ "compared": run_ids }))
+        }
+        async fn inspect_output(&self, trial_id: &str, include_response: bool) -> Result<Value> {
+            Ok(json!({ "trial_id": trial_id, "include_response": include_response }))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_mcp_server_all_methods_tools_resources_and_errors() {
+        let b = MockBackend;
+
+        let init = handle_rpc_request(
+            &b,
+            json!(1),
+            "initialize",
+            json!({"protocolVersion": "2025-03-26"}),
+        )
+        .await;
+        assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
+
+        let ping = handle_rpc_request(&b, json!(2), "ping", json!({})).await;
+        assert!(ping["result"].is_object());
+
+        let tools = handle_rpc_request(&b, json!(3), "tools/list", json!({})).await;
+        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 9);
+
+        let tool_cases = [
+            ("list_models", json!({"engine": "ollama"})),
+            ("get_hardware_status", json!({})),
+            ("list_recipes", json!({})),
+            ("list_harnesses", json!({})),
+            ("run_benchmark", json!({"models": ["m"], "prompts": ["p"]})),
+            ("list_runs", json!({"limit": 5})),
+            ("get_run_metrics", json!({"run_id": "r1"})),
+            ("compare_runs", json!({"run_ids": ["r1", "r2"]})),
+            ("inspect_output", json!({"trial_id": "t1", "include_response": false})),
+        ];
+        for (name, args) in tool_cases {
+            let r = handle_rpc_request(
+                &b,
+                json!(10),
+                "tools/call",
+                json!({"name": name, "arguments": args}),
+            )
+            .await;
+            assert_eq!(r["result"]["isError"], false, "tool {} failed", name);
+        }
+
+        // Error tool cases
+        let bad_tool = handle_rpc_request(
+            &b,
+            json!(11),
+            "tools/call",
+            json!({"name": "no_such_tool", "arguments": {}}),
+        )
+        .await;
+        assert_eq!(bad_tool["result"]["isError"], true);
+
+        let missing_arg = handle_rpc_request(
+            &b,
+            json!(12),
+            "tools/call",
+            json!({"name": "get_run_metrics", "arguments": {}}),
+        )
+        .await;
+        assert_eq!(missing_arg["result"]["isError"], true);
+
+        // Resources list & read
+        let rlist = handle_rpc_request(&b, json!(20), "resources/list", json!({})).await;
+        assert_eq!(rlist["result"]["resources"].as_array().unwrap().len(), 3);
+        for uri in ["bench://hardware", "bench://runs", "bench://recipes"] {
+            let rr = handle_rpc_request(&b, json!(21), "resources/read", json!({"uri": uri})).await;
+            assert_eq!(rr["result"]["contents"][0]["uri"], uri);
+        }
+        let bad_res = handle_rpc_request(
+            &b,
+            json!(22),
+            "resources/read",
+            json!({"uri": "bench://unknown"}),
+        )
+        .await;
+        assert!(bad_res.get("error").is_some());
+
+        // Unknown RPC method
+        let unk = handle_rpc_request(&b, json!(99), "foo/bar", json!({})).await;
+        assert_eq!(unk["error"]["code"], -32601);
+    }
+}
+

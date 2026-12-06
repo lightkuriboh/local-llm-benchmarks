@@ -44,3 +44,17 @@ pub fn builtin_trial_prompt_suite() -> PromptSuite {
         ],
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_builtin_trial_prompt_suite() {
+        let s = builtin_trial_prompt_suite();
+        assert_eq!(s.prompts.len(), 3);
+        assert!(s.system_prompt_template.contains("{{workspace_dir}}"));
+        assert!(s.prompts.iter().all(|p| !p.prompt.is_empty()));
+    }
+}
+
