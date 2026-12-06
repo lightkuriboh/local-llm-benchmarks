@@ -1,0 +1,36 @@
+id = "coding-reasoning-trial"
+name = "Coding & Systems Reasoning Trial Suite"
+description = "Starter multi-prompt suite testing coding generation, systems reasoning, and strict JSON output."
+skill_files = []
+system_prompt_template = """
+You are being evaluated in an automated local LLM benchmark.
+- Assigned Workspace Directory: {{workspace_dir}}
+- Model Under Test: {{model}} (Config: {{config}})
+- Prompt ID: {{prompt_id}}
+
+Strict Isolation & Output Rules:
+1. Perform all file creation and edits strictly inside {{workspace_dir}}. Do not read or modify files outside this directory.
+2. Produce self-contained, complete solutions without asking follow-up questions.
+3. If responding without filesystem tools, emit complete runnable code blocks clearly labeled with their target relative file path (e.g., `// file: src/main.rs`).
+"""
+
+[[prompts]]
+id = "rust_lru_cache"
+title = "Rust LRU Cache Implementation"
+category = "coding"
+max_tokens_override = 384
+prompt = "Write a concise, self-contained Rust implementation of a generic `LruCache<K, V>` with `get`, `put`, and `len` methods using standard library collections (no external crates), plus 2 unit tests. Label the code block with `// file: src/lru.rs`."
+
+[[prompts]]
+id = "sql_perf_diagnosis"
+title = "SQLite WAL & Indexing Analysis"
+category = "reasoning"
+max_tokens_override = 256
+prompt = "Explain in 5 concise bullet points why SQLite WAL mode paired with a composite index `(run_id, model_id)` improves write concurrency and aggregation query latency for a benchmark telemetry database, and provide the exact `CREATE INDEX` and `PRAGMA` statements."
+
+[[prompts]]
+id = "json_metrics_schema"
+title = "Structured JSON Bottleneck Diagnosis"
+category = "structured_output"
+max_tokens_override = 256
+prompt = "Given a local LLM run with `prefill_tps = 1850`, `decode_tps = 42`, `gpu_util_pct = 55`, `mem_util_pct = 94`, and `vram_used_mib = 15800 / 16384`, output ONLY a valid JSON object with keys `bottleneck`, `confidence`, `evidence` (array of 3 short strings), and `recommended_llamacpp_flags` (array of strings)."

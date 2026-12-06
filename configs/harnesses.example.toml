@@ -1,0 +1,52 @@
+# Example Configurable Agentic Harness Profiles
+# All external harnesses automatically route through `bench-proxy` (http://127.0.0.1:<port>)
+# so TTFT, prefill tok/s, decode tok/s, ITL p95, and multi-turn tokens are measured identically.
+#
+# Supported placeholders:
+#   {{proxy_url}} {{proxy_openai_url}} {{proxy_ollama_url}}
+#   {{model}} {{workspace}} {{output_dir}}
+#   {{prompt}} {{prompt_file}} {{system_prompt}} {{system_prompt_file}}
+
+[[harnesses]]
+name = "opencode"
+kind = "open_code"
+binary = "opencode"
+args_template = ["-c", "{{workspace}}", "-p", "{{prompt}}", "-f", "json", "-q"]
+timeout_secs = 300
+inject_mcp_servers = true
+notes = "P0 OpenCode CLI non-interactive agent harness"
+
+[harnesses.env]
+OPENAI_API_BASE = "{{proxy_openai_url}}"
+OPENAI_BASE_URL = "{{proxy_openai_url}}"
+OPENAI_API_KEY = "llm-bench-local"
+OLLAMA_HOST = "{{proxy_ollama_url}}"
+
+[[harnesses]]
+name = "zed-acp"
+kind = "zed_acp"
+binary = "opencode"
+args_template = ["acp"]
+timeout_secs = 300
+inject_mcp_servers = true
+notes = "P0 Zed Agent Client Protocol (ACP) stdio runner"
+
+[harnesses.env]
+OPENAI_BASE_URL = "{{proxy_openai_url}}"
+OPENAI_API_KEY = "llm-bench-local"
+OLLAMA_HOST = "{{proxy_ollama_url}}"
+
+[[harnesses]]
+name = "aider"
+kind = "aider"
+binary = "aider"
+args_template = [
+  "--model", "openai/{{model}}",
+  "--openai-api-base", "{{proxy_openai_url}}",
+  "--openai-api-key", "llm-bench-local",
+  "--yes-always", "--no-auto-commits", "--no-git",
+  "--message", "{{prompt}}"
+]
+timeout_secs = 300
+inject_mcp_servers = false
+notes = "P1 Recommended deterministic headless coding harness"
