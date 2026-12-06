@@ -1,0 +1,20 @@
+[package]
+name = "bench-runner"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+bench-core = { path = "../bench-core" }
+bench-engines = { path = "../bench-engines" }
+bench-harness = { path = "../bench-harness" }
+bench-mcp = { path = "../bench-mcp" }
+bench-proxy = { path = "../bench-proxy" }
+bench-telemetry = { path = "../bench-telemetry" }
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
