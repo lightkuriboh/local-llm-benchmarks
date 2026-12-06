@@ -1,0 +1,423 @@
+use crate::{loopback_http_client, ChatCompletionOutput, ChatMessage, ToolCallRequest};
+use anyhow::{anyhow, Context, Result};
+use bench_core::{DiscoveredModel, EngineKind, OllamaRecipe, RawTurnCapture, SamplingParams};
+use futures::StreamExt;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Deserialize)]
+struct OllamaTagsResponse {
+    models: Vec<OllamaTagEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OllamaTagEntry {
+    name: String,
+    #[serde(default)]
+    size: u64,
+    #[serde(default)]
+    details: Option<OllamaModelDetails>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OllamaModelDetails {
+    family: Option<String>,
+    parameter_size: Option<String>,
+    quantization_level: Option<String>,
+}
+
+pub async fn check_ollama_health(base_url: &str) -> Result<String> {
+    let client = loopback_http_client(10)?;
+    let url = format!("{}/api/version", base_url.trim_end_matches('/'));
+    let resp = client
+        .get(&url)
+        .send()
+        .await
+        .with_context(|| format!("Cannot reach Ollama server at {}", base_url))?;
+    if !resp.status().is_success() {
+        return Err(anyhow!("Ollama health check failed: HTTP {}", resp.status()));
+    }
+    let val: Value = resp.json().await.unwrap_or_default();
+    Ok(val
+        .get("version")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown")
+        .to_string())
+}
+
+pub async fn discover_ollama_models(base_url: &str) -> Result<Vec<DiscoveredModel>> {
+    let client = loopback_http_client(15)?;
+    let url = format!("{}/api/tags", base_url.trim_end_matches('/'));
+    let resp = client
+        .get(&url)
+        .send()
+        .await
+        .with_context(|| format!("Failed querying Ollama models at {}", url))?;
+    if !resp.status().is_success() {
+        return Err(anyhow!("Ollama /api/tags failed: HTTP {}", resp.status()));
+    }
+    let tags: OllamaTagsResponse = resp.json().await?;
+    let mut out = Vec::with_capacity(tags.models.len());
+    for m in tags.models {
+        let gguf_path = resolve_ollama_gguf_blob(&m.name);
+        out.push(DiscoveredModel {
+            engine: EngineKind::Ollama,
+            model_id: m.name,
+            size_bytes: m.size,
+            family: m.details.as_ref().and_then(|d| d.family.clone()),
+            parameter_size: m.details.as_ref().and_then(|d| d.parameter_size.clone()),
+            quantization: m.details.as_ref().and_then(|d| d.quantization_level.clone()),
+            gguf_path,
+        });
+    }
+    Ok(out)
+}
+
+/// Resolve an Ollama model tag (e.g. `qwen2.5-coder:0.5b-q8`) to its underlying readable GGUF blob
+/// path on disk so `llama-server` can benchmark the exact same quantized weights!
+pub fn resolve_ollama_gguf_blob(model_tag: &str) -> Option<PathBuf> {
+    let cleaned = model_tag.strip_prefix("ollama://").unwrap_or(model_tag);
+    let (repo_part, tag_part) = match cleaned.split_once(':') {
+        Some((r, t)) => (r, t),
+        None => (cleaned, "latest"),
+    };
+    let (registry, namespace_repo) = if repo_part.matches('/').count() >= 2 {
+        let mut parts = repo_part.splitn(2, '/');
+        (parts.next().unwrap(), parts.next().unwrap().to_string())
+    } else if repo_part.contains('/') {
+        ("registry.ollama.ai", repo_part.to_string())
+    } else {
+        ("registry.ollama.ai", format!("library/{}", repo_part))
+    };
+
+    let mut candidate_roots: Vec<PathBuf> = Vec::new();
+    if let Ok(env_dir) = std::env::var("OLLAMA_MODELS") {
+        candidate_roots.push(PathBuf::from(env_dir));
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        candidate_roots.push(PathBuf::from(&home).join(".ollama/models"));
+    }
+    candidate_roots.push(PathBuf::from("/usr/share/ollama/.ollama/models"));
+    candidate_roots.push(PathBuf::from("/var/lib/ollama/.ollama/models"));
+
+    for root in candidate_roots {
+        let manifest_path = root
+            .join("manifests")
+            .join(registry)
+            .join(&namespace_repo)
+            .join(tag_part);
+        if let Some(blob) = parse_ollama_manifest_gguf(&root, &manifest_path) {
+            return Some(blob);
+        }
+    }
+    None
+}
+
+fn parse_ollama_manifest_gguf(models_root: &Path, manifest_path: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(manifest_path).ok()?;
+    let json: Value = serde_json::from_str(&text).ok()?;
+    let layers = json.get("layers")?.as_array()?;
+    for layer in layers {
+        let media = layer.get("mediaType").and_then(|v| v.as_str()).unwrap_or("");
+        if media == "application/vnd.ollama.image.model" {
+            let digest = layer.get("digest")?.as_str()?;
+            let blob_name = digest.replace(':', "-");
+            let blob_path = models_root.join("blobs").join(blob_name);
+            if blob_path.exists() {
+                return Some(blob_path);
+            }
+        }
+    }
+    None
+}
+
+/// Explicitly unload a model from Ollama VRAM (`keep_alive: 0`) so sequential runs stay isolated.
+pub async fn flush_ollama_model(base_url: &str, model_id: &str) -> Result<()> {
+    let client = loopback_http_client(30)?;
+    let url = format!("{}/api/generate", base_url.trim_end_matches('/'));
+    let _ = client
+        .post(&url)
+        .json(&json!({
+            "model": model_id,
+            "prompt": "",
+            "keep_alive": 0
+        }))
+        .send()
+        .await;
+
+    // Poll /api/ps briefly up to 3s for unload confirmation
+    let ps_url = format!("{}/api/ps", base_url.trim_end_matches('/'));
+    for _ in 0..10 {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        if let Ok(resp) = client.get(&ps_url).send().await {
+            if let Ok(v) = resp.json::<Value>().await {
+                let still_loaded = v
+                    .get("models")
+                    .and_then(|m| m.as_array())
+                    .map(|arr| {
+                        arr.iter().any(|item| {
+                            item.get("name").and_then(|n| n.as_str()) == Some(model_id)
+                        })
+                    })
+                    .unwrap_or(false);
+                if !still_loaded {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Stream a chat completion directly from Ollama `/api/chat`, capturing exact engine timings
+/// (`load_duration`, `prompt_eval_duration`, `eval_duration`, token counts) AND client-side TTFT/ITL.
+#[allow(clippy::too_many_arguments)]
+pub async fn stream_ollama_chat<F>(
+    base_url: &str,
+    model_id: &str,
+    recipe: &OllamaRecipe,
+    messages: &[ChatMessage],
+    sampling: &SamplingParams,
+    tools: &[Value],
+    max_tokens_override: Option<u32>,
+    mut on_delta: F,
+) -> Result<ChatCompletionOutput>
+where
+    F: FnMut(&str) + Send,
+{
+    let client = loopback_http_client(600)?;
+    let url = format!("{}/api/chat", base_url.trim_end_matches('/'));
+
+    let mut ollama_messages = Vec::with_capacity(messages.len());
+    let mut prompt_chars = 0_usize;
+    for m in messages {
+        prompt_chars += m.content.len();
+        let mut obj = json!({
+            "role": m.role,
+            "content": m.content,
+        });
+        if let Some(tcs) = &m.tool_calls {
+            let formatted: Vec<Value> = tcs
+                .iter()
+                .map(|tc| {
+                    json!({
+                        "function": {
+                            "name": tc.name,
+                            "arguments": tc.arguments
+                        }
+                    })
+                })
+                .collect();
+            obj["tool_calls"] = Value::Array(formatted);
+        }
+        ollama_messages.push(obj);
+    }
+
+    let mut options = serde_json::Map::new();
+    options.insert("temperature".to_string(), json!(sampling.temperature));
+    options.insert("top_p".to_string(), json!(sampling.top_p));
+    options.insert(
+        "num_predict".to_string(),
+        json!(max_tokens_override.unwrap_or(sampling.max_tokens) as i64),
+    );
+    if let Some(seed) = sampling.seed {
+        options.insert("seed".to_string(), json!(seed));
+    }
+    if let Some(rp) = sampling.repeat_penalty {
+        options.insert("repeat_penalty".to_string(), json!(rp));
+    }
+    if let Some(ctx) = recipe.num_ctx {
+        options.insert("num_ctx".to_string(), json!(ctx));
+    }
+    if let Some(ngpu) = recipe.num_gpu {
+        options.insert("num_gpu".to_string(), json!(ngpu));
+    }
+    if let Some(nt) = recipe.num_thread {
+        options.insert("num_thread".to_string(), json!(nt));
+    }
+
+    let mut body = json!({
+        "model": model_id,
+        "messages": ollama_messages,
+        "stream": true,
+        "keep_alive": recipe.keep_alive,
+        "options": Value::Object(options),
+    });
+    if !tools.is_empty() {
+        body["tools"] = Value::Array(tools.to_vec());
+    }
+
+    let t_start = Instant::now();
+    let resp = client
+        .post(&url)
+        .json(&body)
+        .send()
+        .await
+        .with_context(|| format!("Ollama request failed at {}", url))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        return Err(anyhow!("Ollama /api/chat HTTP {}: {}", status, text));
+    }
+
+    let mut stream = resp.bytes_stream();
+    let mut buffer = Vec::<u8>::new();
+    let mut content = String::new();
+    let mut reasoning = String::new();
+    let mut tool_calls = Vec::<ToolCallRequest>::new();
+
+    let mut first_token_at: Option<Instant> = None;
+    let mut last_token_at: Option<Instant> = None;
+    let mut chunk_itl_ms = Vec::<f64>::new();
+
+    let mut load_duration_ms = None;
+    let mut engine_prefill_ms = None;
+    let mut engine_decode_ms = None;
+    let mut prompt_tokens = None;
+    let mut completion_tokens = None;
+    let mut stop_reason = None;
+
+    while let Some(chunk_res) = stream.next().await {
+        let bytes = chunk_res?;
+        buffer.extend_from_slice(&bytes);
+
+        while let Some(pos) = buffer.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = buffer.drain(..=pos).collect();
+            let line_str = String::from_utf8_lossy(&line);
+            let trimmed = line_str.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            if let Some(err) = val.get("error").and_then(|e| e.as_str()) {
+                return Err(anyhow!("Ollama stream error: {}", err));
+            }
+
+            let now = Instant::now();
+            let mut emitted_any = false;
+
+            if let Some(msg) = val.get("message") {
+                if let Some(think) = msg.get("thinking").and_then(|v| v.as_str()) {
+                    if !think.is_empty() {
+                        reasoning.push_str(think);
+                        emitted_any = true;
+                    }
+                }
+                if let Some(delta) = msg.get("content").and_then(|v| v.as_str()) {
+                    if !delta.is_empty() {
+                        content.push_str(delta);
+                        on_delta(delta);
+                        emitted_any = true;
+                    }
+                }
+                if let Some(tcs) = msg.get("tool_calls").and_then(|v| v.as_array()) {
+                    for (idx, tc) in tcs.iter().enumerate() {
+                        if let Some(func) = tc.get("function") {
+                            let name = func
+                                .get("name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("unknown")
+                                .to_string();
+                            let args = func.get("arguments").cloned().unwrap_or(json!({}));
+                            tool_calls.push(ToolCallRequest {
+                                id: format!("ollama_call_{}", idx),
+                                name,
+                                arguments: args,
+                            });
+                            emitted_any = true;
+                        }
+                    }
+                }
+            }
+
+            if emitted_any {
+                if first_token_at.is_none() {
+                    first_token_at = Some(now);
+                } else if let Some(prev) = last_token_at {
+                    chunk_itl_ms.push(now.duration_since(prev).as_secs_f64() * 1000.0);
+                }
+                last_token_at = Some(now);
+            }
+
+            if val.get("done").and_then(|d| d.as_bool()).unwrap_or(false) {
+                load_duration_ms = val
+                    .get("load_duration")
+                    .and_then(|v| v.as_u64())
+                    .map(|ns| (ns as f64) / 1_000_000.0);
+                engine_prefill_ms = val
+                    .get("prompt_eval_duration")
+                    .and_then(|v| v.as_u64())
+                    .map(|ns| (ns as f64) / 1_000_000.0);
+                engine_decode_ms = val
+                    .get("eval_duration")
+                    .and_then(|v| v.as_u64())
+                    .map(|ns| (ns as f64) / 1_000_000.0);
+                prompt_tokens = val.get("prompt_eval_count").and_then(|v| v.as_u64());
+                completion_tokens = val.get("eval_count").and_then(|v| v.as_u64());
+                stop_reason = val
+                    .get("done_reason")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+            }
+        }
+    }
+
+    let e2e_ms = t_start.elapsed().as_secs_f64() * 1000.0;
+    let ttft_ms = first_token_at
+        .map(|t| t.duration_since(t_start).as_secs_f64() * 1000.0)
+        .unwrap_or(e2e_ms);
+    let client_decode_ms = match (first_token_at, last_token_at) {
+        (Some(f), Some(l)) => l.duration_since(f).as_secs_f64() * 1000.0,
+        _ => 0.0,
+    };
+
+    // Extract inline <think>...</think> blocks if model emitted reasoning inline
+    let (clean_content, inline_reasoning) = split_inline_think_tags(&content);
+    if !inline_reasoning.is_empty() && reasoning.is_empty() {
+        reasoning = inline_reasoning;
+    }
+
+    let turn = RawTurnCapture {
+        load_duration_ms,
+        ttft_ms,
+        engine_prefill_ms,
+        engine_decode_ms,
+        client_decode_ms,
+        e2e_ms,
+        chunk_itl_ms,
+        prompt_tokens,
+        cached_prompt_tokens: 0,
+        completion_tokens,
+        reasoning_chars: reasoning.len(),
+        content_chars: clean_content.len(),
+        prompt_chars,
+        stop_reason,
+        tool_calls_count: tool_calls.len() as u32,
+        from_proxy: false,
+    };
+
+    Ok(ChatCompletionOutput {
+        content,
+        reasoning,
+        tool_calls,
+        turn,
+    })
+}
+
+pub fn split_inline_think_tags(text: &str) -> (String, String) {
+    if let (Some(start), Some(end)) = (text.find("<think>"), text.find("</think>")) {
+        if end > start {
+            let think = text[start + 7..end].trim().to_string();
+            let mut rest = String::new();
+            rest.push_str(&text[..start]);
+            rest.push_str(&text[end + 8..]);
+            return (rest.trim().to_string(), think);
+        }
+    }
+    (text.to_string(), String::new())
+}
