@@ -245,7 +245,8 @@ impl GpuRunConfig {
             sched_spread: Some(gpus.len() >= 2),
             gpu_overhead_mib: Some(256),
             flash_attention: Some(true),
-            kv_cache_type: Some("q8_0".to_string()),
+            // Prefer f16 KV when combined multi-GPU VRAM >= 24 GiB to avoid Q8_0 KV dequantization overhead
+            kv_cache_type: Some(if total_vram >= 24_576.0 { "f16" } else { "q8_0" }.to_string()),
             num_parallel: Some(1),
             extra_env: BTreeMap::new(),
         }
@@ -580,17 +581,22 @@ pub fn default_gpu_configs_for_hardware(gpus: &[GpuSnapshot]) -> Vec<GpuRunConfi
     configs
 }
 
-/// Extended multi-GPU tuning preset matrix (adds row-split and f16-KV variants alongside defaults)
-/// for systematic multi-GPU hyperparameter sweeps.
+/// Extended multi-GPU tuning preset matrix (adds Q8_0 KV, no-spread, and row-split variants
+/// alongside hardware defaults) for systematic multi-GPU hyperparameter sweeps.
 pub fn tuning_gpu_configs_for_hardware(gpus: &[GpuSnapshot]) -> Vec<GpuRunConfig> {
     let mut configs = default_gpu_configs_for_hardware(gpus);
     if gpus.len() >= 2 {
-        let mut f16_layer =
-            GpuRunConfig::multi_from_snapshots(gpus, "layer", "multi-gpu-layer-f16kv");
-        f16_layer.kv_cache_type = Some("f16".to_string());
-        configs.push(f16_layer);
+        let mut q8_layer =
+            GpuRunConfig::multi_from_snapshots(gpus, "layer", "multi-gpu-layer-q8kv");
+        q8_layer.kv_cache_type = Some("q8_0".to_string());
+        configs.push(q8_layer);
 
-        let row_split = GpuRunConfig::multi_from_snapshots(gpus, "row", "multi-gpu-row-q8kv");
+        let mut no_spread =
+            GpuRunConfig::multi_from_snapshots(gpus, "layer", "multi-gpu-layer-nospread");
+        no_spread.sched_spread = Some(false);
+        configs.push(no_spread);
+
+        let row_split = GpuRunConfig::multi_from_snapshots(gpus, "row", "multi-gpu-row-f16kv");
         configs.push(row_split);
     }
     configs
@@ -1508,10 +1514,19 @@ mod tests {
         assert_eq!(defaults[2].tensor_split.as_deref(), Some("0.40,0.60"));
         assert_eq!(defaults[2].main_gpu, Some(1));
         assert_eq!(defaults[2].sched_spread, Some(true));
+        assert_eq!(defaults[2].kv_cache_type.as_deref(), Some("f16"));
 
         let tuning = tuning_gpu_configs_for_hardware(&gpus);
-        assert!(tuning.len() >= 5);
+        assert!(tuning.len() >= 6);
         assert!(tuning.iter().any(|c| c.split_mode.as_deref() == Some("row")));
+        assert!(tuning
+            .iter()
+            .any(|c| c.profile_name == "multi-gpu-layer-q8kv"
+                && c.kv_cache_type.as_deref() == Some("q8_0")));
+        assert!(tuning
+            .iter()
+            .any(|c| c.profile_name == "multi-gpu-layer-nospread"
+                && c.sched_spread == Some(false)));
 
         // Verify strict single-GPU isolation environment prefers UUID + disables Vulkan
         let env0: BTreeMap<String, String> = defaults[0].isolation_env(true).into_iter().collect();

@@ -247,7 +247,10 @@ impl ActiveEngineSession {
                     if gpu_cfg.mode == GpuSelectionMode::CpuOnly {
                         effective.num_gpu = Some(0);
                     }
-                    if effective.main_gpu.is_none() {
+                    // When OLLAMA_SCHED_SPREAD=1 is requested on multi-GPU, omit options.main_gpu
+                    // so Ollama's scheduler distributes layers across all visible GPUs instead of
+                    // pinning a single-fit model to one device.
+                    if effective.main_gpu.is_none() && gpu_cfg.sched_spread != Some(true) {
                         effective.main_gpu = gpu_cfg.local_main_gpu();
                     }
                 }

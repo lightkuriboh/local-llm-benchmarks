@@ -1,4 +1,4 @@
-use crate::ollama::resolve_ollama_gguf_blob;
+use crate::ollama::{resolve_ollama_gguf_blob, resolve_ollama_mmproj_blob};
 use crate::{
     configure_process_group, format_stderr_tail, pick_ephemeral_port, shared_loopback_client,
     spawn_stderr_ring, start_kill_process_group, terminate_child_process_group,
@@ -30,14 +30,24 @@ impl LlamaCppSession {
         })?;
 
         let model_path = resolve_model_path(&recipe.model_source)?;
-        let port = if recipe.port == 0 {
+        let mut effective_recipe = recipe.clone();
+        if effective_recipe.mmproj_path.is_none() {
+            if let Some(mmproj) = resolve_ollama_mmproj_blob(&recipe.model_source) {
+                tracing::info!(
+                    "Auto-resolved Ollama vision projector (--mmproj) for '{}'",
+                    recipe.model_source
+                );
+                effective_recipe.mmproj_path = Some(mmproj);
+            }
+        }
+        let port = if effective_recipe.port == 0 {
             pick_ephemeral_port()?
         } else {
-            recipe.port
+            effective_recipe.port
         };
         let base_url = format!("http://127.0.0.1:{}", port);
 
-        let args = build_llama_server_args(recipe, &model_path, port);
+        let args = build_llama_server_args(&effective_recipe, &model_path, port);
         tracing::info!(
             "Spawning llama-server: {} {}",
             binary.display(),
