@@ -172,9 +172,17 @@ pub fn show(app: &mut BenchDesktopApp, ui: &mut egui::Ui) {
                     });
                 }
                 if let Some(id) = delete_target_id {
-                    let _ = app.store.delete_config("model_target", &id);
-                    app.selected_recipe_ids.remove(&id);
-                    app.saved_targets = app.store.load_saved_targets().unwrap_or_default();
+                    match app.store.delete_config("model_target", &id) {
+                        Ok(_) => {
+                            app.selected_recipe_ids.remove(&id);
+                            app.saved_targets = app.store.load_saved_targets().unwrap_or_default();
+                            app.config_feedback = format!("Deleted recipe '{}'", id);
+                        }
+                        Err(e) => {
+                            tracing::warn!("Failed deleting recipe '{}': {}", id, e);
+                            app.config_feedback = format!("Delete failed: {}", e);
+                        }
+                    }
                 }
             });
 
@@ -226,15 +234,9 @@ pub fn show(app: &mut BenchDesktopApp, ui: &mut egui::Ui) {
                     .small()
                     .weak(),
                 );
-                let exe_path = std::env::current_exe()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|_| "llm-bench".into());
-                let mut snippet = format!(
-                    "{{\n  \"mcpServers\": {{\n    \"llm-bench\": {{\n      \"command\": \"{}\",\n      \"args\": [\"mcp-serve\"]\n    }}\n  }}\n}}",
-                    exe_path
-                );
+                let mut snippet_view = app.mcp_snippet_text.as_str();
                 ui.add(
-                    egui::TextEdit::multiline(&mut snippet)
+                    egui::TextEdit::multiline(&mut snippet_view)
                         .desired_rows(7)
                         .desired_width(f32::INFINITY)
                         .code_editor(),
@@ -273,11 +275,20 @@ pub fn show(app: &mut BenchDesktopApp, ui: &mut egui::Ui) {
                             env: BTreeMap::new(),
                             enabled: true,
                         };
-                        let _ = app.store.save_config("mcp_server", &cfg.name, &cfg);
-                        app.mcp_servers = app.store.load_saved_mcp_servers().unwrap_or_default();
-                        app.draft_mcp_name.clear();
-                        app.draft_mcp_cmd.clear();
-                        app.draft_mcp_args.clear();
+                        match app.store.save_config("mcp_server", &cfg.name, &cfg) {
+                            Ok(_) => {
+                                app.mcp_servers =
+                                    app.store.load_saved_mcp_servers().unwrap_or_default();
+                                app.config_feedback = format!("Added MCP server '{}'", cfg.name);
+                                app.draft_mcp_name.clear();
+                                app.draft_mcp_cmd.clear();
+                                app.draft_mcp_args.clear();
+                            }
+                            Err(e) => {
+                                tracing::warn!("Failed saving MCP server '{}': {}", cfg.name, e);
+                                app.config_feedback = format!("Save MCP server failed: {}", e);
+                            }
+                        }
                     }
                 });
 
@@ -291,7 +302,10 @@ pub fn show(app: &mut BenchDesktopApp, ui: &mut egui::Ui) {
                             )
                             .changed()
                         {
-                            let _ = app.store.save_config("mcp_server", &srv.name, srv);
+                            if let Err(e) = app.store.save_config("mcp_server", &srv.name, srv) {
+                                tracing::warn!("Failed updating MCP server '{}': {}", srv.name, e);
+                                app.config_feedback = format!("Update MCP server failed: {}", e);
+                            }
                         }
                         if ui.small_button("🗑").clicked() {
                             del_mcp = Some(srv.name.clone());
@@ -299,8 +313,17 @@ pub fn show(app: &mut BenchDesktopApp, ui: &mut egui::Ui) {
                     });
                 }
                 if let Some(name) = del_mcp {
-                    let _ = app.store.delete_config("mcp_server", &name);
-                    app.mcp_servers = app.store.load_saved_mcp_servers().unwrap_or_default();
+                    match app.store.delete_config("mcp_server", &name) {
+                        Ok(_) => {
+                            app.mcp_servers =
+                                app.store.load_saved_mcp_servers().unwrap_or_default();
+                            app.config_feedback = format!("Deleted MCP server '{}'", name);
+                        }
+                        Err(e) => {
+                            tracing::warn!("Failed deleting MCP server '{}': {}", name, e);
+                            app.config_feedback = format!("Delete MCP server failed: {}", e);
+                        }
+                    }
                 }
             });
         });

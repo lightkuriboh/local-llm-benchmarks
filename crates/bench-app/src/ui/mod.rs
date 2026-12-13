@@ -22,10 +22,12 @@ use bench_telemetry::HardwareMonitor;
 use eframe::egui;
 use std::collections::{BTreeSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
+
+type InspectorCacheKey = (String, InspectorFileTab, Option<String>);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTab {
@@ -67,13 +69,15 @@ pub struct BenchDesktopApp {
     llama_server_path: Option<PathBuf>,
     zed_acp_agents: Vec<String>,
 
-    // Live hardware polling (1 Hz)
+    // Live hardware polling (1 Hz on dedicated background task — never blocks UI thread)
     live_hw_history: VecDeque<TelemetrySample>,
-    last_hw_poll: Instant,
+    hw_rx: mpsc::UnboundedReceiver<TelemetrySample>,
+    hw_poll_stop: Arc<AtomicBool>,
 
     // Discovered models & saved recipes
-    discovered_models: Arc<Mutex<Vec<DiscoveredModel>>>,
-    discovery_status: Arc<Mutex<String>>,
+    discovered_models: Vec<DiscoveredModel>,
+    discovery_status: String,
+    discovery_rx: Option<mpsc::UnboundedReceiver<Result<Vec<DiscoveredModel>, String>>>,
     saved_targets: Vec<ModelTarget>,
     selected_ollama_models: BTreeSet<String>,
     selected_recipe_ids: BTreeSet<String>,
@@ -111,12 +115,16 @@ pub struct BenchDesktopApp {
     chart_metric: ChartMetric,
     export_feedback: String,
 
-    // Output Inspector state
+    // Output Inspector state (cached file view to avoid synchronous disk reads every frame)
     inspector_trial_id: Option<String>,
     inspector_tab: InspectorFileTab,
     inspector_selected_ws_file: Option<String>,
+    inspector_cache_key: Option<InspectorCacheKey>,
+    inspector_cached_content: String,
+    inspector_feedback: String,
 
     // Config editor draft state
+    mcp_snippet_text: String,
     draft_llama_name: String,
     draft_llama_model_label: String,
     draft_llama: LlamaCppRecipe,
@@ -182,6 +190,43 @@ impl BenchDesktopApp {
         let mut live_hw_history = VecDeque::with_capacity(120);
         live_hw_history.push_back(initial_sample);
 
+        // Start off-thread 1 Hz live hardware sampler so GPU queries never block the egui thread
+        let (hw_tx, hw_rx) = mpsc::unbounded_channel();
+        let hw_poll_stop = Arc::new(AtomicBool::new(false));
+        {
+            let mon_bg = Arc::clone(&monitor);
+            let stop_bg = Arc::clone(&hw_poll_stop);
+            let t0 = Instant::now();
+            rt.spawn(async move {
+                let mut ticker = tokio::time::interval(Duration::from_secs(1));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                ticker.tick().await;
+                while !stop_bg.load(Ordering::Relaxed) {
+                    ticker.tick().await;
+                    if stop_bg.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    let mon = Arc::clone(&mon_bg);
+                    if let Ok(sample) =
+                        tokio::task::spawn_blocking(move || mon.sample(elapsed_ms)).await
+                    {
+                        if hw_tx.send(sample).is_err() {
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+
+        let exe_path = std::env::current_exe()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| "llm-bench".into());
+        let mcp_snippet_text = format!(
+            "{{\n  \"mcpServers\": {{\n    \"llm-bench\": {{\n      \"command\": \"{}\",\n      \"args\": [\"mcp-serve\"]\n    }}\n  }}\n}}",
+            exe_path
+        );
+
         let mut harnesses = default_harness_presets();
         for saved in store.load_saved_harnesses().unwrap_or_default() {
             if let Some(slot) = harnesses.iter_mut().find(|h| h.name == saved.name) {
@@ -209,9 +254,11 @@ impl BenchDesktopApp {
             llama_server_path: find_llama_server_binary(None),
             zed_acp_agents: discover_zed_external_agents(),
             live_hw_history,
-            last_hw_poll: Instant::now(),
-            discovered_models: Arc::new(Mutex::new(Vec::new())),
-            discovery_status: Arc::new(Mutex::new("Discovering local Ollama models...".into())),
+            hw_rx,
+            hw_poll_stop,
+            discovered_models: Vec::new(),
+            discovery_status: "Discovering local Ollama models...".into(),
+            discovery_rx: None,
             saved_targets,
             selected_ollama_models: BTreeSet::new(),
             selected_recipe_ids: BTreeSet::new(),
@@ -246,6 +293,10 @@ impl BenchDesktopApp {
             inspector_trial_id: None,
             inspector_tab: InspectorFileTab::Response,
             inspector_selected_ws_file: None,
+            inspector_cache_key: None,
+            inspector_cached_content: String::new(),
+            inspector_feedback: String::new(),
+            mcp_snippet_text,
             draft_llama_name: "fa-q8kv".into(),
             draft_llama_model_label: "qwen2.5-coder:0.5b-q8".into(),
             draft_llama: LlamaCppRecipe {
@@ -267,23 +318,84 @@ impl BenchDesktopApp {
         app
     }
 
-    pub(crate) fn trigger_model_discovery(&self) {
+    pub(crate) fn trigger_model_discovery(&mut self) {
         let url = self.ollama_url.clone();
-        let models_arc = Arc::clone(&self.discovered_models);
-        let status_arc = Arc::clone(&self.discovery_status);
-        *status_arc.lock().unwrap() = format!("Querying {}...", url);
+        self.discovery_status = format!("Querying {}...", url);
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.discovery_rx = Some(rx);
         self.rt.spawn(async move {
-            match discover_ollama_models(&url).await {
-                Ok(list) => {
-                    let n = list.len();
-                    *models_arc.lock().unwrap() = list;
-                    *status_arc.lock().unwrap() = format!("Found {} Ollama models", n);
+            let res = discover_ollama_models(&url).await.map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        });
+    }
+
+    fn drain_discovery_events(&mut self) {
+        let mut finished = false;
+        if let Some(rx) = self.discovery_rx.as_mut() {
+            while let Ok(res) = rx.try_recv() {
+                match res {
+                    Ok(list) => {
+                        self.discovery_status = format!("Found {} Ollama models", list.len());
+                        self.discovered_models = list;
+                    }
+                    Err(e) => {
+                        tracing::debug!("GUI Ollama model discovery failed: {}", e);
+                        self.discovery_status = format!("Ollama unavailable: {}", e);
+                    }
                 }
-                Err(e) => {
-                    *status_arc.lock().unwrap() = format!("Ollama unavailable: {}", e);
+                finished = true;
+            }
+        }
+        if finished {
+            self.discovery_rx = None;
+        }
+    }
+
+    pub(crate) fn invalidate_inspector_cache(&mut self) {
+        self.inspector_cache_key = None;
+    }
+
+    pub(crate) fn ensure_inspector_content(&mut self, trial: &TrialResult) {
+        let key: InspectorCacheKey = (
+            trial.id.clone(),
+            self.inspector_tab,
+            self.inspector_selected_ws_file.clone(),
+        );
+        if self.inspector_cache_key.as_ref() == Some(&key) {
+            return;
+        }
+        let content = match self.inspector_tab {
+            InspectorFileTab::Response => {
+                std::fs::read_to_string(trial.output_dir.join("response.md"))
+                    .unwrap_or_else(|_| "(response.md not found)".into())
+            }
+            InspectorFileTab::Prompt => {
+                std::fs::read_to_string(trial.output_dir.join("prompt.md"))
+                    .unwrap_or_else(|_| "(prompt.md not found)".into())
+            }
+            InspectorFileTab::Metadata => {
+                std::fs::read_to_string(trial.output_dir.join("metadata.json"))
+                    .unwrap_or_else(|_| "(metadata.json not found)".into())
+            }
+            InspectorFileTab::ProxyTrace => {
+                std::fs::read_to_string(trial.output_dir.join("proxy_trace.jsonl"))
+                    .unwrap_or_else(|_| "(No proxy trace — trial ran in Direct mode)".into())
+            }
+            InspectorFileTab::HarnessLog => {
+                std::fs::read_to_string(trial.output_dir.join("harness.log"))
+                    .unwrap_or_else(|_| "(No external harness log for this trial)".into())
+            }
+            InspectorFileTab::WorkspaceFiles => {
+                if let Some(rel) = &self.inspector_selected_ws_file {
+                    std::fs::read_to_string(trial.workspace_dir.join(rel))
+                        .unwrap_or_else(|_| format!("Cannot read {}", rel))
+                } else {
+                    "Select a created file from the middle pane to inspect it.".into()
                 }
             }
-        });
+        };
+        self.inspector_cached_content = content;
+        self.inspector_cache_key = Some(key);
     }
 
     pub(crate) fn refresh_runs(&mut self) {
@@ -307,6 +419,7 @@ impl BenchDesktopApp {
             self.selected_trial_samples.clear();
             self.inspector_trial_id = None;
         }
+        self.invalidate_inspector_cache();
     }
 
     pub(crate) fn select_trial_for_plot(&mut self, trial_id: &str) {
@@ -446,11 +559,7 @@ impl BenchDesktopApp {
                     self.push_log(self.active_banner.clone());
                 }
                 RunnerEvent::StreamDelta { text } => {
-                    self.live_stream_buf.push_str(&text);
-                    if self.live_stream_buf.len() > 24_000 {
-                        let drain_to = self.live_stream_buf.len() - 16_000;
-                        self.live_stream_buf.drain(..drain_to);
-                    }
+                    append_and_truncate_stream(&mut self.live_stream_buf, &text);
                 }
                 RunnerEvent::TrialCompleted { trial } => {
                     self.push_log(format!(
@@ -489,11 +598,8 @@ impl BenchDesktopApp {
         self.event_log.push_back(msg);
     }
 
-    fn poll_live_hardware(&mut self) {
-        if self.last_hw_poll.elapsed() >= Duration::from_secs(1) {
-            self.last_hw_poll = Instant::now();
-            let elapsed = self.live_hw_history.len() as f64;
-            let sample = self.monitor.sample(elapsed * 1000.0);
+    fn drain_live_hardware(&mut self) {
+        while let Ok(sample) = self.hw_rx.try_recv() {
             if self.live_hw_history.len() >= 120 {
                 self.live_hw_history.pop_front();
             }
@@ -503,9 +609,18 @@ impl BenchDesktopApp {
 }
 
 impl eframe::App for BenchDesktopApp {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.hw_poll_stop.store(true, Ordering::Relaxed);
+        if self.is_running {
+            tracing::info!("GUI closing while benchmark is running; signalling cancellation");
+            self.cancel_flag.store(true, Ordering::Relaxed);
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_runner_events();
-        self.poll_live_hardware();
+        self.drain_discovery_events();
+        self.drain_live_hardware();
 
         // Keep UI smoothly refreshing during active runs or on hardware dashboard
         if self.is_running || self.active_tab == ActiveTab::Hardware {
@@ -546,16 +661,22 @@ impl eframe::App for BenchDesktopApp {
                     if let Some(latest) = self.live_hw_history.back() {
                         let total_vram: f64 = latest.gpus.iter().map(|g| g.vram_used_mib).sum();
                         let max_vram: f64 = latest.gpus.iter().map(|g| g.vram_total_mib).sum();
-                        let total_w: f32 =
-                            latest.gpus.iter().filter_map(|g| g.power_watts).sum();
+                        let any_power = latest.gpus.iter().any(|g| g.power_watts.is_some());
+                        let power_str = if any_power {
+                            let total_w: f32 =
+                                latest.gpus.iter().filter_map(|g| g.power_watts).sum();
+                            format!("{:.0}W", total_w)
+                        } else {
+                            "N/A".to_string()
+                        };
                         ui.label(
                             egui::RichText::new(format!(
-                                "{} | {} GPU(s) | VRAM {:.1}/{:.1} GiB | {:.0}W | CPU {:.0}%",
+                                "{} | {} GPU(s) | VRAM {:.1}/{:.1} GiB | {} | CPU {:.0}%",
                                 self.env_snapshot.telemetry_backend,
                                 latest.gpus.len(),
                                 total_vram / 1024.0,
                                 max_vram / 1024.0,
-                                total_w,
+                                power_str,
                                 latest.cpu_util_pct
                             ))
                             .small()
@@ -575,5 +696,33 @@ impl eframe::App for BenchDesktopApp {
             ActiveTab::Config => config_tab::show(self, ui),
             ActiveTab::Hardware => hardware_tab::show(self, ui),
         });
+    }
+}
+
+pub(crate) fn append_and_truncate_stream(buf: &mut String, delta: &str) {
+    buf.push_str(delta);
+    if buf.len() > 24_000 {
+        let mut drain_to = buf.len() - 16_000;
+        while drain_to < buf.len() && !buf.is_char_boundary(drain_to) {
+            drain_to += 1;
+        }
+        buf.drain(..drain_to);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_live_stream_truncate_multibyte_utf8_no_panic() {
+        let mut buf = String::new();
+        // Mix 3-byte (— / 中) and 4-byte (🚀) UTF-8 characters so len - 16_000 lands mid-char
+        let chunk = "a—🚀日本語→Δ";
+        for _ in 0..2_000 {
+            append_and_truncate_stream(&mut buf, chunk);
+        }
+        assert!(buf.len() <= 24_000);
+        assert!(buf.len() >= 15_900);
     }
 }

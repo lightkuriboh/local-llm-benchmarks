@@ -1,6 +1,6 @@
 use crate::presets::builtin_trial_prompt_suite;
 use crate::ui::BenchDesktopApp;
-use bench_core::{EngineRecipe, LlamaCppRecipe, ModelTarget, PromptItem};
+use bench_core::{LlamaCppRecipe, ModelTarget, PromptItem};
 use eframe::egui;
 use std::sync::atomic::Ordering;
 
@@ -18,23 +18,21 @@ pub fn show(app: &mut BenchDesktopApp, ui: &mut egui::Ui) {
                         app.trigger_model_discovery();
                     }
                 });
-                let disc_status = app.discovery_status.lock().unwrap().clone();
-                ui.label(egui::RichText::new(disc_status).small().weak());
+                ui.label(egui::RichText::new(&app.discovery_status).small().weak());
 
                 ui.add_space(6.0);
-                let discovered = app.discovered_models.lock().unwrap().clone();
                 let mut quick_add_llama: Option<(String, String)> = None;
 
                 egui::Frame::group(ui.style()).show(ui, |ui| {
                     ui.strong("Ollama Models (P0)");
-                    if discovered.is_empty() {
+                    if app.discovered_models.is_empty() {
                         ui.label("No Ollama models discovered yet.");
                     } else {
                         egui::ScrollArea::vertical()
                             .id_salt("ollama_model_list")
                             .max_height(190.0)
                             .show(ui, |ui| {
-                                for m in &discovered {
+                                for m in &app.discovered_models {
                                     ui.horizontal(|ui| {
                                         let mut checked =
                                             app.selected_ollama_models.contains(&m.model_id);
@@ -75,12 +73,21 @@ pub fn show(app: &mut BenchDesktopApp, ui: &mut egui::Ui) {
                 });
 
                 if let Some((model_id, source)) = quick_add_llama {
-                    let mut recipe = LlamaCppRecipe::default();
-                    recipe.model_source = source;
+                    let recipe = LlamaCppRecipe {
+                        model_source: source,
+                        ..Default::default()
+                    };
                     let target = ModelTarget::llamacpp(&model_id, "fa-on-f16kv", recipe);
-                    let _ = app.store.save_config("model_target", &target.id, &target);
-                    app.selected_recipe_ids.insert(target.id.clone());
-                    app.saved_targets = app.store.load_saved_targets().unwrap_or_default();
+                    match app.store.save_config("model_target", &target.id, &target) {
+                        Ok(_) => {
+                            app.selected_recipe_ids.insert(target.id.clone());
+                            app.saved_targets = app.store.load_saved_targets().unwrap_or_default();
+                        }
+                        Err(e) => {
+                            tracing::warn!("Failed saving quick llama.cpp recipe: {}", e);
+                            app.active_banner = format!("Failed saving llama.cpp recipe: {}", e);
+                        }
+                    }
                 }
 
                 ui.add_space(6.0);
@@ -217,10 +224,17 @@ pub fn show(app: &mut BenchDesktopApp, ui: &mut egui::Ui) {
                         app.suite = builtin_trial_prompt_suite();
                     }
                     if ui.small_button("+ Add Prompt").clicked() {
-                        let idx = app.suite.prompts.len() + 1;
+                        let next_num = app
+                            .suite
+                            .prompts
+                            .iter()
+                            .filter_map(|p| p.id.strip_prefix("prompt_")?.parse::<usize>().ok())
+                            .max()
+                            .unwrap_or(app.suite.prompts.len())
+                            + 1;
                         app.suite.prompts.push(PromptItem {
-                            id: format!("prompt_{}", idx),
-                            title: format!("Custom Prompt {}", idx),
+                            id: format!("prompt_{}", next_num),
+                            title: format!("Custom Prompt {}", next_num),
                             category: "custom".into(),
                             prompt: String::new(),
                             system_prompt_override: None,
@@ -312,7 +326,4 @@ pub fn show(app: &mut BenchDesktopApp, ui: &mut egui::Ui) {
                 });
             });
     });
-
-    // Silence unused import warning if EngineRecipe wasn't directly matched here
-    let _ = EngineRecipe::Ollama;
 }

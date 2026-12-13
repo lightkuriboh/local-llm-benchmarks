@@ -9,13 +9,16 @@ use bench_core::{
 };
 use bench_engines::llamacpp::find_llama_server_binary;
 use bench_engines::ollama::discover_ollama_models;
-use bench_harness::{default_harness_presets, detect_harness_availability, discover_zed_external_agents};
+use bench_harness::{
+    default_harness_presets, detect_harness_availability, discover_zed_external_agents,
+    find_harness_preset,
+};
 use bench_mcp::run_stdio_mcp_server;
 use bench_runner::{BenchmarkRunner, RunnerEvent, RunnerMcpBackend};
 use bench_telemetry::HardwareMonitor;
-use clap::{Parser, Subcommand};
-use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use clap::{Args, Parser, Subcommand};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -34,8 +37,67 @@ struct Cli {
     #[arg(long, global = true, default_value = "http://127.0.0.1:11434")]
     ollama_url: String,
 
+    /// Tracing log filter (e.g. "debug", "info", "warn", or RUST_LOG syntax)
+    #[arg(long, global = true)]
+    log_level: Option<String>,
+
     #[command(subcommand)]
     command: Option<Commands>,
+}
+
+#[derive(Args, Debug)]
+struct RunArgs {
+    #[arg(long, default_value = "cli-benchmark")]
+    name: String,
+    /// Engine: ollama | llamacpp | vllm | mlx
+    #[arg(long, default_value = "ollama")]
+    engine: String,
+    /// Model IDs (repeatable). For llamacpp, pass a .gguf path or ollama://<tag>
+    #[arg(long = "model", required = true)]
+    models: Vec<String>,
+    /// Inline prompt(s) (repeatable). Uses built-in trial suite if omitted and --prompts-file unset.
+    #[arg(long = "prompt")]
+    prompts: Vec<String>,
+    /// Optional TOML PromptSuite file
+    #[arg(long)]
+    prompts_file: Option<PathBuf>,
+    /// Harness name(s): direct, opencode, zed-acp, zed-workspace, aider, kilo, cline, goose...
+    #[arg(long = "harness", default_value = "direct")]
+    harnesses: Vec<String>,
+    /// Optional custom system prompt template
+    #[arg(long)]
+    system_prompt: Option<String>,
+    /// Recipe config name label
+    #[arg(long, default_value = "default")]
+    config_name: String,
+    #[arg(long, default_value_t = 256)]
+    max_tokens: u32,
+    #[arg(long, default_value_t = 0.0)]
+    temperature: f32,
+    #[arg(long, default_value_t = 1)]
+    iterations: u32,
+    #[arg(long, default_value_t = 0)]
+    warmup: u32,
+    #[arg(long, default_value_t = 500)]
+    cooldown_ms: u64,
+    /// llama.cpp specific flags
+    #[arg(long, default_value_t = 99)]
+    llama_ngl: i32,
+    #[arg(long, default_value_t = 4096)]
+    llama_ctx: u32,
+    #[arg(long, default_value = "on")]
+    llama_fa: String,
+    #[arg(long)]
+    llama_ctk: Option<String>,
+    #[arg(long)]
+    llama_ctv: Option<String>,
+    #[arg(long)]
+    llama_tensor_split: Option<String>,
+    /// Export results to CSV / JSON after completion
+    #[arg(long)]
+    export_csv: Option<PathBuf>,
+    #[arg(long)]
+    export_json: Option<PathBuf>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -47,59 +109,7 @@ enum Commands {
     /// Display live multi-GPU and host CPU/RAM/Swap hardware telemetry
     Hw,
     /// Run a sequential benchmark suite from the CLI
-    Run {
-        #[arg(long, default_value = "cli-benchmark")]
-        name: String,
-        /// Engine: ollama | llamacpp | vllm | mlx
-        #[arg(long, default_value = "ollama")]
-        engine: String,
-        /// Model IDs (repeatable). For llamacpp, pass a .gguf path or ollama://<tag>
-        #[arg(long = "model", required = true)]
-        models: Vec<String>,
-        /// Inline prompt(s) (repeatable). Uses built-in trial suite if omitted and --prompts-file unset.
-        #[arg(long = "prompt")]
-        prompts: Vec<String>,
-        /// Optional TOML PromptSuite file
-        #[arg(long)]
-        prompts_file: Option<PathBuf>,
-        /// Harness name(s): direct, opencode, zed-acp, zed-workspace, aider, kilo, cline, goose...
-        #[arg(long = "harness", default_value = "direct")]
-        harnesses: Vec<String>,
-        /// Optional custom system prompt template
-        #[arg(long)]
-        system_prompt: Option<String>,
-        /// Recipe config name label
-        #[arg(long, default_value = "default")]
-        config_name: String,
-        #[arg(long, default_value_t = 256)]
-        max_tokens: u32,
-        #[arg(long, default_value_t = 0.0)]
-        temperature: f32,
-        #[arg(long, default_value_t = 1)]
-        iterations: u32,
-        #[arg(long, default_value_t = 0)]
-        warmup: u32,
-        #[arg(long, default_value_t = 500)]
-        cooldown_ms: u64,
-        /// llama.cpp specific flags
-        #[arg(long, default_value_t = 99)]
-        llama_ngl: i32,
-        #[arg(long, default_value_t = 4096)]
-        llama_ctx: u32,
-        #[arg(long, default_value = "on")]
-        llama_fa: String,
-        #[arg(long)]
-        llama_ctk: Option<String>,
-        #[arg(long)]
-        llama_ctv: Option<String>,
-        #[arg(long)]
-        llama_tensor_split: Option<String>,
-        /// Export results to CSV / JSON after completion
-        #[arg(long)]
-        export_csv: Option<PathBuf>,
-        #[arg(long)]
-        export_json: Option<PathBuf>,
-    },
+    Run(Box<RunArgs>),
     /// List stored benchmark runs in SQLite
     Runs {
         #[arg(long, default_value_t = 20)]
@@ -126,32 +136,35 @@ fn main() -> Result<()> {
 
     // IMPORTANT: For MCP stdio server, logs MUST go to stderr so stdout stays pure JSON-RPC 2.0!
     let is_mcp = matches!(cli.command, Some(Commands::McpServe));
+    let env_filter = if let Some(level) = cli.log_level.as_deref() {
+        tracing_subscriber::EnvFilter::new(level)
+    } else {
+        tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+            if is_mcp {
+                "warn".into()
+            } else {
+                "info,wgpu=warn,eframe=warn".into()
+            }
+        })
+    };
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-                if is_mcp {
-                    "warn".into()
-                } else {
-                    "info,wgpu=warn,eframe=warn".into()
-                }
-            }),
-        )
+        .with_env_filter(env_filter)
         .init();
 
     let data_dir = cli.data_dir.unwrap_or_else(default_data_dir);
     std::fs::create_dir_all(&data_dir)?;
     let store = BenchmarkStore::open(data_dir.join("benchmarks.db"))?;
-    let monitor = Arc::new(HardwareMonitor::new());
 
     match cli.command.unwrap_or(Commands::Gui) {
         Commands::Gui => {
+            let monitor = Arc::new(HardwareMonitor::new());
             let rt = Arc::new(tokio::runtime::Runtime::new()?);
             ui::launch_gui(rt, store, monitor, data_dir, cli.ollama_url)
         }
         other => {
             let rt = tokio::runtime::Runtime::new()?;
-            rt.block_on(run_cli_command(other, store, monitor, data_dir, cli.ollama_url))
+            rt.block_on(run_cli_command(other, store, data_dir, cli.ollama_url))
         }
     }
 }
@@ -159,7 +172,6 @@ fn main() -> Result<()> {
 async fn run_cli_command(
     cmd: Commands,
     store: BenchmarkStore,
-    monitor: Arc<HardwareMonitor>,
     data_dir: PathBuf,
     ollama_url: String,
 ) -> Result<()> {
@@ -178,8 +190,8 @@ async fn run_cli_command(
                 Ok(models) => {
                     println!("\nDiscovered {} Ollama models:", models.len());
                     println!(
-                        "{:<36} {:>9} {:<10} {:<10} {}",
-                        "MODEL", "SIZE", "PARAMS", "QUANT", "GGUF BLOB"
+                        "{:<36} {:>9} {:<10} {:<10} GGUF BLOB",
+                        "MODEL", "SIZE", "PARAMS", "QUANT"
                     );
                     for m in models {
                         let gb = (m.size_bytes as f64) / 1e9;
@@ -218,6 +230,7 @@ async fn run_cli_command(
             }
         }
         Commands::Hw => {
+            let monitor = HardwareMonitor::new();
             let env = monitor.environment_snapshot();
             let sample = monitor.sample(0.0);
             println!("=== Hardware Telemetry ({}) ===", env.telemetry_backend);
@@ -254,29 +267,31 @@ async fn run_cli_command(
                 );
             }
         }
-        Commands::Run {
-            name,
-            engine,
-            models,
-            prompts,
-            prompts_file,
-            harnesses,
-            system_prompt,
-            config_name,
-            max_tokens,
-            temperature,
-            iterations,
-            warmup,
-            cooldown_ms,
-            llama_ngl,
-            llama_ctx,
-            llama_fa,
-            llama_ctk,
-            llama_ctv,
-            llama_tensor_split,
-            export_csv,
-            export_json,
-        } => {
+        Commands::Run(args) => {
+            let RunArgs {
+                name,
+                engine,
+                models,
+                prompts,
+                prompts_file,
+                harnesses,
+                system_prompt,
+                config_name,
+                max_tokens,
+                temperature,
+                iterations,
+                warmup,
+                cooldown_ms,
+                llama_ngl,
+                llama_ctx,
+                llama_fa,
+                llama_ctk,
+                llama_ctv,
+                llama_tensor_split,
+                export_csv,
+                export_json,
+            } = *args;
+            let monitor = Arc::new(HardwareMonitor::new());
             let mut suite = if let Some(pf) = prompts_file {
                 let raw = std::fs::read_to_string(&pf)?;
                 toml::from_str::<PromptSuite>(&raw)?
@@ -325,29 +340,35 @@ async fn run_cli_command(
                         t
                     }
                     "llamacpp" | "llama.cpp" => {
-                        let mut recipe = LlamaCppRecipe::default();
-                        recipe.model_source = if m.ends_with(".gguf") || m.starts_with('/') {
-                            m.clone()
-                        } else if m.starts_with("ollama://") {
+                        let model_source = if m.ends_with(".gguf")
+                            || m.starts_with("ollama://")
+                            || Path::new(&m).is_absolute()
+                        {
                             m.clone()
                         } else {
                             format!("ollama://{}", m)
                         };
-                        recipe.n_gpu_layers = llama_ngl;
-                        recipe.ctx_size = llama_ctx;
-                        recipe.flash_attn = llama_fa.clone();
+                        let mut recipe = LlamaCppRecipe {
+                            model_source,
+                            n_gpu_layers: llama_ngl,
+                            ctx_size: llama_ctx,
+                            flash_attn: llama_fa.clone(),
+                            tensor_split: llama_tensor_split.clone(),
+                            ..Default::default()
+                        };
                         if llama_ctk.is_some() {
                             recipe.cache_type_k = llama_ctk.clone();
                         }
                         if llama_ctv.is_some() {
                             recipe.cache_type_v = llama_ctv.clone();
                         }
-                        recipe.tensor_split = llama_tensor_split.clone();
                         ModelTarget::llamacpp(&m, &config_name, recipe)
                     }
                     "vllm" => {
-                        let mut recipe = bench_core::VllmRecipe::default();
-                        recipe.model = m.clone();
+                        let recipe = bench_core::VllmRecipe {
+                            model: m.clone(),
+                            ..Default::default()
+                        };
                         ModelTarget {
                             id: format!("vllm:{}:{}", m, config_name),
                             config_name: config_name.clone(),
@@ -357,8 +378,10 @@ async fn run_cli_command(
                         }
                     }
                     "mlx" => {
-                        let mut recipe = bench_core::MlxRecipe::default();
-                        recipe.model = m.clone();
+                        let recipe = bench_core::MlxRecipe {
+                            model: m.clone(),
+                            ..Default::default()
+                        };
                         ModelTarget {
                             id: format!("mlx:{}:{}", m, config_name),
                             config_name: config_name.clone(),
@@ -373,17 +396,27 @@ async fn run_cli_command(
                 targets.push(t);
             }
 
-            let all_presets = default_harness_presets();
-            let chosen_harnesses: Vec<HarnessConfig> = harnesses
-                .iter()
-                .map(|hname| {
-                    all_presets
-                        .iter()
-                        .find(|p| p.name.eq_ignore_ascii_case(hname))
-                        .cloned()
-                        .unwrap_or_else(HarnessConfig::direct)
-                })
-                .collect();
+            let mut all_presets = default_harness_presets();
+            for saved in store.load_saved_harnesses().unwrap_or_default() {
+                if let Some(slot) = all_presets.iter_mut().find(|p| p.name == saved.name) {
+                    *slot = saved;
+                } else {
+                    all_presets.push(saved);
+                }
+            }
+            let mut chosen_harnesses: Vec<HarnessConfig> = Vec::with_capacity(harnesses.len());
+            for hname in &harnesses {
+                let matched = find_harness_preset(&all_presets, hname).ok_or_else(|| {
+                    let available: Vec<&str> =
+                        all_presets.iter().map(|h| h.name.as_str()).collect();
+                    anyhow!(
+                        "Unknown harness '{}'. Available harnesses: {}",
+                        hname,
+                        available.join(", ")
+                    )
+                })?;
+                chosen_harnesses.push(matched);
+            }
 
             let plan = BenchmarkPlan {
                 run_name: name,
@@ -452,9 +485,19 @@ async fn run_cli_command(
                 }
             });
 
+            let cancel_flag = Arc::new(AtomicBool::new(false));
+            let cancel_sig = Arc::clone(&cancel_flag);
+            let sig_task = tokio::spawn(async move {
+                if tokio::signal::ctrl_c().await.is_ok() {
+                    eprintln!("\nReceived Ctrl+C — cancelling benchmark and cleaning up VRAM...");
+                    cancel_sig.store(true, Ordering::Relaxed);
+                }
+            });
+
             let report = runner
-                .execute_plan(&plan, Arc::new(AtomicBool::new(false)), Some(ev_tx))
+                .execute_plan(&plan, cancel_flag, Some(ev_tx))
                 .await?;
+            sig_task.abort();
             let _ = printer.await;
 
             println!("\n=== Aggregated Results (Run {}) ===", report.run.id);
@@ -493,8 +536,8 @@ async fn run_cli_command(
         Commands::Runs { limit } => {
             let runs = store.list_runs(limit)?;
             println!(
-                "{:<24} {:<24} {:<12} {:<22} {}",
-                "RUN ID", "NAME", "STATUS", "CREATED", "OUTPUT DIR"
+                "{:<24} {:<24} {:<12} {:<22} OUTPUT DIR",
+                "RUN ID", "NAME", "STATUS", "CREATED"
             );
             for r in runs {
                 println!(
@@ -553,6 +596,7 @@ async fn run_cli_command(
             }
         }
         Commands::McpServe => {
+            let monitor = Arc::new(HardwareMonitor::new());
             let runner = Arc::new(BenchmarkRunner::new(store, monitor, data_dir));
             let backend = Arc::new(RunnerMcpBackend::new(runner, ollama_url));
             run_stdio_mcp_server(backend).await?;

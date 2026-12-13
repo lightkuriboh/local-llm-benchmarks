@@ -19,7 +19,7 @@ pub fn builtin_trial_prompt_suite() -> PromptSuite {
                     .to_string(),
                 system_prompt_override: None,
                 seed_dir: None,
-                max_tokens_override: Some(384),
+                max_tokens_override: None,
             },
             PromptItem {
                 id: "sql_perf_diagnosis".to_string(),
@@ -29,7 +29,7 @@ pub fn builtin_trial_prompt_suite() -> PromptSuite {
                     .to_string(),
                 system_prompt_override: None,
                 seed_dir: None,
-                max_tokens_override: Some(256),
+                max_tokens_override: None,
             },
             PromptItem {
                 id: "json_metrics_schema".to_string(),
@@ -39,7 +39,7 @@ pub fn builtin_trial_prompt_suite() -> PromptSuite {
                     .to_string(),
                 system_prompt_override: None,
                 seed_dir: None,
-                max_tokens_override: Some(256),
+                max_tokens_override: None,
             },
         ],
     }

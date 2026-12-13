@@ -106,19 +106,26 @@ pub fn show(app: &mut BenchDesktopApp, ui: &mut egui::Ui) {
             .enumerate()
             .map(|(i, s)| [i as f64, s.cpu_util_pct as f64])
             .collect();
-        let total_power_pts: PlotPoints = app
+        let has_power_data = app
             .live_hw_history
             .iter()
-            .enumerate()
-            .map(|(i, s)| {
-                let w: f64 = s
-                    .gpus
-                    .iter()
-                    .filter_map(|g| g.power_watts.map(|v| v as f64))
-                    .sum();
-                [i as f64, w]
-            })
-            .collect();
+            .any(|s| s.gpus.iter().any(|g| g.power_watts.is_some()));
+        let total_power_pts: PlotPoints = if has_power_data {
+            app.live_hw_history
+                .iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    let w: f64 = s
+                        .gpus
+                        .iter()
+                        .filter_map(|g| g.power_watts.map(|v| v as f64))
+                        .sum();
+                    [i as f64, w]
+                })
+                .collect()
+        } else {
+            PlotPoints::default()
+        };
         let total_vram_gb_pts: PlotPoints = app
             .live_hw_history
             .iter()
@@ -139,11 +146,13 @@ pub fn show(app: &mut BenchDesktopApp, ui: &mut egui::Ui) {
                         .name("Host CPU (%)")
                         .color(egui::Color32::from_rgb(171, 71, 188)),
                 );
-                plot_ui.line(
-                    Line::new(total_power_pts)
-                        .name("Total GPU Power (W)")
-                        .color(egui::Color32::from_rgb(255, 167, 38)),
-                );
+                if has_power_data {
+                    plot_ui.line(
+                        Line::new(total_power_pts)
+                            .name("Total GPU Power (W)")
+                            .color(egui::Color32::from_rgb(255, 167, 38)),
+                    );
+                }
                 plot_ui.line(
                     Line::new(total_vram_gb_pts)
                         .name("Total GPU VRAM (GiB)")

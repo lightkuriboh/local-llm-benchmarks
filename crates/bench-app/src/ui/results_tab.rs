@@ -57,7 +57,10 @@ pub fn show(app: &mut BenchDesktopApp, ui: &mut egui::Ui) {
             }
             if let Some(run) = app.runs.iter().find(|r| r.id == rid) {
                 if ui.button("📂 Open Run Folder").clicked() {
-                    let _ = open_in_file_manager(&run.output_root_dir);
+                    if let Err(e) = open_in_file_manager(&run.output_root_dir) {
+                        tracing::warn!("Failed opening run folder: {}", e);
+                        app.export_feedback = format!("Open folder failed: {}", e);
+                    }
                 }
             }
         }
@@ -73,7 +76,13 @@ pub fn show(app: &mut BenchDesktopApp, ui: &mut egui::Ui) {
 
     if app.selected_run_trials.is_empty() {
         ui.add_space(20.0);
-        ui.label("No benchmark runs recorded yet. Go to Benchmark Runner to execute your first suite!");
+        if app.runs.is_empty() {
+            ui.label(
+                "No benchmark runs recorded yet. Go to Benchmark Runner to execute your first suite!",
+            );
+        } else {
+            ui.label("Selected run has no trials recorded (it may have been cancelled or failed early).");
+        }
         return;
     }
 
@@ -218,8 +227,8 @@ pub fn show(app: &mut BenchDesktopApp, ui: &mut egui::Ui) {
                             ChartMetric::PeakVramMib => a.peak_vram_mib,
                         };
                         Bar::new(idx as f64, val).name(format!(
-                            "{} [{}] ({})",
-                            a.model_id, a.config_name, a.engine
+                            "{} [{}] ({} / {})",
+                            a.model_id, a.config_name, a.engine, a.harness_name
                         ))
                     })
                     .collect();
@@ -251,18 +260,25 @@ pub fn show(app: &mut BenchDesktopApp, ui: &mut egui::Ui) {
                             [s.elapsed_ms / 1000.0, max_u]
                         })
                         .collect();
-                    let power_pts: PlotPoints = app
+                    let has_power_data = app
                         .selected_trial_samples
                         .iter()
-                        .map(|s| {
-                            let w: f64 = s
-                                .gpus
-                                .iter()
-                                .filter_map(|g| g.power_watts.map(|v| v as f64))
-                                .sum();
-                            [s.elapsed_ms / 1000.0, w]
-                        })
-                        .collect();
+                        .any(|s| s.gpus.iter().any(|g| g.power_watts.is_some()));
+                    let power_pts: PlotPoints = if has_power_data {
+                        app.selected_trial_samples
+                            .iter()
+                            .map(|s| {
+                                let w: f64 = s
+                                    .gpus
+                                    .iter()
+                                    .filter_map(|g| g.power_watts.map(|v| v as f64))
+                                    .sum();
+                                [s.elapsed_ms / 1000.0, w]
+                            })
+                            .collect()
+                    } else {
+                        PlotPoints::default()
+                    };
                     let vram_gb_pts: PlotPoints = app
                         .selected_trial_samples
                         .iter()
@@ -282,11 +298,13 @@ pub fn show(app: &mut BenchDesktopApp, ui: &mut egui::Ui) {
                                     .name("Peak GPU Util (%)")
                                     .color(egui::Color32::from_rgb(102, 187, 106)),
                             );
-                            plot_ui.line(
-                                Line::new(power_pts)
-                                    .name("Total GPU Power (W)")
-                                    .color(egui::Color32::from_rgb(255, 167, 38)),
-                            );
+                            if has_power_data {
+                                plot_ui.line(
+                                    Line::new(power_pts)
+                                        .name("Total GPU Power (W)")
+                                        .color(egui::Color32::from_rgb(255, 167, 38)),
+                                );
+                            }
                             plot_ui.line(
                                 Line::new(vram_gb_pts)
                                     .name("Total VRAM (GiB)")
@@ -302,27 +320,30 @@ pub fn show(app: &mut BenchDesktopApp, ui: &mut egui::Ui) {
         ui.strong("Per-Prompt Trial Breakdown (Model × Config × Harness × Prompt)");
         let mut inspect_target: Option<String> = None;
         let mut plot_target: Option<String> = None;
+        let mut open_dir_err: Option<String> = None;
 
         egui::Frame::group(ui.style()).show(ui, |ui| {
             TableBuilder::new(ui)
                 .striped(true)
                 .resizable(true)
                 .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-                .column(Column::initial(155.0))
-                .column(Column::initial(95.0))
-                .column(Column::initial(130.0))
-                .column(Column::initial(65.0))
-                .column(Column::initial(80.0))
-                .column(Column::initial(80.0))
-                .column(Column::initial(75.0))
-                .column(Column::initial(75.0))
-                .column(Column::initial(95.0))
+                .column(Column::initial(150.0))
                 .column(Column::initial(85.0))
+                .column(Column::initial(80.0))
+                .column(Column::initial(135.0))
+                .column(Column::initial(65.0))
+                .column(Column::initial(75.0))
+                .column(Column::initial(75.0))
+                .column(Column::initial(70.0))
+                .column(Column::initial(70.0))
+                .column(Column::initial(90.0))
+                .column(Column::initial(80.0))
                 .column(Column::remainder())
                 .header(22.0, |mut h| {
                     for col in [
                         "Model",
                         "Config",
+                        "Harness",
                         "Prompt",
                         "Status",
                         "Decode t/s",
@@ -348,7 +369,17 @@ pub fn show(app: &mut BenchDesktopApp, ui: &mut egui::Ui) {
                                 ui.label(&t.config_name);
                             });
                             row.col(|ui| {
-                                ui.label(&t.prompt_title);
+                                ui.label(&t.harness_name);
+                            });
+                            row.col(|ui| {
+                                let label = if t.is_warmup {
+                                    format!("{} [W]", t.prompt_title)
+                                } else if t.iteration > 1 {
+                                    format!("{} (#{})", t.prompt_title, t.iteration)
+                                } else {
+                                    t.prompt_title.clone()
+                                };
+                                ui.label(label);
                             });
                             row.col(|ui| {
                                 let color = match t.status {
@@ -387,7 +418,10 @@ pub fn show(app: &mut BenchDesktopApp, ui: &mut egui::Ui) {
                                     inspect_target = Some(t.id.clone());
                                 }
                                 if ui.small_button("📂").on_hover_text("Open output folder").clicked() {
-                                    let _ = open_in_file_manager(&t.output_dir);
+                                    if let Err(e) = open_in_file_manager(&t.output_dir) {
+                                        tracing::warn!("Failed opening trial folder: {}", e);
+                                        open_dir_err = Some(format!("Open folder failed: {}", e));
+                                    }
                                 }
                             });
                         });
@@ -395,11 +429,16 @@ pub fn show(app: &mut BenchDesktopApp, ui: &mut egui::Ui) {
                 });
         });
 
+        if let Some(err) = open_dir_err {
+            app.export_feedback = err;
+        }
         if let Some(tid) = plot_target {
             app.select_trial_for_plot(&tid);
         }
         if let Some(tid) = inspect_target {
             app.inspector_trial_id = Some(tid);
+            app.inspector_selected_ws_file = None;
+            app.invalidate_inspector_cache();
             app.active_tab = ActiveTab::Inspector;
         }
     });

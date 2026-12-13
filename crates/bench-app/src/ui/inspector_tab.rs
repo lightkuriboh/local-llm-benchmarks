@@ -1,7 +1,6 @@
 use crate::ui::{BenchDesktopApp, InspectorFileTab};
 use bench_core::open_in_file_manager;
 use eframe::egui;
-use std::fs;
 
 pub fn show(app: &mut BenchDesktopApp, ui: &mut egui::Ui) {
     ui.heading("Output Folder & Artifact Inspector");
@@ -60,12 +59,25 @@ pub fn show(app: &mut BenchDesktopApp, ui: &mut egui::Ui) {
                 );
                 ui.horizontal(|ui| {
                     if ui.button("📂 Open Output Folder").clicked() {
-                        let _ = open_in_file_manager(&trial.output_dir);
+                        if let Err(e) = open_in_file_manager(&trial.output_dir) {
+                            tracing::warn!("Failed opening output folder: {}", e);
+                            app.inspector_feedback = format!("Open folder failed: {}", e);
+                        }
                     }
                     if ui.button("📁 Open Workspace").clicked() {
-                        let _ = open_in_file_manager(&trial.workspace_dir);
+                        if let Err(e) = open_in_file_manager(&trial.workspace_dir) {
+                            tracing::warn!("Failed opening workspace folder: {}", e);
+                            app.inspector_feedback = format!("Open workspace failed: {}", e);
+                        }
                     }
                 });
+                if !app.inspector_feedback.is_empty() {
+                    ui.label(
+                        egui::RichText::new(&app.inspector_feedback)
+                            .small()
+                            .color(egui::Color32::from_rgb(239, 83, 80)),
+                    );
+                }
 
                 ui.separator();
                 ui.strong("Metrics Snapshot");
@@ -159,44 +171,19 @@ pub fn show(app: &mut BenchDesktopApp, ui: &mut egui::Ui) {
                         InspectorFileTab::WorkspaceFiles,
                         "workspace file",
                     );
+                    if ui.small_button("🔄 Reload").clicked() {
+                        app.invalidate_inspector_cache();
+                    }
                 });
                 ui.separator();
 
-                let content = match app.inspector_tab {
-                    InspectorFileTab::Response => {
-                        fs::read_to_string(trial.output_dir.join("response.md"))
-                            .unwrap_or_else(|_| "(response.md not found)".into())
-                    }
-                    InspectorFileTab::Prompt => {
-                        fs::read_to_string(trial.output_dir.join("prompt.md"))
-                            .unwrap_or_else(|_| "(prompt.md not found)".into())
-                    }
-                    InspectorFileTab::Metadata => {
-                        fs::read_to_string(trial.output_dir.join("metadata.json"))
-                            .unwrap_or_else(|_| "(metadata.json not found)".into())
-                    }
-                    InspectorFileTab::ProxyTrace => {
-                        fs::read_to_string(trial.output_dir.join("proxy_trace.jsonl"))
-                            .unwrap_or_else(|_| "(No proxy trace — trial ran in Direct mode)".into())
-                    }
-                    InspectorFileTab::HarnessLog => {
-                        fs::read_to_string(trial.output_dir.join("harness.log"))
-                            .unwrap_or_else(|_| "(No external harness log for this trial)".into())
-                    }
-                    InspectorFileTab::WorkspaceFiles => {
-                        if let Some(rel) = &app.inspector_selected_ws_file {
-                            fs::read_to_string(trial.workspace_dir.join(rel))
-                                .unwrap_or_else(|_| format!("Cannot read {}", rel))
-                        } else {
-                            "Select a created file from the middle pane to inspect it.".into()
-                        }
-                    }
-                };
+                // Read from disk only when the selected trial/tab/file changes (zero per-frame I/O)
+                app.ensure_inspector_content(&trial);
 
                 egui::ScrollArea::vertical()
                     .id_salt("inspector_content_scroll")
                     .show(ui, |ui| {
-                        let mut view_str = content;
+                        let mut view_str = app.inspector_cached_content.as_str();
                         ui.add(
                             egui::TextEdit::multiline(&mut view_str)
                                 .desired_width(f32::INFINITY)
