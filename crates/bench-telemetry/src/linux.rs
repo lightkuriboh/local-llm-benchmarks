@@ -56,11 +56,21 @@ impl GpuTelemetryBackend for NvmlBackend {
     }
 
     fn sample_gpus(&self) -> Vec<GpuSnapshot> {
-        let count = self.nvml.device_count().unwrap_or(0);
+        let count = match self.nvml.device_count() {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::debug!("NVML device_count failed: {}", e);
+                return Vec::new();
+            }
+        };
         let mut out = Vec::with_capacity(count as usize);
         for i in 0..count {
-            let Ok(dev) = self.nvml.device_by_index(i) else {
-                continue;
+            let dev = match self.nvml.device_by_index(i) {
+                Ok(d) => d,
+                Err(e) => {
+                    tracing::debug!("NVML device_by_index({}) failed: {}", i, e);
+                    continue;
+                }
             };
             let name = dev.name().unwrap_or_else(|_| format!("NVIDIA GPU {}", i));
             let mem = dev.memory_info().ok();
@@ -102,16 +112,21 @@ impl GpuTelemetryBackend for NvidiaSmiBackend {
     }
 
     fn sample_gpus(&self) -> Vec<GpuSnapshot> {
-        let Ok(out) = Command::new("nvidia-smi")
+        let out = match Command::new("nvidia-smi")
             .args([
                 "--query-gpu=index,name,memory.used,memory.total,utilization.gpu,utilization.memory,power.draw,temperature.gpu,clocks.gr,clocks.mem",
                 "--format=csv,noheader,nounits",
             ])
             .output()
-        else {
-            return Vec::new();
+        {
+            Ok(o) => o,
+            Err(e) => {
+                tracing::debug!("nvidia-smi invocation failed: {}", e);
+                return Vec::new();
+            }
         };
         if !out.status.success() {
+            tracing::debug!("nvidia-smi exited with status {}", out.status);
             return Vec::new();
         }
         let text = String::from_utf8_lossy(&out.stdout);
@@ -152,13 +167,20 @@ impl GpuTelemetryBackend for AmdSysfsBackend {
         let Ok(entries) = fs::read_dir(drm_dir) else {
             return gpus;
         };
-        let mut idx = 0_u32;
-        for entry in entries.filter_map(|e| e.ok()) {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if !name.starts_with("card") || name.contains('-') {
-                continue;
-            }
-            let dev = entry.path().join("device");
+
+        // Collect and sort numeric `card<N>` entries deterministically so multi-GPU indices never shuffle
+        let mut cards: Vec<(u32, String, std::path::PathBuf)> = entries
+            .filter_map(|e| e.ok())
+            .filter_map(|entry| {
+                let name = entry.file_name().to_string_lossy().to_string();
+                let card_num = name.strip_prefix("card")?.parse::<u32>().ok()?;
+                Some((card_num, name, entry.path()))
+            })
+            .collect();
+        cards.sort_by_key(|(num, _, _)| *num);
+
+        for (idx, (_, name, card_path)) in cards.into_iter().enumerate() {
+            let dev = card_path.join("device");
             let vram_used_p = dev.join("mem_info_vram_used");
             let vram_total_p = dev.join("mem_info_vram_total");
             if !vram_used_p.exists() || !vram_total_p.exists() {
@@ -179,23 +201,58 @@ impl GpuTelemetryBackend for AmdSysfsBackend {
                 .and_then(|s| s.trim().parse().ok())
                 .unwrap_or(0.0);
 
+            let (power_watts, temp_celsius) = read_amd_hwmon(&dev);
+
             gpus.push(GpuSnapshot {
-                index: idx,
+                index: idx as u32,
                 name: format!("AMD GPU ({})", name),
                 vendor: "AMD".to_string(),
                 vram_used_mib: used,
                 vram_total_mib: total,
                 gpu_util_pct: util,
                 mem_util_pct: 0.0,
-                power_watts: None,
-                temp_celsius: None,
+                power_watts,
+                temp_celsius,
                 gpu_clock_mhz: None,
                 mem_clock_mhz: None,
             });
-            idx += 1;
         }
         gpus
     }
+}
+
+fn read_amd_hwmon(device_dir: &Path) -> (Option<f32>, Option<f32>) {
+    let hwmon_root = device_dir.join("hwmon");
+    let Ok(entries) = fs::read_dir(&hwmon_root) else {
+        return (None, None);
+    };
+    let mut power_w = None;
+    let mut temp_c = None;
+    for entry in entries.filter_map(|e| e.ok()) {
+        let p = entry.path();
+        if power_w.is_none() {
+            // power1_average or power1_input are reported in microwatts
+            for fname in ["power1_average", "power1_input"] {
+                if let Some(uw) = fs::read_to_string(p.join(fname))
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                {
+                    power_w = Some((uw as f32) / 1_000_000.0);
+                    break;
+                }
+            }
+        }
+        if temp_c.is_none() {
+            // temp1_input is reported in millidegrees Celsius
+            if let Some(mc) = fs::read_to_string(p.join("temp1_input"))
+                .ok()
+                .and_then(|s| s.trim().parse::<i64>().ok())
+            {
+                temp_c = Some((mc as f32) / 1000.0);
+            }
+        }
+    }
+    (power_w, temp_c)
 }
 
 #[cfg(test)]

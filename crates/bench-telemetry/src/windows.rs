@@ -7,11 +7,18 @@ use nvml_wrapper::enum_wrappers::device::{Clock, TemperatureSensor};
 use nvml_wrapper::Nvml;
 
 pub fn create_windows_gpu_backend() -> Box<dyn GpuTelemetryBackend> {
-    if let Ok(nvml) = Nvml::init() {
-        if nvml.device_count().unwrap_or(0) > 0 {
-            return Box::new(WinNvmlBackend { nvml });
+    match Nvml::init() {
+        Ok(nvml) => {
+            if nvml.device_count().unwrap_or(0) > 0 {
+                tracing::info!("Initialized Windows NVML GPU telemetry backend");
+                return Box::new(WinNvmlBackend { nvml });
+            }
+        }
+        Err(e) => {
+            tracing::debug!("Windows NVML init unavailable ({})", e);
         }
     }
+    tracing::warn!("No supported Windows GPU telemetry backend found; running CPU/RAM only");
     Box::new(NullGpuBackend)
 }
 
