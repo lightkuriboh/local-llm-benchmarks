@@ -2,7 +2,10 @@ use anyhow::Result;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::Mutex;
+use tokio::task::JoinSet;
 
 #[async_trait]
 pub trait McpBenchmarkBackend: Send + Sync {
@@ -18,14 +21,19 @@ pub trait McpBenchmarkBackend: Send + Sync {
 }
 
 /// Run the built-in MCP Server over stdin/stdout (newline-delimited JSON-RPC 2.0).
-/// Exposes all benchmark capabilities as MCP Tools & Resources to Zed, OpenCode, Claude Code,
-/// Goose, Antigravity, or any standard MCP host.
+/// Dispatches requests concurrently so lightweight RPCs (`ping`, `get_hardware_status`,
+/// `list_runs`) remain responsive while long-running `run_benchmark` calls execute.
 pub async fn run_stdio_mcp_server(backend: Arc<dyn McpBenchmarkBackend>) -> Result<()> {
+    tracing::info!("Starting built-in llm-bench MCP stdio JSON-RPC 2.0 server");
     let stdin = tokio::io::stdin();
-    let mut stdout = tokio::io::stdout();
+    let stdout = Arc::new(Mutex::new(tokio::io::stdout()));
     let mut lines = BufReader::new(stdin).lines();
+    let mut tasks = JoinSet::new();
 
     while let Some(line) = lines.next_line().await? {
+        // Reap finished background RPC handlers so JoinSet stays bounded
+        while tasks.try_join_next().is_some() {}
+
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -33,12 +41,13 @@ pub async fn run_stdio_mcp_server(backend: Arc<dyn McpBenchmarkBackend>) -> Resu
         let req: Value = match serde_json::from_str(trimmed) {
             Ok(v) => v,
             Err(e) => {
+                tracing::warn!("MCP JSON-RPC parse error: {}", e);
                 let err_resp = json!({
                     "jsonrpc": "2.0",
                     "id": Value::Null,
                     "error": { "code": -32700, "message": format!("Parse error: {}", e) }
                 });
-                write_json_line(&mut stdout, &err_resp).await?;
+                write_json_line(&stdout, &err_resp).await?;
                 continue;
             }
         };
@@ -47,26 +56,46 @@ pub async fn run_stdio_mcp_server(backend: Arc<dyn McpBenchmarkBackend>) -> Resu
         let method = req
             .get("method")
             .and_then(|v| v.as_str())
-            .unwrap_or("");
+            .unwrap_or("")
+            .to_string();
         let params = req.get("params").cloned().unwrap_or(json!({}));
 
         // Notifications have no id and expect no response
         if id.is_none() || method.starts_with("notifications/") {
+            tracing::debug!(method = %method, "Received MCP notification");
             continue;
         }
 
-        let response = handle_rpc_request(backend.as_ref(), id.unwrap(), method, params).await;
-        write_json_line(&mut stdout, &response).await?;
+        let req_id = id.unwrap();
+        let backend_ref = Arc::clone(&backend);
+        let stdout_ref = Arc::clone(&stdout);
+        tasks.spawn(async move {
+            let t0 = Instant::now();
+            tracing::debug!(method = %method, "Handling MCP request");
+            let response = handle_rpc_request(backend_ref.as_ref(), req_id, &method, params).await;
+            tracing::debug!(
+                method = %method,
+                elapsed_ms = t0.elapsed().as_millis() as u64,
+                "Completed MCP request"
+            );
+            if let Err(e) = write_json_line(&stdout_ref, &response).await {
+                tracing::error!(method = %method, "Failed writing MCP JSON-RPC response: {}", e);
+            }
+        });
     }
 
+    // Wait for any in-flight RPC responses before exiting on stdin EOF
+    while tasks.join_next().await.is_some() {}
+    tracing::info!("MCP stdio server shutting down (stdin closed)");
     Ok(())
 }
 
-async fn write_json_line(stdout: &mut tokio::io::Stdout, val: &Value) -> Result<()> {
+async fn write_json_line(stdout: &Arc<Mutex<tokio::io::Stdout>>, val: &Value) -> Result<()> {
     let mut s = serde_json::to_string(val)?;
     s.push('\n');
-    stdout.write_all(s.as_bytes()).await?;
-    stdout.flush().await?;
+    let mut guard = stdout.lock().await;
+    guard.write_all(s.as_bytes()).await?;
+    guard.flush().await?;
     Ok(())
 }
 
@@ -119,14 +148,17 @@ async fn handle_rpc_request(
                         "isError": false
                     }
                 }),
-                Err(e) => json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": {
-                        "content": [{ "type": "text", "text": format!("Error: {}", e) }],
-                        "isError": true
-                    }
-                }),
+                Err(e) => {
+                    tracing::warn!(tool = name, "MCP tool call failed: {}", e);
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{ "type": "text", "text": format!("Error: {}", e) }],
+                            "isError": true
+                        }
+                    })
+                }
             }
         }
         "resources/list" => json!({
@@ -208,7 +240,11 @@ async fn dispatch_tool_call(
         "list_harnesses" => backend.list_harnesses().await,
         "run_benchmark" => backend.run_benchmark(args).await,
         "list_runs" => {
-            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(20)
+                .clamp(1, 500) as usize;
             backend.list_runs(limit).await
         }
         "get_run_metrics" => {
@@ -279,7 +315,7 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "run_name": { "type": "string" },
-                    "engine": { "type": "string", "enum": ["ollama", "llamacpp"], "default": "ollama" },
+                    "engine": { "type": "string", "enum": ["ollama", "llamacpp", "vllm", "mlx"], "default": "ollama" },
                     "models": { "type": "array", "items": { "type": "string" }, "description": "Model IDs (Ollama tags or GGUF paths / ollama://<tag>)" },
                     "prompts": { "type": "array", "items": { "type": "string" }, "description": "One or more prompts to run sequentially" },
                     "harness": { "type": "string", "default": "direct" },

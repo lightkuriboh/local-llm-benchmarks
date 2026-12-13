@@ -2,8 +2,10 @@ use anyhow::{anyhow, Context, Result};
 use bench_core::McpServerConfig;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
@@ -35,18 +37,25 @@ impl McpToolDescriptor {
 pub struct McpClient {
     server_name: String,
     child: Child,
-    stdin: ChildStdin,
+    stdin: Option<ChildStdin>,
     stdout: BufReader<ChildStdout>,
+    stderr_ring: Arc<Mutex<VecDeque<String>>>,
     next_id: AtomicI64,
 }
 
 impl McpClient {
     pub async fn connect(cfg: &McpServerConfig) -> Result<Self> {
+        tracing::info!(
+            "Connecting to MCP server '{}' ({} {:?})",
+            cfg.name,
+            cfg.command,
+            cfg.args
+        );
         let mut cmd = Command::new(&cfg.command);
         cmd.args(&cfg.args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
         for (k, v) in &cfg.env {
             cmd.env(k, v);
@@ -63,11 +72,29 @@ impl McpClient {
             .take()
             .ok_or_else(|| anyhow!("MCP server stdout unavailable"))?;
 
+        let stderr_ring = Arc::new(Mutex::new(VecDeque::<String>::with_capacity(40)));
+        if let Some(stderr) = child.stderr.take() {
+            let ring_bg = Arc::clone(&stderr_ring);
+            let name_bg = cfg.name.clone();
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    tracing::debug!(mcp_server = %name_bg, "stderr: {}", line);
+                    let mut guard = ring_bg.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.len() >= 40 {
+                        guard.pop_front();
+                    }
+                    guard.push_back(line);
+                }
+            });
+        }
+
         let mut client = Self {
             server_name: cfg.name.clone(),
             child,
-            stdin,
+            stdin: Some(stdin),
             stdout: BufReader::new(stdout),
+            stderr_ring,
             next_id: AtomicI64::new(1),
         };
 
@@ -89,7 +116,13 @@ impl McpClient {
             .notify("notifications/initialized", json!({}))
             .await?;
 
+        tracing::debug!("MCP server '{}' initialized successfully", cfg.name);
         Ok(client)
+    }
+
+    fn stderr_tail(&self) -> String {
+        let guard = self.stderr_ring.lock().unwrap_or_else(|e| e.into_inner());
+        guard.iter().cloned().collect::<Vec<_>>().join("\n")
     }
 
     pub async fn list_tools(&mut self) -> Result<Vec<McpToolDescriptor>> {
@@ -129,6 +162,7 @@ impl McpClient {
     }
 
     pub async fn call_tool(&mut self, name: &str, arguments: Value) -> Result<String> {
+        tracing::debug!(mcp_server = %self.server_name, tool = name, "Calling MCP tool");
         let res = self
             .request(
                 "tools/call",
@@ -139,19 +173,47 @@ impl McpClient {
             )
             .await?;
 
-        if let Some(content) = res.get("content").and_then(|c| c.as_array()) {
+        let is_err = res
+            .get("isError")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        let text = if let Some(content) = res.get("content").and_then(|c| c.as_array()) {
             let texts: Vec<String> = content
                 .iter()
                 .filter_map(|item| item.get("text").and_then(|v| v.as_str()).map(String::from))
                 .collect();
             if !texts.is_empty() {
-                return Ok(texts.join("\n"));
+                texts.join("\n")
+            } else {
+                res.to_string()
             }
+        } else {
+            res.to_string()
+        };
+
+        if is_err {
+            tracing::warn!(
+                mcp_server = %self.server_name,
+                tool = name,
+                "MCP tool returned isError=true: {}",
+                text
+            );
+            return Err(anyhow!(
+                "MCP tool '{}' on '{}' returned error: {}",
+                name,
+                self.server_name,
+                text
+            ));
         }
-        Ok(res.to_string())
+        Ok(text)
     }
 
     async fn notify(&mut self, method: &str, params: Value) -> Result<()> {
+        let stdin = self
+            .stdin
+            .as_mut()
+            .ok_or_else(|| anyhow!("MCP server '{}' stdin closed", self.server_name))?;
         let payload = json!({
             "jsonrpc": "2.0",
             "method": method,
@@ -159,13 +221,17 @@ impl McpClient {
         });
         let mut line = serde_json::to_string(&payload)?;
         line.push('\n');
-        self.stdin.write_all(line.as_bytes()).await?;
-        self.stdin.flush().await?;
+        stdin.write_all(line.as_bytes()).await?;
+        stdin.flush().await?;
         Ok(())
     }
 
     async fn request(&mut self, method: &str, params: Value) -> Result<Value> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let stdin = self
+            .stdin
+            .as_mut()
+            .ok_or_else(|| anyhow!("MCP server '{}' stdin closed", self.server_name))?;
         let payload = json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -174,31 +240,53 @@ impl McpClient {
         });
         let mut line = serde_json::to_string(&payload)?;
         line.push('\n');
-        self.stdin.write_all(line.as_bytes()).await?;
-        self.stdin.flush().await?;
+        stdin.write_all(line.as_bytes()).await?;
+        stdin.flush().await?;
 
+        let server_name = self.server_name.clone();
+        let stderr_ring = Arc::clone(&self.stderr_ring);
         let read_fut = async {
             let mut buf = String::new();
             loop {
                 buf.clear();
                 let n = self.stdout.read_line(&mut buf).await?;
                 if n == 0 {
+                    let tail = stderr_ring
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .iter()
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join("\n");
                     return Err(anyhow!(
-                        "MCP server '{}' closed stdout before responding to {}",
-                        self.server_name,
-                        method
+                        "MCP server '{}' closed stdout before responding to {}{}",
+                        server_name,
+                        method,
+                        if tail.is_empty() {
+                            String::new()
+                        } else {
+                            format!("\nStderr tail:\n{}", tail)
+                        }
                     ));
                 }
                 let trimmed = buf.trim();
                 if trimmed.is_empty() {
                     continue;
                 }
-                let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-                    continue;
+                let val = match serde_json::from_str::<Value>(trimmed) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        tracing::debug!(
+                            mcp_server = %server_name,
+                            "Skipping non-JSON stdout line: {}",
+                            e
+                        );
+                        continue;
+                    }
                 };
                 if val.get("id").and_then(|v| v.as_i64()) == Some(id) {
                     if let Some(err) = val.get("error") {
-                        return Err(anyhow!("MCP error from {}: {}", self.server_name, err));
+                        return Err(anyhow!("MCP error from {}: {}", server_name, err));
                     }
                     return Ok(val.get("result").cloned().unwrap_or(Value::Null));
                 }
@@ -207,12 +295,31 @@ impl McpClient {
 
         tokio::time::timeout(Duration::from_secs(30), read_fut)
             .await
-            .map_err(|_| anyhow!("MCP request {} timed out on '{}'", method, self.server_name))?
+            .map_err(|_| {
+                let tail = self.stderr_tail();
+                anyhow!(
+                    "MCP request {} timed out on '{}'{}",
+                    method,
+                    self.server_name,
+                    if tail.is_empty() {
+                        String::new()
+                    } else {
+                        format!("\nStderr tail:\n{}", tail)
+                    }
+                )
+            })?
     }
 
     pub async fn close(mut self) {
-        let _ = self.child.kill().await;
-        let _ = self.child.wait().await;
+        // Close stdin first to give the MCP server an opportunity to exit gracefully on EOF
+        drop(self.stdin.take());
+        if tokio::time::timeout(Duration::from_millis(500), self.child.wait())
+            .await
+            .is_err()
+        {
+            let _ = self.child.kill().await;
+            let _ = self.child.wait().await;
+        }
     }
 }
 
@@ -244,6 +351,8 @@ for line in sys.stdin:
         if msg["params"]["name"] == "add":
             res = str(args["a"] + args["b"])
             print(json.dumps({"jsonrpc":"2.0","id":i,"result":{"content":[{"type":"text","text":res}]}}), flush=True)
+        elif msg["params"]["name"] == "soft_fail":
+            print(json.dumps({"jsonrpc":"2.0","id":i,"result":{"content":[{"type":"text","text":"permission denied"}],"isError":True}}), flush=True)
         else:
             print(json.dumps({"jsonrpc":"2.0","id":i,"error":{"code":-32000,"message":"unknown tool"}}), flush=True)
 "#,
@@ -270,6 +379,8 @@ for line in sys.stdin:
         let sum = client.call_tool("add", json!({"a": 19, "b": 23})).await.unwrap();
         assert_eq!(sum, "42");
         assert!(client.call_tool("bad", json!({})).await.is_err());
+        let soft_err = client.call_tool("soft_fail", json!({})).await.unwrap_err();
+        assert!(soft_err.to_string().contains("permission denied"));
 
         client.close().await;
         let _ = std::fs::remove_file(&script);
