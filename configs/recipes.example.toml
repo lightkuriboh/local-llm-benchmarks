@@ -22,6 +22,71 @@ top_p = 1.0
 max_tokens = 384
 seed = 42
 
+# Single-GPU isolated Ollama target (spawns an ephemeral `ollama serve` pinned strictly to GPU 0)
+[[targets]]
+id = "ollama:gemma4-uncensored:e4b-q8-mm:gpu0-isolated"
+config_name = "gpu0-isolated"
+model_id = "gemma4-uncensored:e4b-q8-mm"
+
+[targets.recipe]
+type = "ollama"
+base_url = "http://127.0.0.1:11434"
+num_ctx = 8192
+keep_alive = "5m"
+flush_after_model = true
+spawn_isolated_server = true
+
+[targets.gpu_config]
+profile_name = "gpu0-isolated"
+mode = "single"
+gpu_indices = [0]
+main_gpu = 0
+split_mode = "none"
+sched_spread = false
+gpu_overhead_mib = 512
+flash_attention = true
+kv_cache_type = "q8_0"
+num_parallel = 1
+
+[targets.sampling]
+temperature = 0.0
+top_p = 1.0
+max_tokens = 1024
+seed = 42
+
+# Multi-GPU tuned Ollama target (fine-grained split/spread/KV cache control across GPU 0 and GPU 1)
+[[targets]]
+id = "ollama:gemma4-uncensored:e4b-q8-mm:multi-gpu-spread"
+config_name = "multi-gpu-spread"
+model_id = "gemma4-uncensored:e4b-q8-mm"
+
+[targets.recipe]
+type = "ollama"
+base_url = "http://127.0.0.1:11434"
+num_ctx = 8192
+keep_alive = "5m"
+flush_after_model = true
+spawn_isolated_server = true
+
+[targets.gpu_config]
+profile_name = "multi-gpu-spread"
+mode = "multi"
+gpu_indices = [0, 1]
+main_gpu = 1
+split_mode = "layer"
+tensor_split = "0.40,0.60"
+sched_spread = true
+gpu_overhead_mib = 256
+flash_attention = true
+kv_cache_type = "q8_0"
+num_parallel = 1
+
+[targets.sampling]
+temperature = 0.0
+top_p = 1.0
+max_tokens = 1024
+seed = 42
+
 [[targets]]
 id = "llamacpp:qwen2.5-coder:0.5b-q8:fa-q8kv"
 config_name = "fa-q8kv"

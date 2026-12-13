@@ -24,6 +24,33 @@ cargo run --release -- run \
   --model qwen2.5-coder:0.5b-q8 \
   --model qwen2.5-coder:1.5b-q8
 
+# Benchmark across all hardware-derived GPU profiles (each GPU strictly isolated + balanced multi-GPU)
+cargo run --release -- run \
+  --name "gpu-matrix" \
+  --engine ollama \
+  --model gemma4-uncensored:e2b-q8-mm \
+  --model gemma4-uncensored:e4b-q8-mm \
+  --gpu-preset default \
+  --num-ctx 8192 --max-tokens 1536 --warmup 1
+
+# Fine-grained multi-GPU tuning comparison (KV cache type, scheduler spread, overhead, split mode)
+cargo run --release -- run \
+  --name "multigpu-tuning" \
+  --engine ollama \
+  --model gemma4-uncensored:e4b-q8-mm \
+  --gpu-config "0,1;split=layer;spread=true;kv=q8_0;overhead=256;name=dual-spread-q8kv" \
+  --gpu-config "0,1;split=layer;spread=true;kv=f16;overhead=512;name=dual-spread-f16kv" \
+  --warmup 1
+
+# Run a multi-step agentic coding benchmark via OpenCode or Zed ACP with full proxy telemetry
+cargo run --release -- run \
+  --name "agentic-eval" \
+  --engine ollama \
+  --model gemma4-uncensored:e4b-q8-mm \
+  --gpu-preset default \
+  --harness opencode \
+  --num-ctx 24576 --max-tokens 4096
+
 # Benchmark the EXACT SAME GGUF model on llama.cpp with a custom recipe (Flash Attention + Q8 KV cache)
 cargo run --release -- run \
   --name "llamacpp-fa-q8kv" \
@@ -40,8 +67,8 @@ cargo run --release -- mcp-serve
 
 See the living tracker in **[docs/IMPLEMENTATION_PLAN.md](./docs/IMPLEMENTATION_PLAN.md)** for the full breakdown of what is done, pending, and recommended next:
 
-- **✅ Implemented & Live-Verified (P0 Linux)**: Native Rust `eframe`/`egui` 5-tab GUI, CLI, SQLite WAL store + CSV/JSON export, multi-GPU Linux NVML telemetry + Joules/`tok/J`, **Ollama (P0)** + **`llama.cpp` (P0)** with Ollama GGUF blob auto-discovery, `bench-proxy` SSE/NDJSON telemetry proxy, isolated per-trial workspaces + system prompt renderer, and built-in **MCP Server (`mcp-serve`)**.
-- **🟡 Coded / Pending Live E2E**: OpenCode (P0), Zed ACP & Zed Workspace (P0), P1 harness presets (Aider, Kilo, Cline, Goose, Codex, Claude Code), `McpClient` tool-calling loop, vLLM (P1) & MLX (P1 macOS) engine adapters, AMD sysfs & Windows NVML telemetry.
+- **✅ Implemented & Live-Verified (P0 Linux)**: Native Rust `eframe`/`egui` 5-tab GUI, CLI, SQLite WAL store + CSV/JSON export, multi-GPU Linux NVML telemetry (UUID/PCI bus ID, per-GPU VRAM/power/Joules/`tok/J`, and non-selected GPU isolation auditing), **strict single-GPU & fine-grained multi-GPU configuration/tuning** (ephemeral isolated `ollama serve` + `llama-server` + `vLLM` process isolation, hardware-derived `--gpu-preset default|tuning`, custom `--gpu-config` specs, and `--recipes-file` matrices), **server boot + cold model-load benchmarking**, **multimodal vision prompts** (Ollama + OpenAI-compatible base64), **OpenCode (v1.x) & Zed ACP live-verified multi-step agentic harness execution** with `bench-proxy` telemetry & `$PWD`/workspace isolation, and built-in **MCP Server (`mcp-serve`)**.
+- **🟡 Coded / Pending Live E2E**: Zed Workspace (P0 interactive), P1 harness presets (Aider, Kilo, Cline, Goose, Codex, Claude Code), `McpClient` tool-calling loop, vLLM (P1) & MLX (P1 macOS) engine adapters, AMD sysfs & Windows NVML telemetry.
 - **⬜ Pending Roadmap**: P0 Linux polish & live harness E2E → **P1** macOS Apple Silicon (`IOReport` unified memory + `mlx_lm.server`) & vLLM `/metrics` → **P3** Windows 11 (DXGI/PDH + Win32 Job Objects).
 - **💡 Recommended Future Backlog**: Automated `pass@k` verifier hooks, context-length scaling sweeps (`1k→128k`), `llama.cpp` recipe auto-tuner, multi-run statistical regression diffs, concurrency batching, thermal soak tests, and shareable HTML/Markdown reports.
 
