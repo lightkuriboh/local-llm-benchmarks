@@ -53,15 +53,19 @@ pub fn default_harness_presets() -> Vec<HarnessConfig> {
             kind: HarnessKind::OpenCode,
             binary: Some("opencode".to_string()),
             args_template: vec![
-                "-c".into(),
+                "run".into(),
+                "--pure".into(),
+                "--auto".into(),
+                "--dir".into(),
                 "{{workspace}}".into(),
-                "-p".into(),
-                "{{combined_prompt}}".into(),
-                "-f".into(),
+                "--format".into(),
                 "json".into(),
-                "-q".into(),
+                "--model".into(),
+                "local/{{model}}".into(),
+                "{{combined_prompt}}".into(),
             ],
             env: BTreeMap::from([
+                ("OPENCODE_CONFIG".into(), "{{workspace}}/opencode.json".into()),
                 ("OPENAI_API_BASE".into(), "{{proxy_openai_url}}".into()),
                 ("OPENAI_BASE_URL".into(), "{{proxy_openai_url}}".into()),
                 ("OPENAI_API_KEY".into(), "llm-bench-local".into()),
@@ -70,15 +74,21 @@ pub fn default_harness_presets() -> Vec<HarnessConfig> {
             ]),
             timeout_secs: 300,
             inject_mcp_servers: true,
-            notes: "P0: OpenCode CLI headless mode with isolated .opencode.json + bench-proxy telemetry."
+            notes: "P0: OpenCode CLI headless mode (`opencode run --pure --auto --format json`) with isolated opencode.json + bench-proxy telemetry."
                 .into(),
         },
         HarnessConfig {
             name: "zed-acp".to_string(),
             kind: HarnessKind::ZedAcp,
             binary: Some("opencode".to_string()),
-            args_template: vec!["acp".into()],
+            args_template: vec![
+                "acp".into(),
+                "--pure".into(),
+                "--cwd".into(),
+                "{{workspace}}".into(),
+            ],
             env: BTreeMap::from([
+                ("OPENCODE_CONFIG".into(), "{{workspace}}/opencode.json".into()),
                 ("OPENAI_BASE_URL".into(), "{{proxy_openai_url}}".into()),
                 ("OPENAI_API_KEY".into(), "llm-bench-local".into()),
                 ("OLLAMA_HOST".into(), "{{proxy_ollama_url}}".into()),
@@ -256,7 +266,10 @@ pub fn detect_harness_availability(configs: &[HarnessConfig]) -> Vec<HarnessAvai
                     priority,
                 };
             }
-            let detected = h.binary.as_deref().and_then(find_binary_on_path);
+            let detected = h
+                .binary
+                .as_deref()
+                .and_then(|b| resolve_harness_binary(h.kind, b));
             HarnessAvailability {
                 name: h.name.clone(),
                 kind: h.kind,
@@ -290,6 +303,37 @@ pub fn discover_zed_external_agents() -> Vec<String> {
     found
 }
 
+/// Find the newest installed executable for an agent in Zed's external agents registry
+/// (`~/.local/share/zed/external_agents/registry/<agent_name>/v_*/<agent_name>`).
+pub fn find_zed_external_agent_binary(agent_name: &str) -> Option<PathBuf> {
+    let home = std::env::var("HOME").ok()?;
+    let agent_dir = PathBuf::from(home)
+        .join(".local/share/zed/external_agents/registry")
+        .join(agent_name);
+    let entries = fs::read_dir(&agent_dir).ok()?;
+    let mut versions: Vec<(String, PathBuf)> = entries
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+        .map(|e| (e.file_name().to_string_lossy().to_string(), e.path()))
+        .collect();
+    // Sort version directories descending so newest installed binary wins
+    versions.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, dir) in versions {
+        let cand = dir.join(agent_name);
+        if is_executable_file(&cand) {
+            return Some(cand);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let cand_exe = dir.join(format!("{}.exe", agent_name));
+            if is_executable_file(&cand_exe) {
+                return Some(cand_exe);
+            }
+        }
+    }
+    None
+}
+
 fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = fs::metadata(path) else {
         return false;
@@ -306,6 +350,28 @@ fn is_executable_file(path: &Path) -> bool {
     {
         true
     }
+}
+
+/// Resolve the executable path for a harness.
+/// For `ZedAcp` (and `OpenCode` when a newer Zed-managed v1.x binary is installed alongside a
+/// legacy `~/.opencode/bin` install), prefers Zed's external agents registry unless an explicit
+/// absolute path was given.
+pub fn resolve_harness_binary(kind: HarnessKind, bin: &str) -> Option<PathBuf> {
+    let p = Path::new(bin);
+    if p.is_absolute() && is_executable_file(p) {
+        return Some(p.to_path_buf());
+    }
+    if kind == HarnessKind::ZedAcp {
+        if let Some(zed_bin) = find_zed_external_agent_binary(bin) {
+            return Some(zed_bin);
+        }
+    }
+    if kind == HarnessKind::OpenCode && bin == "opencode" {
+        if let Some(zed_bin) = find_zed_external_agent_binary("opencode") {
+            return Some(zed_bin);
+        }
+    }
+    find_binary_on_path(bin)
 }
 
 pub fn find_binary_on_path(bin: &str) -> Option<PathBuf> {
@@ -343,12 +409,20 @@ pub fn find_binary_on_path(bin: &str) -> Option<PathBuf> {
             }
         }
     }
-    // Common user-local bin locations on Linux/macOS
+    // Common user-local bin locations on Linux/macOS (prefer modern Zed registry binaries over legacy .opencode/bin)
     if let Ok(home) = std::env::var("HOME") {
-        for rel in [".local/bin", ".opencode/bin", ".cargo/bin"] {
+        for rel in [".local/bin", ".cargo/bin"] {
             if let Some(found) = check_dir(&PathBuf::from(&home).join(rel)) {
                 return Some(found);
             }
+        }
+    }
+    if let Some(found) = find_zed_external_agent_binary(bin) {
+        return Some(found);
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if let Some(found) = check_dir(&PathBuf::from(&home).join(".opencode/bin")) {
+            return Some(found);
         }
     }
     None
@@ -444,7 +518,7 @@ pub async fn run_external_harness(
         .binary
         .as_deref()
         .ok_or_else(|| anyhow!("Harness '{}' has no binary configured", config.name))?;
-    let bin_path = find_binary_on_path(bin_name).ok_or_else(|| {
+    let bin_path = resolve_harness_binary(config.kind, bin_name).ok_or_else(|| {
         anyhow!(
             "Harness binary '{}' not found on PATH for harness '{}'",
             bin_name,
@@ -461,6 +535,7 @@ pub async fn run_external_harness(
     let mut cmd = Command::new(&bin_path);
     cmd.args(&args)
         .current_dir(&ctx.workspace_dir)
+        .env("PWD", &ctx.workspace_dir)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -590,13 +665,14 @@ pub async fn run_external_harness(
     })
 }
 
-/// Write an isolated `.opencode.json` inside `workspace_dir` configuring OpenCode to use our
-/// local telemetry proxy + enabled MCP servers.
+/// Write isolated OpenCode configs inside `workspace_dir` configuring both modern OpenCode v1.x
+/// (`opencode.json`) and legacy OpenCode v0.0.x (`.opencode.json`) to route through `bench-proxy`.
 fn write_opencode_isolated_config(config: &HarnessConfig, ctx: &HarnessRunContext) -> Result<()> {
-    let mut mcp_map = serde_json::Map::new();
+    let mut legacy_mcp_map = serde_json::Map::new();
+    let mut v1_mcp_map = serde_json::Map::new();
     if config.inject_mcp_servers {
         for srv in ctx.mcp_servers.iter().filter(|s| s.enabled) {
-            mcp_map.insert(
+            legacy_mcp_map.insert(
                 srv.name.clone(),
                 json!({
                     "type": "stdio",
@@ -605,10 +681,55 @@ fn write_opencode_isolated_config(config: &HarnessConfig, ctx: &HarnessRunContex
                     "env": srv.env,
                 }),
             );
+            let mut cmd_vec = vec![srv.command.clone()];
+            cmd_vec.extend(srv.args.clone());
+            v1_mcp_map.insert(
+                srv.name.clone(),
+                json!({
+                    "type": "local",
+                    "command": cmd_vec,
+                    "environment": srv.env,
+                }),
+            );
         }
     }
 
-    let opencode_cfg = json!({
+    // Modern OpenCode v1.x schema (`opencode.json`)
+    let mut v1_cfg = json!({
+        "$schema": "https://opencode.ai/config.json",
+        "provider": {
+            "local": {
+                "npm": "@ai-sdk/openai-compatible",
+                "name": "Local Bench Proxy",
+                "options": {
+                    "baseURL": ctx.proxy_openai_url,
+                    "apiKey": "llm-bench-local"
+                },
+                "models": {
+                    &ctx.model_id: {
+                        "name": &ctx.model_id,
+                        "limit": {
+                            "context": 32768,
+                            "output": 8192
+                        }
+                    }
+                }
+            }
+        },
+        "model": format!("local/{}", ctx.model_id),
+        "small_model": format!("local/{}", ctx.model_id),
+        "permission": "allow"
+    });
+    if !v1_mcp_map.is_empty() {
+        v1_cfg["mcp"] = Value::Object(v1_mcp_map);
+    }
+    fs::write(
+        ctx.workspace_dir.join("opencode.json"),
+        serde_json::to_string_pretty(&v1_cfg)?,
+    )?;
+
+    // Legacy OpenCode v0.0.x schema (`.opencode.json`)
+    let legacy_cfg = json!({
         "providers": {
             "openai": {
                 "apiKey": "llm-bench-local",
@@ -622,13 +743,13 @@ fn write_opencode_isolated_config(config: &HarnessConfig, ctx: &HarnessRunContex
                 "maxTokens": 4096
             }
         },
-        "mcpServers": mcp_map,
+        "mcpServers": legacy_mcp_map,
         "autoCompact": true
     });
 
     fs::write(
         ctx.workspace_dir.join(".opencode.json"),
-        serde_json::to_string_pretty(&opencode_cfg)?,
+        serde_json::to_string_pretty(&legacy_cfg)?,
     )?;
     Ok(())
 }
@@ -697,7 +818,7 @@ async fn run_zed_acp_stdio(
         .binary
         .as_deref()
         .ok_or_else(|| anyhow!("Zed ACP harness requires an ACP agent binary"))?;
-    let bin_path = find_binary_on_path(bin_name)
+    let bin_path = resolve_harness_binary(config.kind, bin_name)
         .ok_or_else(|| anyhow!("ACP agent binary '{}' not found", bin_name))?;
 
     let prompt_file = ctx.output_dir.join("user_prompt.txt");
@@ -712,6 +833,7 @@ async fn run_zed_acp_stdio(
     let no_proxy = merged_no_proxy_value();
     cmd.args(&args)
         .current_dir(&ctx.workspace_dir)
+        .env("PWD", &ctx.workspace_dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -879,12 +1001,52 @@ async fn run_zed_acp_stdio(
             } else if id == Some(3) {
                 completed_prompt = true;
                 break;
+            } else if val.get("method").and_then(|m| m.as_str()) == Some("session/request_permission")
+            {
+                // Auto-approve tool permissions inside the isolated benchmark workspace so headless ACP runs don't stall
+                if let Some(req_id) = val.get("id").cloned() {
+                    let chosen_option = val
+                        .pointer("/params/options")
+                        .and_then(|o| o.as_array())
+                        .and_then(|opts| {
+                            opts.iter()
+                                .find(|o| {
+                                    matches!(
+                                        o.get("kind").and_then(|k| k.as_str()),
+                                        Some("allow_always" | "allow_once")
+                                    )
+                                })
+                                .or_else(|| opts.first())
+                                .and_then(|o| o.get("optionId").and_then(|s| s.as_str()))
+                        })
+                        .unwrap_or("allow");
+                    send_rpc(
+                        &mut stdin,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {
+                                "outcome": {
+                                    "outcome": "selected",
+                                    "optionId": chosen_option
+                                }
+                            }
+                        }),
+                    )
+                    .await?;
+                }
             } else if val.get("method").and_then(|m| m.as_str()) == Some("session/update") {
-                if let Some(txt) = val
-                    .pointer("/params/update/content/text")
-                    .and_then(|v| v.as_str())
-                {
-                    collected_text.push_str(txt);
+                let update_kind = val
+                    .pointer("/params/update/sessionUpdate")
+                    .and_then(|v| v.as_str());
+                // Skip thought-only chunks so extracted_response captures visible assistant output
+                if update_kind != Some("agent_thought_chunk") {
+                    if let Some(txt) = val
+                        .pointer("/params/update/content/text")
+                        .and_then(|v| v.as_str())
+                    {
+                        collected_text.push_str(txt);
+                    }
                 }
             }
         }
@@ -1025,6 +1187,27 @@ fn extract_harness_response(kind: HarnessKind, stdout: &str) -> String {
                 return s;
             }
         }
+        // OpenCode v1.x `--format json` emits NDJSON events with `{"type":"text","part":{"text":"..."}}`
+        if kind == HarnessKind::OpenCode {
+            let mut text_parts = Vec::new();
+            for line in trimmed.lines() {
+                let l = line.trim();
+                if l.starts_with('{') {
+                    if let Ok(val) = serde_json::from_str::<Value>(l) {
+                        if val.get("type").and_then(|v| v.as_str()) == Some("text") {
+                            if let Some(t) = val.pointer("/part/text").and_then(|v| v.as_str()) {
+                                if !t.is_empty() {
+                                    text_parts.push(t.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !text_parts.is_empty() {
+                return text_parts.join("\n");
+            }
+        }
         // Fallback for NDJSON / log-prefixed JSON output: scan lines in reverse for the final JSON record
         for line in trimmed.lines().rev() {
             let l = line.trim();
@@ -1123,11 +1306,11 @@ mod tests {
             mcp_servers: mcp,
         };
 
-        // 1. OpenCode mock script
+        // 1. OpenCode mock script (also asserts `PWD` env matches isolated workspace_dir!)
         let oc_script = tmp.join("mock_opencode.sh");
         make_exec_script(
             &oc_script,
-            "#!/bin/sh\necho '{\"response\":\"opencode-answer\"}'\n",
+            "#!/bin/sh\nif [ \"$PWD\" != \"$(pwd)\" ]; then echo 'PWD mismatch' >&2; exit 2; fi\necho '{\"response\":\"opencode-answer\"}'\n",
         );
         let oc_cfg = HarnessConfig {
             name: "opencode-test".into(),
@@ -1321,6 +1504,48 @@ for line in sys.stdin:
             notes: String::new(),
         };
         assert!(run_external_harness(&crash_cfg, &ctx).await.is_err());
+
+        // 6. OpenCode v1.x NDJSON response extraction & `opencode.json` schema + ACP permission approval
+        let v1_ndjson = "{\"type\":\"step_start\"}\n{\"type\":\"text\",\"part\":{\"text\":\"hello v1\"}}\n{\"type\":\"step_finish\"}\n";
+        assert_eq!(
+            extract_harness_response(HarnessKind::OpenCode, v1_ndjson),
+            "hello v1"
+        );
+        let perm_acp = tmp.join("perm_acp.py");
+        make_exec_script(
+            &perm_acp,
+            r#"#!/usr/bin/env python3
+import sys, json
+for line in sys.stdin:
+    msg = json.loads(line)
+    m, i = msg.get("method"), msg.get("id")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":i,"result":{"protocolVersion":1}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({"jsonrpc":"2.0","id":i,"result":{"sessionId":"s1"}}), flush=True)
+    elif m == "session/prompt":
+        print(json.dumps({"jsonrpc":"2.0","id":99,"method":"session/request_permission","params":{"options":[{"optionId":"allow-once","kind":"allow_once"}]}}), flush=True)
+        perm_reply = json.loads(sys.stdin.readline())
+        assert perm_reply["result"]["outcome"]["optionId"] == "allow-once"
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_thought_chunk","content":{"text":"secret-thought"}}}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"approved-ok"}}}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":i,"result":{"stopReason":"end_turn"}}), flush=True)
+        break
+"#,
+        );
+        let perm_cfg = HarnessConfig {
+            name: "zed-acp-perm".into(),
+            kind: HarnessKind::ZedAcp,
+            binary: Some(perm_acp.to_string_lossy().to_string()),
+            args_template: vec![],
+            env: BTreeMap::new(),
+            timeout_secs: 15,
+            inject_mcp_servers: false,
+            notes: String::new(),
+        };
+        let pres = run_external_harness(&perm_cfg, &ctx).await.unwrap();
+        assert_eq!(pres.exit_code, 0);
+        assert_eq!(pres.extracted_response, "approved-ok");
 
         let _ = fs::remove_dir_all(&tmp);
     }
