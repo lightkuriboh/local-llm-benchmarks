@@ -2,8 +2,9 @@ use crate::BenchmarkRunner;
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use bench_core::{
-    aggregate_trials, EngineRecipe, LlamaCppRecipe, MlxRecipe, ModelTarget, PromptItem,
-    PromptSuite, SamplingParams, VllmRecipe, DEFAULT_SYSTEM_PROMPT,
+    aggregate_trials, default_gpu_configs_for_hardware, tuning_gpu_configs_for_hardware,
+    EngineRecipe, GpuRunConfig, LlamaCppRecipe, MlxRecipe, ModelTarget, PromptItem, PromptSuite,
+    SamplingParams, VllmRecipe, DEFAULT_SYSTEM_PROMPT,
 };
 use bench_engines::ollama::discover_ollama_models;
 use bench_harness::{
@@ -171,67 +172,130 @@ impl McpBenchmarkBackend for RunnerMcpBackend {
         };
 
         let engine_norm = engine.trim().to_ascii_lowercase();
-        let mut targets = Vec::new();
-        for m in models {
-            let mut t = match engine_norm.as_str() {
-                "ollama" => {
-                    let mut t = ModelTarget::ollama(&m, "default");
-                    if let EngineRecipe::Ollama(ref mut r) = t.recipe {
-                        r.base_url = self.ollama_url.clone();
-                    }
-                    t
-                }
-                "llamacpp" | "llama.cpp" => {
-                    let model_source = if m.ends_with(".gguf")
-                        || m.starts_with("ollama://")
-                        || Path::new(&m).is_absolute()
-                    {
-                        m.clone()
-                    } else {
-                        format!("ollama://{}", m)
-                    };
-                    let recipe = LlamaCppRecipe {
-                        model_source,
-                        ..Default::default()
-                    };
-                    ModelTarget::llamacpp(m, "mcp-llamacpp", recipe)
-                }
-                "vllm" => {
-                    let recipe = VllmRecipe {
-                        model: m.clone(),
-                        ..Default::default()
-                    };
-                    ModelTarget {
-                        id: format!("vllm:{}:mcp-vllm", m),
-                        config_name: "mcp-vllm".into(),
-                        model_id: m,
-                        recipe: EngineRecipe::Vllm(recipe),
-                        sampling: sampling.clone(),
+        let gpu_preset = args.get("gpu_preset").and_then(|v| v.as_str());
+        let gpu_specs: Vec<String> = args
+            .get("gpu_configs")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let monitor_for_gpu = Arc::clone(self.runner.monitor());
+        let detected_gpus =
+            tokio::task::spawn_blocking(move || monitor_for_gpu.environment_snapshot().gpus)
+                .await?;
+
+        let mut gpu_configs: Vec<Option<GpuRunConfig>> = Vec::new();
+        if let Some(preset) = gpu_preset {
+            match preset.trim().to_ascii_lowercase().as_str() {
+                "default" => {
+                    for cfg in default_gpu_configs_for_hardware(&detected_gpus) {
+                        gpu_configs.push(Some(cfg));
                     }
                 }
-                "mlx" => {
-                    let recipe = MlxRecipe {
-                        model: m.clone(),
-                        ..Default::default()
-                    };
-                    ModelTarget {
-                        id: format!("mlx:{}:mcp-mlx", m),
-                        config_name: "mcp-mlx".into(),
-                        model_id: m,
-                        recipe: EngineRecipe::Mlx(recipe),
-                        sampling: sampling.clone(),
+                "tuning" => {
+                    for cfg in tuning_gpu_configs_for_hardware(&detected_gpus) {
+                        gpu_configs.push(Some(cfg));
                     }
                 }
                 other => {
                     return Err(anyhow!(
-                        "Unknown engine '{}'. Expected one of: ollama, llamacpp, vllm, mlx",
+                        "Unknown gpu_preset '{}'. Expected 'default' or 'tuning'",
                         other
                     ));
                 }
-            };
-            t.sampling = sampling.clone();
-            targets.push(t);
+            }
         }
+        for spec in &gpu_specs {
+            let cfg = GpuRunConfig::parse_spec(spec, &detected_gpus)
+                .map_err(|e| anyhow!("Invalid gpu_config '{}': {}", spec, e))?;
+            gpu_configs.push(Some(cfg));
+        }
+        if gpu_configs.is_empty() {
+            gpu_configs.push(None);
+        }
+
+        let mut targets = Vec::new();
+        for m in models {
+            for gpu_opt in &gpu_configs {
+                let mut t = match engine_norm.as_str() {
+                    "ollama" => {
+                        let mut t = ModelTarget::ollama(&m, "default");
+                        if let EngineRecipe::Ollama(ref mut r) = t.recipe {
+                            r.base_url = self.ollama_url.clone();
+                        }
+                        t
+                    }
+                    "llamacpp" | "llama.cpp" => {
+                        let model_source = if m.ends_with(".gguf")
+                            || m.starts_with("ollama://")
+                            || Path::new(&m).is_absolute()
+                        {
+                            m.clone()
+                        } else {
+                            format!("ollama://{}", m)
+                        };
+                        let recipe = LlamaCppRecipe {
+                            model_source,
+                            ..Default::default()
+                        };
+                        ModelTarget::llamacpp(m.clone(), "mcp-llamacpp", recipe)
+                    }
+                    "vllm" => {
+                        let recipe = VllmRecipe {
+                            model: m.clone(),
+                            ..Default::default()
+                        };
+                        ModelTarget {
+                            id: format!("vllm:{}:mcp-vllm", m),
+                            config_name: "mcp-vllm".into(),
+                            model_id: m.clone(),
+                            recipe: EngineRecipe::Vllm(recipe),
+                            sampling: sampling.clone(),
+                            gpu_config: None,
+                        }
+                    }
+                    "mlx" => {
+                        let recipe = MlxRecipe {
+                            model: m.clone(),
+                            ..Default::default()
+                        };
+                        ModelTarget {
+                            id: format!("mlx:{}:mcp-mlx", m),
+                            config_name: "mcp-mlx".into(),
+                            model_id: m.clone(),
+                            recipe: EngineRecipe::Mlx(recipe),
+                            sampling: sampling.clone(),
+                            gpu_config: None,
+                        }
+                    }
+                    other => {
+                        return Err(anyhow!(
+                            "Unknown engine '{}'. Expected one of: ollama, llamacpp, vllm, mlx",
+                            other
+                        ));
+                    }
+                };
+                t.sampling = sampling.clone();
+                if let Some(gpu_cfg) = gpu_opt {
+                    t = t.with_gpu_config(gpu_cfg.clone());
+                }
+                targets.push(t);
+            }
+        }
+
+        let images: Vec<std::path::PathBuf> = args
+            .get("images")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(std::path::PathBuf::from))
+                    .collect()
+            })
+            .unwrap_or_default();
 
         let prompts: Vec<PromptItem> = prompts_raw
             .into_iter()
@@ -244,6 +308,7 @@ impl McpBenchmarkBackend for RunnerMcpBackend {
                 system_prompt_override: None,
                 seed_dir: None,
                 max_tokens_override: None,
+                images: images.clone(),
             })
             .collect();
 

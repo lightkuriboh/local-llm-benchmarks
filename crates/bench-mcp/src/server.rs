@@ -321,7 +321,10 @@ fn tool_definitions() -> Value {
                     "harness": { "type": "string", "default": "direct" },
                     "system_prompt": { "type": "string" },
                     "max_tokens": { "type": "integer", "default": 256 },
-                    "temperature": { "type": "number", "default": 0.0 }
+                    "temperature": { "type": "number", "default": 0.0 },
+                    "gpu_preset": { "type": "string", "enum": ["default", "tuning"], "description": "Auto-generate hardware-tuned single/multi-GPU configuration matrix" },
+                    "gpu_configs": { "type": "array", "items": { "type": "string" }, "description": "Fine-grained GPU specs (e.g. '0', '1', '0,1;split=layer;spread=true;kv=q8_0', 'cpu')" },
+                    "images": { "type": "array", "items": { "type": "string" }, "description": "Optional image file paths to attach for multimodal prompts" }
                 },
                 "required": ["models", "prompts"]
             }

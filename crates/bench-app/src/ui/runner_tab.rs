@@ -126,7 +126,44 @@ pub fn show(app: &mut BenchDesktopApp, ui: &mut egui::Ui) {
                 });
 
                 ui.add_space(8.0);
-                ui.heading("2. Select Harness(es)");
+                ui.heading("2. GPU Selection & Isolation Matrix");
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new(
+                            "Select one or more GPU profiles to benchmark sequentially with strict per-process isolation (unchecked = engine default).",
+                        )
+                        .small()
+                        .weak(),
+                    );
+                    for profile in &app.available_gpu_profiles {
+                        let mut checked = app.selected_gpu_profiles.contains(&profile.profile_name);
+                        let desc = format!(
+                            "{} ({:?}, gpus={:?}, split={}, kv={})",
+                            profile.profile_name,
+                            profile.mode,
+                            profile.gpu_indices,
+                            profile.split_mode.as_deref().unwrap_or("auto"),
+                            profile.kv_cache_type.as_deref().unwrap_or("default"),
+                        );
+                        if ui.checkbox(&mut checked, desc).changed() {
+                            if checked {
+                                app.selected_gpu_profiles.insert(profile.profile_name.clone());
+                            } else {
+                                app.selected_gpu_profiles.remove(&profile.profile_name);
+                            }
+                        }
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label("Custom tuning spec:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut app.custom_gpu_spec)
+                                .hint_text("e.g. 0,1;split=layer;spread=true;kv=q8_0;name=dual-q8"),
+                        );
+                    });
+                });
+
+                ui.add_space(8.0);
+                ui.heading("3. Select Harness(es)");
                 egui::Frame::group(ui.style()).show(ui, |ui| {
                     for av in &app.harness_availability {
                         ui.horizontal(|ui| {
@@ -159,7 +196,7 @@ pub fn show(app: &mut BenchDesktopApp, ui: &mut egui::Ui) {
                 });
 
                 ui.add_space(8.0);
-                ui.heading("3. Execution & Sampling Parameters");
+                ui.heading("4. Execution & Sampling Parameters");
                 egui::Frame::group(ui.style()).show(ui, |ui| {
                     egui::Grid::new("sampling_grid")
                         .num_columns(4)
@@ -240,6 +277,7 @@ pub fn show(app: &mut BenchDesktopApp, ui: &mut egui::Ui) {
                             system_prompt_override: None,
                             seed_dir: None,
                             max_tokens_override: None,
+                            images: Vec::new(),
                         });
                     }
                 });

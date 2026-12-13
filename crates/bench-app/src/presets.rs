@@ -20,6 +20,7 @@ pub fn builtin_trial_prompt_suite() -> PromptSuite {
                 system_prompt_override: None,
                 seed_dir: None,
                 max_tokens_override: None,
+                images: Vec::new(),
             },
             PromptItem {
                 id: "sql_perf_diagnosis".to_string(),
@@ -30,6 +31,7 @@ pub fn builtin_trial_prompt_suite() -> PromptSuite {
                 system_prompt_override: None,
                 seed_dir: None,
                 max_tokens_override: None,
+                images: Vec::new(),
             },
             PromptItem {
                 id: "json_metrics_schema".to_string(),
@@ -40,6 +42,7 @@ pub fn builtin_trial_prompt_suite() -> PromptSuite {
                 system_prompt_override: None,
                 seed_dir: None,
                 max_tokens_override: None,
+                images: Vec::new(),
             },
         ],
     }

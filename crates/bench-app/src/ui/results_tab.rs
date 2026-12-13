@@ -96,29 +96,31 @@ pub fn show(app: &mut BenchDesktopApp, ui: &mut egui::Ui) {
                 .resizable(true)
                 .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
                 .column(Column::initial(75.0))
-                .column(Column::initial(190.0))
-                .column(Column::initial(110.0))
-                .column(Column::initial(85.0))
-                .column(Column::initial(65.0))
-                .column(Column::initial(95.0))
-                .column(Column::initial(95.0))
+                .column(Column::initial(180.0))
+                .column(Column::initial(140.0))
                 .column(Column::initial(80.0))
+                .column(Column::initial(55.0))
                 .column(Column::initial(85.0))
                 .column(Column::initial(85.0))
-                .column(Column::initial(85.0))
+                .column(Column::initial(75.0))
+                .column(Column::initial(75.0))
+                .column(Column::initial(75.0))
+                .column(Column::initial(75.0))
+                .column(Column::initial(75.0))
                 .column(Column::initial(80.0))
                 .column(Column::remainder())
                 .header(22.0, |mut h| {
                     for col in [
                         "Engine",
                         "Model",
-                        "Config",
+                        "Config / GPU",
                         "Harness",
                         "Pass%",
                         "W.Decode t/s",
                         "W.Prefill t/s",
                         "E2E t/s",
                         "TTFT mean",
+                        "Cold Load",
                         "ITL p95",
                         "Peak VRAM",
                         "Energy J",
@@ -162,6 +164,13 @@ pub fn show(app: &mut BenchDesktopApp, ui: &mut egui::Ui) {
                             });
                             row.col(|ui| {
                                 ui.label(format!("{:.0} ms", a.mean_ttft_ms));
+                            });
+                            row.col(|ui| {
+                                ui.label(if a.cold_load_duration_ms > 0.0 {
+                                    format!("{:.0} ms", a.cold_load_duration_ms)
+                                } else {
+                                    "-".into()
+                                });
                             });
                             row.col(|ui| {
                                 ui.label(format!("{:.1} ms", a.mean_itl_p95_ms));

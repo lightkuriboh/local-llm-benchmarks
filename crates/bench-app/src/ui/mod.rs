@@ -7,9 +7,10 @@ mod runner_tab;
 use crate::presets::builtin_trial_prompt_suite;
 use anyhow::Result;
 use bench_core::{
-    aggregate_trials, AggregatedMetrics, BenchmarkPlan, BenchmarkRun, BenchmarkStore,
-    DiscoveredModel, EngineRecipe, HardwareEnvironment, HarnessConfig, LlamaCppRecipe,
-    McpServerConfig, ModelTarget, PromptSuite, SamplingParams, TelemetrySample, TrialResult,
+    aggregate_trials, default_gpu_configs_for_hardware, AggregatedMetrics, BenchmarkPlan,
+    BenchmarkRun, BenchmarkStore, DiscoveredModel, EngineRecipe, GpuRunConfig,
+    HardwareEnvironment, HarnessConfig, LlamaCppRecipe, McpServerConfig, ModelTarget, PromptSuite,
+    SamplingParams, TelemetrySample, TrialResult,
 };
 use bench_engines::llamacpp::find_llama_server_binary;
 use bench_engines::ollama::discover_ollama_models;
@@ -81,6 +82,11 @@ pub struct BenchDesktopApp {
     saved_targets: Vec<ModelTarget>,
     selected_ollama_models: BTreeSet<String>,
     selected_recipe_ids: BTreeSet<String>,
+
+    // GPU selection & multi-GPU tuning matrix
+    available_gpu_profiles: Vec<GpuRunConfig>,
+    selected_gpu_profiles: BTreeSet<String>,
+    custom_gpu_spec: String,
 
     // Harnesses & MCP
     harnesses: Vec<HarnessConfig>,
@@ -243,6 +249,11 @@ impl BenchDesktopApp {
         let mcp_servers = store.load_saved_mcp_servers().unwrap_or_default();
         let runs = store.list_runs(100).unwrap_or_default();
 
+        let mut available_gpu_profiles = default_gpu_configs_for_hardware(&env_snapshot.gpus);
+        available_gpu_profiles.push(GpuRunConfig::auto());
+        available_gpu_profiles.push(GpuRunConfig::cpu_only());
+        let selected_gpu_profiles = BTreeSet::new();
+
         let mut app = Self {
             rt,
             store,
@@ -262,6 +273,9 @@ impl BenchDesktopApp {
             saved_targets,
             selected_ollama_models: BTreeSet::new(),
             selected_recipe_ids: BTreeSet::new(),
+            available_gpu_profiles,
+            selected_gpu_profiles,
+            custom_gpu_spec: String::new(),
             harnesses,
             harness_availability,
             selected_harnesses,
@@ -434,22 +448,51 @@ impl BenchDesktopApp {
         if self.is_running {
             return;
         }
-        let mut targets = Vec::new();
+        let mut gpu_profiles: Vec<GpuRunConfig> = self
+            .available_gpu_profiles
+            .iter()
+            .filter(|p| self.selected_gpu_profiles.contains(&p.profile_name))
+            .cloned()
+            .collect();
+        let custom_spec = self.custom_gpu_spec.trim();
+        if !custom_spec.is_empty() {
+            match GpuRunConfig::parse_spec(custom_spec, &self.env_snapshot.gpus) {
+                Ok(cfg) => gpu_profiles.push(cfg),
+                Err(e) => {
+                    self.active_banner = format!("Invalid custom GPU spec '{}': {}", custom_spec, e);
+                    return;
+                }
+            }
+        }
+
+        let mut base_targets = Vec::new();
         for model_id in &self.selected_ollama_models {
             let mut t = ModelTarget::ollama(model_id, "ollama-default");
             if let EngineRecipe::Ollama(ref mut r) = t.recipe {
                 r.base_url = self.ollama_url.clone();
             }
             t.sampling = self.sampling.clone();
-            targets.push(t);
+            base_targets.push(t);
         }
         for target in &self.saved_targets {
             if self.selected_recipe_ids.contains(&target.id) {
                 let mut cloned = target.clone();
                 cloned.sampling = self.sampling.clone();
-                targets.push(cloned);
+                base_targets.push(cloned);
             }
         }
+
+        let targets: Vec<ModelTarget> = if gpu_profiles.is_empty() {
+            base_targets
+        } else {
+            let mut expanded = Vec::with_capacity(base_targets.len() * gpu_profiles.len());
+            for base in &base_targets {
+                for gcfg in &gpu_profiles {
+                    expanded.push(base.clone().with_gpu_config(gcfg.clone()));
+                }
+            }
+            expanded
+        };
 
         if targets.is_empty() {
             self.active_banner = "Select at least one Ollama model or engine recipe first!".into();

@@ -3,7 +3,8 @@ mod ui;
 
 use anyhow::{anyhow, Result};
 use bench_core::{
-    aggregate_trials, default_data_dir, BenchmarkPlan, BenchmarkStore, EngineRecipe,
+    aggregate_trials, default_data_dir, default_gpu_configs_for_hardware,
+    tuning_gpu_configs_for_hardware, BenchmarkPlan, BenchmarkStore, EngineRecipe, GpuRunConfig,
     HarnessConfig, LlamaCppRecipe, ModelTarget, PromptItem, PromptSuite, SamplingParams,
     DEFAULT_SYSTEM_PROMPT,
 };
@@ -45,6 +46,11 @@ struct Cli {
     command: Option<Commands>,
 }
 
+#[derive(serde::Deserialize, Debug)]
+struct RecipesFile {
+    targets: Vec<ModelTarget>,
+}
+
 #[derive(Args, Debug)]
 struct RunArgs {
     #[arg(long, default_value = "cli-benchmark")]
@@ -53,23 +59,42 @@ struct RunArgs {
     #[arg(long, default_value = "ollama")]
     engine: String,
     /// Model IDs (repeatable). For llamacpp, pass a .gguf path or ollama://<tag>
-    #[arg(long = "model", required = true)]
+    #[arg(long = "model", required_unless_present = "recipes_file")]
     models: Vec<String>,
+    /// Optional TOML file containing `[[targets]]` matrix (including fine-grained GPU configs)
+    #[arg(long)]
+    recipes_file: Option<PathBuf>,
+    /// Repeatable GPU config spec(s): e.g. `0`, `1`, `0,1`, `cpu`, `auto`,
+    /// or tuned `0,1;split=layer;spread=true;kv=q8_0;fa=true;overhead=256;name=dual-q8`
+    #[arg(long = "gpu-config")]
+    gpu_configs: Vec<String>,
+    /// Auto-expand hardware-tuned GPU profiles: `default` (each GPU isolated + multi-GPU) or `tuning`
+    #[arg(long)]
+    gpu_preset: Option<String>,
     /// Inline prompt(s) (repeatable). Uses built-in trial suite if omitted and --prompts-file unset.
     #[arg(long = "prompt")]
     prompts: Vec<String>,
+    /// Optional image file path(s) to attach to inline CLI prompts (repeatable)
+    #[arg(long = "image")]
+    images: Vec<PathBuf>,
     /// Optional TOML PromptSuite file
     #[arg(long)]
     prompts_file: Option<PathBuf>,
     /// Harness name(s): direct, opencode, zed-acp, zed-workspace, aider, kilo, cline, goose...
     #[arg(long = "harness", default_value = "direct")]
     harnesses: Vec<String>,
+    /// Optional override for external harness timeout in seconds
+    #[arg(long)]
+    harness_timeout_secs: Option<u64>,
     /// Optional custom system prompt template
     #[arg(long)]
     system_prompt: Option<String>,
     /// Recipe config name label
     #[arg(long, default_value = "default")]
     config_name: String,
+    /// Optional Ollama `num_ctx` context window override
+    #[arg(long)]
+    num_ctx: Option<u32>,
     #[arg(long, default_value_t = 256)]
     max_tokens: u32,
     #[arg(long, default_value_t = 0.0)]
@@ -248,7 +273,7 @@ async fn run_cli_command(
             );
             for g in &sample.gpus {
                 println!(
-                    "GPU {}: {} | VRAM {:.0}/{:.0} MiB | GPU {:.0}% | MEM {:.0}% | Power {} | Temp {} | Clk {}",
+                    "GPU {}: {} | VRAM {:.0}/{:.0} MiB | GPU {:.0}% | MEM {:.0}% | Power {} | Temp {} | Clk {} | PCI {} | UUID {}",
                     g.index,
                     g.name,
                     g.vram_used_mib,
@@ -264,7 +289,27 @@ async fn run_cli_command(
                     g.gpu_clock_mhz
                         .map(|c| format!("{}MHz", c))
                         .unwrap_or_else(|| "-".into()),
+                    g.pci_bus_id.as_deref().unwrap_or("-"),
+                    g.uuid.as_deref().unwrap_or("-"),
                 );
+            }
+            let default_profiles = default_gpu_configs_for_hardware(&sample.gpus);
+            if !default_profiles.is_empty() {
+                println!("\n=== Default Hardware-Tuned GPU Profiles (`--gpu-preset default`) ===");
+                for p in &default_profiles {
+                    println!(
+                        "  - {:<28} mode={:?} gpus={:?} main_gpu={:?} split={:?} tensor_split={:?} spread={:?} kv={:?} overhead={:?}MiB",
+                        p.profile_name,
+                        p.mode,
+                        p.gpu_indices,
+                        p.main_gpu,
+                        p.split_mode,
+                        p.tensor_split,
+                        p.sched_spread,
+                        p.kv_cache_type,
+                        p.gpu_overhead_mib,
+                    );
+                }
             }
         }
         Commands::Run(args) => {
@@ -272,11 +317,17 @@ async fn run_cli_command(
                 name,
                 engine,
                 models,
+                recipes_file,
+                gpu_configs,
+                gpu_preset,
                 prompts,
+                images,
                 prompts_file,
                 harnesses,
+                harness_timeout_secs,
                 system_prompt,
                 config_name,
+                num_ctx,
                 max_tokens,
                 temperature,
                 iterations,
@@ -292,6 +343,8 @@ async fn run_cli_command(
                 export_json,
             } = *args;
             let monitor = Arc::new(HardwareMonitor::new());
+            let detected_gpus = monitor.environment_snapshot().gpus;
+
             let mut suite = if let Some(pf) = prompts_file {
                 let raw = std::fs::read_to_string(&pf)?;
                 toml::from_str::<PromptSuite>(&raw)?
@@ -315,6 +368,7 @@ async fn run_cli_command(
                             system_prompt_override: None,
                             seed_dir: None,
                             max_tokens_override: None,
+                            images: images.clone(),
                         })
                         .collect(),
                 }
@@ -329,13 +383,47 @@ async fn run_cli_command(
                 ..Default::default()
             };
 
-            let mut targets = Vec::new();
+            // Resolve requested GPU configurations (preset + explicit --gpu-config specs)
+            let mut resolved_gpu_configs: Vec<GpuRunConfig> = Vec::new();
+            if let Some(preset) = gpu_preset.as_deref() {
+                match preset.trim().to_ascii_lowercase().as_str() {
+                    "default" => {
+                        resolved_gpu_configs
+                            .extend(default_gpu_configs_for_hardware(&detected_gpus));
+                    }
+                    "tuning" => {
+                        resolved_gpu_configs
+                            .extend(tuning_gpu_configs_for_hardware(&detected_gpus));
+                    }
+                    other => {
+                        return Err(anyhow!(
+                            "Unknown --gpu-preset '{}'. Expected 'default' or 'tuning'",
+                            other
+                        ));
+                    }
+                }
+            }
+            for spec in &gpu_configs {
+                let cfg = GpuRunConfig::parse_spec(spec, &detected_gpus)
+                    .map_err(|e| anyhow!("Invalid --gpu-config '{}': {}", spec, e))?;
+                resolved_gpu_configs.push(cfg);
+            }
+
+            let mut base_targets = Vec::new();
+            if let Some(rf) = recipes_file {
+                let raw = std::fs::read_to_string(&rf)?;
+                let parsed: RecipesFile = toml::from_str(&raw)?;
+                base_targets.extend(parsed.targets);
+            }
             for m in models {
                 let mut t = match engine.to_ascii_lowercase().as_str() {
                     "ollama" => {
                         let mut t = ModelTarget::ollama(&m, &config_name);
                         if let EngineRecipe::Ollama(ref mut r) = t.recipe {
                             r.base_url = ollama_url.clone();
+                            if let Some(ctx) = num_ctx {
+                                r.num_ctx = Some(ctx);
+                            }
                         }
                         t
                     }
@@ -375,6 +463,7 @@ async fn run_cli_command(
                             model_id: m,
                             recipe: EngineRecipe::Vllm(recipe),
                             sampling: sampling.clone(),
+                            gpu_config: None,
                         }
                     }
                     "mlx" => {
@@ -388,13 +477,26 @@ async fn run_cli_command(
                             model_id: m,
                             recipe: EngineRecipe::Mlx(recipe),
                             sampling: sampling.clone(),
+                            gpu_config: None,
                         }
                     }
                     other => return Err(anyhow!("Unknown engine '{}'", other)),
                 };
                 t.sampling = sampling.clone();
-                targets.push(t);
+                base_targets.push(t);
             }
+
+            let targets: Vec<ModelTarget> = if resolved_gpu_configs.is_empty() {
+                base_targets
+            } else {
+                let mut expanded = Vec::with_capacity(base_targets.len() * resolved_gpu_configs.len());
+                for base in &base_targets {
+                    for gcfg in &resolved_gpu_configs {
+                        expanded.push(base.clone().with_gpu_config(gcfg.clone()));
+                    }
+                }
+                expanded
+            };
 
             let mut all_presets = default_harness_presets();
             for saved in store.load_saved_harnesses().unwrap_or_default() {
@@ -406,7 +508,7 @@ async fn run_cli_command(
             }
             let mut chosen_harnesses: Vec<HarnessConfig> = Vec::with_capacity(harnesses.len());
             for hname in &harnesses {
-                let matched = find_harness_preset(&all_presets, hname).ok_or_else(|| {
+                let mut matched = find_harness_preset(&all_presets, hname).ok_or_else(|| {
                     let available: Vec<&str> =
                         all_presets.iter().map(|h| h.name.as_str()).collect();
                     anyhow!(
@@ -415,6 +517,9 @@ async fn run_cli_command(
                         available.join(", ")
                     )
                 })?;
+                if let Some(t_secs) = harness_timeout_secs {
+                    matched.timeout_secs = t_secs;
+                }
                 chosen_harnesses.push(matched);
             }
 
@@ -464,8 +569,27 @@ async fn run_cli_command(
                             );
                         }
                         RunnerEvent::TrialCompleted { trial } => {
+                            let load_str = if trial.metrics.load_duration_ms > 0.0 {
+                                format!(" | load: {:.0}ms", trial.metrics.load_duration_ms)
+                            } else {
+                                String::new()
+                            };
+                            let srv_str = if trial.metrics.server_startup_ms > 0.0 {
+                                format!(" | srv_boot: {:.0}ms", trial.metrics.server_startup_ms)
+                            } else {
+                                String::new()
+                            };
+                            let iso_str = match (
+                                trial.metrics.non_selected_gpu_max_vram_delta_mib,
+                                trial.metrics.non_selected_gpu_max_util_pct,
+                            ) {
+                                (Some(vd), Some(u)) => {
+                                    format!(" | non-sel GPU ΔVRAM: {:.0}MiB, max util: {:.0}%", vd, u)
+                                }
+                                _ => String::new(),
+                            };
                             println!(
-                                "      -> {:?} | decode: {:.1} tok/s | prefill: {:.1} tok/s | TTFT: {:.0} ms | ITL p95: {:.1} ms | tokens: {}+{} | VRAM peak: {:.0} MiB | E: {}",
+                                "      -> {:?} | decode: {:.1} tok/s | prefill: {:.1} tok/s | TTFT: {:.0} ms | ITL p95: {:.1} ms | tokens: {}+{} | VRAM peak: {:.0} MiB | E: {}{}{}{}",
                                 trial.status,
                                 trial.metrics.decode_tps,
                                 trial.metrics.prefill_tps,
@@ -475,6 +599,9 @@ async fn run_cli_command(
                                 trial.metrics.completion_tokens,
                                 trial.telemetry.total_vram_peak_mib,
                                 trial.telemetry.total_energy_joules.map(|j| format!("{:.1}J ({:.2} tok/J)", j, trial.metrics.tokens_per_joule.unwrap_or(0.0))).unwrap_or_else(|| "-".into()),
+                                load_str,
+                                srv_str,
+                                iso_str,
                             );
                             if let Some(err) = &trial.error_message {
                                 println!("      !! ERROR: {}", err);
@@ -502,12 +629,22 @@ async fn run_cli_command(
 
             println!("\n=== Aggregated Results (Run {}) ===", report.run.id);
             println!(
-                "{:<10} {:<26} {:<14} {:<10} {:>10} {:>11} {:>9} {:>10} {:>8}",
-                "ENGINE", "MODEL", "CONFIG", "HARNESS", "DEC tok/s", "PRE tok/s", "TTFT ms", "VRAM MiB", "tok/J"
+                "{:<8} {:<28} {:<26} {:<10} {:>9} {:>10} {:>8} {:>9} {:>9} {:>9} {:>7}",
+                "ENGINE",
+                "MODEL",
+                "CONFIG",
+                "HARNESS",
+                "DEC t/s",
+                "PRE t/s",
+                "TTFT ms",
+                "LOAD ms",
+                "BOOT ms",
+                "VRAM MiB",
+                "tok/J"
             );
             for a in &report.aggregated {
                 println!(
-                    "{:<10} {:<26} {:<14} {:<10} {:>10.1} {:>11.1} {:>9.0} {:>10.0} {:>8}",
+                    "{:<8} {:<28} {:<26} {:<10} {:>9.1} {:>10.1} {:>8.0} {:>9} {:>9} {:>9.0} {:>7}",
                     a.engine.as_str(),
                     a.model_id,
                     a.config_name,
@@ -515,11 +652,30 @@ async fn run_cli_command(
                     a.weighted_decode_tps,
                     a.weighted_prefill_tps,
                     a.mean_ttft_ms,
+                    if a.cold_load_duration_ms > 0.0 {
+                        format!("{:.0}", a.cold_load_duration_ms)
+                    } else {
+                        "-".into()
+                    },
+                    if a.server_startup_ms > 0.0 {
+                        format!("{:.0}", a.server_startup_ms)
+                    } else {
+                        "-".into()
+                    },
                     a.peak_vram_mib,
                     a.agg_tokens_per_joule
                         .map(|v| format!("{:.2}", v))
                         .unwrap_or_else(|| "-".into()),
                 );
+                if let (Some(vd), Some(u)) = (
+                    a.non_selected_gpu_max_vram_delta_mib,
+                    a.non_selected_gpu_max_util_pct,
+                ) {
+                    println!(
+                        "         [GPU isolation audit] selected={:?} | non-selected max ΔVRAM={:.1} MiB | non-selected max util={:.1}%",
+                        a.selected_gpus, vd, u
+                    );
+                }
             }
             println!("Output root: {}", report.run.output_root_dir.display());
             println!("Database:    {}", store.db_path().display());
@@ -556,14 +712,25 @@ async fn run_cli_command(
             println!("=== Aggregated Leaderboard ({}) ===", run_id);
             for a in &agg {
                 println!(
-                    "  {} | {} ({}) via {} | weighted decode {:.1} tok/s | weighted prefill {:.1} tok/s | TTFT {:.0} ms | VRAM {:.0} MiB | tok/J {:?} | {}/{} ok",
+                    "  {} | {} ({}) via {} | gpus={:?} | decode {:.1} t/s | prefill {:.1} t/s | TTFT {:.0} ms | cold_load {} ms | srv_boot {} ms | VRAM {:.0} MiB | tok/J {:?} | {}/{} ok",
                     a.engine,
                     a.model_id,
                     a.config_name,
                     a.harness_name,
+                    a.selected_gpus,
                     a.weighted_decode_tps,
                     a.weighted_prefill_tps,
                     a.mean_ttft_ms,
+                    if a.cold_load_duration_ms > 0.0 {
+                        format!("{:.0}", a.cold_load_duration_ms)
+                    } else {
+                        "-".into()
+                    },
+                    if a.server_startup_ms > 0.0 {
+                        format!("{:.0}", a.server_startup_ms)
+                    } else {
+                        "-".into()
+                    },
                     a.peak_vram_mib,
                     a.agg_tokens_per_joule,
                     a.trials_succeeded,

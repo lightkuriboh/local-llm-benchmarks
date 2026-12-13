@@ -2,10 +2,11 @@ pub mod mcp_backend;
 
 use anyhow::Result;
 use bench_core::{
-    aggregate_trials, compute_trial_metrics, prepare_trial_workspace, render_system_prompt,
-    scan_workspace_manifest, sha256_hex, AggregatedMetrics, BenchmarkPlan, BenchmarkRun,
-    BenchmarkStore, EngineKind, HarnessConfig, HarnessKind, McpServerConfig, ModelTarget,
-    PromptItem, RawTurnCapture, TrialResult, TrialStatus,
+    aggregate_trials, apply_gpu_isolation_audit, compute_trial_metrics, prepare_trial_workspace,
+    render_system_prompt, scan_workspace_manifest, sha256_hex, AggregatedMetrics, BenchmarkPlan,
+    BenchmarkRun, BenchmarkStore, EngineKind, EngineRecipe, GpuSnapshot, HarnessConfig,
+    HarnessKind, McpServerConfig, ModelTarget, PromptItem, RawTurnCapture, TrialResult,
+    TrialStatus,
 };
 use bench_engines::{ActiveEngineSession, ChatMessage};
 use bench_harness::{run_external_harness, HarnessRunContext};
@@ -230,7 +231,15 @@ impl BenchmarkRunner {
         );
 
         let body_res = self
-            .execute_plan_body(&run_id, &runs_root, &run_dir, plan, cancel, &events)
+            .execute_plan_body(
+                &run_id,
+                &runs_root,
+                &run_dir,
+                &run.environment.gpus,
+                plan,
+                cancel,
+                &events,
+            )
             .await;
 
         match body_res {
@@ -291,11 +300,13 @@ impl BenchmarkRunner {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_plan_body(
         &self,
         run_id: &str,
         runs_root: &Path,
         _run_dir: &Path,
+        detected_gpus: &[GpuSnapshot],
         plan: &BenchmarkPlan,
         cancel: Arc<AtomicBool>,
         events: &Option<mpsc::UnboundedSender<RunnerEvent>>,
@@ -326,11 +337,37 @@ impl BenchmarkRunner {
         let mut was_cancelled = false;
 
         // STRICT SEQUENTIAL LOOP OVER MODEL TARGETS
-        for target in &plan.targets {
+        for raw_target in &plan.targets {
             if cancel.load(Ordering::Relaxed) {
                 was_cancelled = true;
                 break;
             }
+
+            // Resolve NVML GPU UUIDs automatically for index-based GPU configs so CUDA device
+            // ordering matches NVML indices deterministically.
+            let mut target_resolved = raw_target.clone();
+            if let Some(cfg) = target_resolved.gpu_config.as_mut() {
+                cfg.resolve_uuids(detected_gpus);
+            }
+            match &mut target_resolved.recipe {
+                EngineRecipe::Ollama(r) => {
+                    if let Some(cfg) = r.gpu_config.as_mut() {
+                        cfg.resolve_uuids(detected_gpus);
+                    }
+                }
+                EngineRecipe::LlamaCpp(r) => {
+                    if let Some(cfg) = r.gpu_config.as_mut() {
+                        cfg.resolve_uuids(detected_gpus);
+                    }
+                }
+                EngineRecipe::Vllm(r) => {
+                    if let Some(cfg) = r.gpu_config.as_mut() {
+                        cfg.resolve_uuids(detected_gpus);
+                    }
+                }
+                EngineRecipe::Mlx(_) => {}
+            }
+            let target = &target_resolved;
 
             tracing::info!(
                 run_id = %run_id,
@@ -456,6 +493,7 @@ impl BenchmarkRunner {
                         system_prompt_override: Some("You are warming up. Reply READY.".into()),
                         seed_dir: None,
                         max_tokens_override: Some(16),
+                        images: Vec::new(),
                     };
                     emit(RunnerEvent::TrialStarted {
                         step_index,
@@ -688,10 +726,24 @@ impl BenchmarkRunner {
             &workspace_dir,
         )?;
 
-        // Save exact prompt artifact before running
+        // Save exact prompt artifact before running (strip local directory paths from image names)
+        let images_section = if prompt.images.is_empty() {
+            String::new()
+        } else {
+            let names: Vec<String> = prompt
+                .images
+                .iter()
+                .map(|p| {
+                    p.file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "image".to_string())
+                })
+                .collect();
+            format!("\n\n**Attached Images**: {}\n", names.join(", "))
+        };
         let prompt_md = format!(
-            "# System Prompt\n\n{}\n\n---\n\n# User Prompt ({})\n\n{}\n",
-            rendered_sys_prompt, prompt.title, prompt.prompt
+            "# System Prompt\n\n{}\n\n---\n\n# User Prompt ({})\n\n{}{}\n",
+            rendered_sys_prompt, prompt.title, prompt.prompt, images_section
         );
         if let Err(e) = tokio::fs::write(output_dir.join("prompt.md"), &prompt_md).await {
             tracing::warn!(trial_id = %trial_id, "Failed writing prompt.md: {}", e);
@@ -712,6 +764,7 @@ impl BenchmarkRunner {
                 target,
                 &rendered_sys_prompt,
                 &prompt.prompt,
+                &prompt.images,
                 prompt.max_tokens_override,
                 mcp_pool,
                 events,
@@ -819,12 +872,15 @@ impl BenchmarkRunner {
         let trial_wall_ms = t_wall_start.elapsed().as_secs_f64() * 1000.0;
         let (samples, telemetry_summary) = tel_handle.stop().await;
 
-        // If llama-server / vLLM / MLX measured dedicated startup load time, attribute it to
-        // the first trial AND mark `load_excluded_from_ttft = true` so fallback prefill math
-        // does not subtract pre-started server boot time from request TTFT.
+        // Attribute dedicated server startup time and preloaded model weight load time to
+        // the first trial of each engine session. Mark `load_excluded_from_ttft = true` when
+        // model load occurred before request start so fallback prefill math stays exact.
         if attach_startup_load {
-            if let Some(load_ms) = session.startup_load_ms() {
-                if let Some(first) = turns.first_mut() {
+            if let Some(first) = turns.first_mut() {
+                if first.server_startup_ms.is_none() {
+                    first.server_startup_ms = session.server_startup_ms();
+                }
+                if let Some(load_ms) = session.startup_load_ms() {
                     if first.load_duration_ms.is_none() {
                         first.load_duration_ms = Some(load_ms);
                         first.load_excluded_from_ttft = true;
@@ -833,12 +889,13 @@ impl BenchmarkRunner {
             }
         }
 
-        let metrics = compute_trial_metrics(
+        let mut metrics = compute_trial_metrics(
             &turns,
             trial_wall_ms,
             mcp_tool_duration_ms,
             &telemetry_summary,
         );
+        apply_gpu_isolation_audit(&mut metrics, &telemetry_summary, target.effective_gpu_config());
         let manifest = {
             let out_clone = output_dir.clone();
             let ws_clone = workspace_dir.clone();
@@ -883,6 +940,7 @@ impl BenchmarkRunner {
             output_bytes_written: manifest.total_bytes_written,
             response_preview,
             recipe_json,
+            gpu_config: target.effective_gpu_config().cloned(),
         };
 
         let meta_json = serde_json::to_string_pretty(&trial)?;
@@ -917,6 +975,7 @@ impl BenchmarkRunner {
         target: &ModelTarget,
         system_prompt: &str,
         user_prompt: &str,
+        images: &[PathBuf],
         max_tokens_override: Option<u32>,
         mut mcp_pool: Option<&mut DirectMcpPool>,
         events: &Option<mpsc::UnboundedSender<RunnerEvent>>,
@@ -932,12 +991,14 @@ impl BenchmarkRunner {
                 content: system_prompt.to_string(),
                 tool_call_id: None,
                 tool_calls: None,
+                images: Vec::new(),
             },
             ChatMessage {
                 role: "user".to_string(),
                 content: user_prompt.to_string(),
                 tool_call_id: None,
                 tool_calls: None,
+                images: images.to_vec(),
             },
         ];
 
@@ -982,6 +1043,7 @@ impl BenchmarkRunner {
                 content: output.content,
                 tool_call_id: None,
                 tool_calls: Some(output.tool_calls.clone()),
+                images: Vec::new(),
             });
 
             if let Some(pool) = mcp_pool.as_deref_mut() {
@@ -1002,6 +1064,7 @@ impl BenchmarkRunner {
                         content: tool_result,
                         tool_call_id: Some(tc.id),
                         tool_calls: None,
+                        images: Vec::new(),
                     });
                 }
             }
@@ -1071,6 +1134,7 @@ impl BenchmarkRunner {
             output_bytes_written: 0,
             response_preview: String::new(),
             recipe_json: serde_json::to_string(&target.recipe).unwrap_or_else(|_| "{}".into()),
+            gpu_config: target.effective_gpu_config().cloned(),
         };
         let meta_json = serde_json::to_string_pretty(&trial)?;
         if let Err(e) = tokio::fs::write(output_dir.join("metadata.json"), meta_json).await {
@@ -1228,6 +1292,7 @@ for line in sys.stdin:
                     system_prompt_override: None,
                     seed_dir: None,
                     max_tokens_override: Some(32),
+                    images: Vec::new(),
                 }],
             },
             targets: vec![good_target, bad_target],
