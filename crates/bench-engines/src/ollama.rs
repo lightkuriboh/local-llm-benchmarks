@@ -1,11 +1,242 @@
-use crate::{shared_loopback_client, ChatCompletionOutput, ChatMessage, ToolCallRequest};
+use crate::{
+    configure_process_group, encode_base64, format_stderr_tail, pick_ephemeral_port,
+    shared_loopback_client, spawn_stderr_ring, start_kill_process_group,
+    terminate_child_process_group, ChatCompletionOutput, ChatMessage, ToolCallRequest,
+};
 use anyhow::{anyhow, Context, Result};
 use bench_core::{DiscoveredModel, EngineKind, OllamaRecipe, RawTurnCapture, SamplingParams};
 use futures::StreamExt;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::process::{Child, Command};
+
+/// Isolated ephemeral `ollama serve` session bound to a dedicated loopback port with strict
+/// GPU visibility & runtime environment controls (`CUDA_VISIBLE_DEVICES`, `OLLAMA_VULKAN=0`,
+/// `OLLAMA_SCHED_SPREAD`, `OLLAMA_FLASH_ATTENTION`, `OLLAMA_KV_CACHE_TYPE`, etc.).
+pub struct OllamaSession {
+    child: Option<Child>,
+    base_url: String,
+    model_name: String,
+    server_startup_ms: f64,
+    stderr_lines: Arc<Mutex<VecDeque<String>>>,
+}
+
+impl OllamaSession {
+    pub async fn start(recipe: &OllamaRecipe, model_label: &str) -> Result<Self> {
+        let binary = find_ollama_binary(recipe.binary_path.as_deref()).ok_or_else(|| {
+            anyhow!(
+                "Could not find `ollama` binary for isolated GPU run. Set recipe.binary_path or add ollama to PATH."
+            )
+        })?;
+
+        let port = pick_ephemeral_port()?;
+        let host_addr = format!("127.0.0.1:{}", port);
+        let base_url = format!("http://{}", host_addr);
+
+        let mut cmd = Command::new(&binary);
+        cmd.arg("serve")
+            .env("OLLAMA_HOST", &host_addr)
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        if let Some(models_dir) = find_ollama_models_dir(recipe.models_dir.as_deref()) {
+            cmd.env("OLLAMA_MODELS", &models_dir);
+        }
+        if let Some(ctx) = recipe.num_ctx {
+            // Ensures OpenAI-compatible clients (external harnesses via /v1/chat/completions)
+            // honor the configured context window just like direct /api/chat calls.
+            cmd.env("OLLAMA_CONTEXT_LENGTH", ctx.to_string());
+        }
+
+        if let Some(gpu_cfg) = &recipe.gpu_config {
+            let env_map = gpu_cfg.isolation_env(true);
+            let env_keys: Vec<&str> = env_map.iter().map(|(k, _)| k.as_str()).collect();
+            tracing::info!(
+                "Spawning isolated ollama serve on {} (profile='{}', mode={:?}, env_keys={:?})",
+                host_addr,
+                gpu_cfg.profile_name,
+                gpu_cfg.mode,
+                env_keys
+            );
+            for (k, v) in env_map {
+                cmd.env(k, v);
+            }
+        } else {
+            // Default isolated spawn still disables slow iGPU Vulkan probing when CUDA is expected
+            cmd.env("OLLAMA_VULKAN", "0");
+            tracing::info!("Spawning isolated ollama serve on {}", host_addr);
+        }
+
+        configure_process_group(&mut cmd);
+
+        let t_start = Instant::now();
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("Failed to spawn isolated ollama serve at {}", binary.display()))?;
+
+        let stderr_lines = if let Some(stderr) = child.stderr.take() {
+            spawn_stderr_ring(stderr, "ollama-serve")
+        } else {
+            Arc::new(Mutex::new(VecDeque::new()))
+        };
+
+        let client = shared_loopback_client()?;
+        let version_url = format!("{}/api/version", base_url);
+        let deadline = Instant::now() + Duration::from_secs(45);
+        loop {
+            if let Some(status) = child.try_wait()? {
+                let tail = format_stderr_tail(&stderr_lines);
+                return Err(anyhow!(
+                    "Isolated ollama serve exited prematurely ({}).\nStderr tail:\n{}",
+                    status,
+                    tail
+                ));
+            }
+            if let Ok(resp) = client
+                .get(&version_url)
+                .timeout(Duration::from_secs(3))
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    break;
+                }
+            }
+            if Instant::now() >= deadline {
+                terminate_child_process_group(&mut child, "ollama-serve").await;
+                let tail = format_stderr_tail(&stderr_lines);
+                return Err(anyhow!(
+                    "Timed out waiting for isolated ollama serve at {}.\nStderr tail:\n{}",
+                    version_url,
+                    tail
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        let server_startup_ms = t_start.elapsed().as_secs_f64() * 1000.0;
+        tracing::info!(
+            "Isolated ollama serve ready on {} in {:.0} ms",
+            base_url,
+            server_startup_ms
+        );
+
+        Ok(Self {
+            child: Some(child),
+            base_url,
+            model_name: model_label.to_string(),
+            server_startup_ms,
+            stderr_lines,
+        })
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    pub fn model_name(&self) -> &str {
+        &self.model_name
+    }
+
+    pub fn server_startup_ms(&self) -> f64 {
+        self.server_startup_ms
+    }
+
+    pub fn stderr_tail(&self) -> String {
+        format_stderr_tail(&self.stderr_lines)
+    }
+
+    pub async fn shutdown(&mut self) -> Result<()> {
+        if let Some(mut child) = self.child.take() {
+            terminate_child_process_group(&mut child, "ollama-serve").await;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for OllamaSession {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            start_kill_process_group(&mut child);
+        }
+    }
+}
+
+pub fn find_ollama_binary(explicit: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        if p.is_file() {
+            return Some(p.to_path_buf());
+        }
+    }
+    let exe_name = if cfg!(target_os = "windows") {
+        "ollama.exe"
+    } else {
+        "ollama"
+    };
+    if let Ok(path_env) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_env) {
+            let cand = dir.join(exe_name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    for dir in ["/usr/local/bin", "/usr/bin", "/opt/homebrew/bin"] {
+        let cand = Path::new(dir).join(exe_name);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn dir_has_ollama_blobs(dir: &Path) -> bool {
+    let blobs = dir.join("blobs");
+    std::fs::read_dir(blobs)
+        .ok()
+        .and_then(|mut it| it.next())
+        .is_some()
+}
+
+/// Auto-discover the directory containing pulled Ollama blobs/manifests (`OLLAMA_MODELS`,
+/// user store if populated, or system daemon store `/usr/share/ollama/.ollama/models`).
+pub fn find_ollama_models_dir(explicit: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        if p.is_dir() {
+            return Some(p.to_path_buf());
+        }
+    }
+    if let Ok(env_dir) = std::env::var("OLLAMA_MODELS") {
+        let p = PathBuf::from(env_dir);
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    let mut candidates = Vec::new();
+    if let Ok(home) = std::env::var("HOME") {
+        candidates.push(PathBuf::from(&home).join(".ollama/models"));
+    }
+    if let Ok(up) = std::env::var("USERPROFILE") {
+        candidates.push(PathBuf::from(&up).join(".ollama/models"));
+    }
+    candidates.push(PathBuf::from("/usr/share/ollama/.ollama/models"));
+    candidates.push(PathBuf::from("/var/lib/ollama/.ollama/models"));
+
+    // Prefer the first candidate that actually holds model blobs (avoids empty ~/.ollama/models shadowing system models)
+    for cand in &candidates {
+        if dir_has_ollama_blobs(cand) {
+            return Some(cand.clone());
+        }
+    }
+    candidates.into_iter().find(|c| c.is_dir())
+}
 
 #[derive(Debug, Deserialize)]
 struct OllamaTagsResponse {
@@ -79,7 +310,17 @@ pub async fn discover_ollama_models(base_url: &str) -> Result<Vec<DiscoveredMode
 
 /// Resolve an Ollama model tag (e.g. `qwen2.5-coder:0.5b-q8`) to its underlying readable GGUF blob
 /// path on disk so `llama-server` can benchmark the exact same quantized weights!
+/// Supports both legacy `manifests/registry.ollama.ai/...` and Ollama v0.40+ `manifests-v2/ollama.com/...`.
 pub fn resolve_ollama_gguf_blob(model_tag: &str) -> Option<PathBuf> {
+    resolve_ollama_layer_blob(model_tag, "application/vnd.ollama.image.model")
+}
+
+/// Resolve an Ollama multimodal model's vision projector (`mmproj`) blob when present.
+pub fn resolve_ollama_mmproj_blob(model_tag: &str) -> Option<PathBuf> {
+    resolve_ollama_layer_blob(model_tag, "application/vnd.ollama.image.projector")
+}
+
+fn resolve_ollama_layer_blob(model_tag: &str, media_type: &str) -> Option<PathBuf> {
     let cleaned = model_tag.strip_prefix("ollama://").unwrap_or(model_tag);
     let (repo_part, tag_part) = match cleaned.split_once(':') {
         Some((r, t)) => (r, t),
@@ -92,6 +333,11 @@ pub fn resolve_ollama_gguf_blob(model_tag: &str) -> Option<PathBuf> {
         ("registry.ollama.ai", repo_part.to_string())
     } else {
         ("registry.ollama.ai", format!("library/{}", repo_part))
+    };
+    let v2_registry = if registry == "registry.ollama.ai" {
+        "ollama.com"
+    } else {
+        registry
     };
 
     let mut candidate_roots: Vec<PathBuf> = Vec::new();
@@ -108,25 +354,37 @@ pub fn resolve_ollama_gguf_blob(model_tag: &str) -> Option<PathBuf> {
     candidate_roots.push(PathBuf::from("/var/lib/ollama/.ollama/models"));
 
     for root in candidate_roots {
-        let manifest_path = root
+        let v1_path = root
             .join("manifests")
             .join(registry)
             .join(&namespace_repo)
             .join(tag_part);
-        if let Some(blob) = parse_ollama_manifest_gguf(&root, &manifest_path) {
+        if let Some(blob) = parse_ollama_manifest_layer(&root, &v1_path, media_type) {
+            return Some(blob);
+        }
+        let v2_path = root
+            .join("manifests-v2")
+            .join(v2_registry)
+            .join(&namespace_repo)
+            .join(tag_part);
+        if let Some(blob) = parse_ollama_manifest_layer(&root, &v2_path, media_type) {
             return Some(blob);
         }
     }
     None
 }
 
-fn parse_ollama_manifest_gguf(models_root: &Path, manifest_path: &Path) -> Option<PathBuf> {
+fn parse_ollama_manifest_layer(
+    models_root: &Path,
+    manifest_path: &Path,
+    expected_media_type: &str,
+) -> Option<PathBuf> {
     let text = std::fs::read_to_string(manifest_path).ok()?;
     let json: Value = serde_json::from_str(&text).ok()?;
     let layers = json.get("layers")?.as_array()?;
     for layer in layers {
         let media = layer.get("mediaType").and_then(|v| v.as_str()).unwrap_or("");
-        if media == "application/vnd.ollama.image.model" {
+        if media == expected_media_type {
             let digest = layer.get("digest")?.as_str()?;
             let blob_name = digest.replace(':', "-");
             let blob_path = models_root.join("blobs").join(blob_name);
@@ -136,6 +394,15 @@ fn parse_ollama_manifest_gguf(models_root: &Path, manifest_path: &Path) -> Optio
         }
     }
     None
+}
+
+#[cfg(test)]
+fn parse_ollama_manifest_gguf(models_root: &Path, manifest_path: &Path) -> Option<PathBuf> {
+    parse_ollama_manifest_layer(
+        models_root,
+        manifest_path,
+        "application/vnd.ollama.image.model",
+    )
 }
 
 /// Normalize an Ollama model tag so unqualified names like `llama3` match `/api/ps`'s `llama3:latest`.
@@ -246,6 +513,16 @@ where
             "role": m.role,
             "content": m.content,
         });
+        if !m.images.is_empty() {
+            let mut encoded = Vec::with_capacity(m.images.len());
+            for img_path in &m.images {
+                let bytes = tokio::fs::read(img_path).await.with_context(|| {
+                    format!("Failed reading prompt image '{}'", img_path.display())
+                })?;
+                encoded.push(Value::String(encode_base64(&bytes)));
+            }
+            obj["images"] = Value::Array(encoded);
+        }
         if let Some(tcs) = &m.tool_calls {
             let formatted: Vec<Value> = tcs
                 .iter()
@@ -284,6 +561,9 @@ where
     }
     if let Some(nt) = recipe.num_thread {
         options.insert("num_thread".to_string(), json!(nt));
+    }
+    if let Some(mg) = recipe.main_gpu {
+        options.insert("main_gpu".to_string(), json!(mg));
     }
 
     let mut body = json!({
@@ -479,6 +759,7 @@ where
     }
 
     let turn = RawTurnCapture {
+        server_startup_ms: None,
         load_duration_ms,
         load_excluded_from_ttft: false,
         ttft_ms,
@@ -656,6 +937,7 @@ mod tests {
                 content: "hi".into(),
                 tool_call_id: None,
                 tool_calls: None,
+                images: Vec::new(),
             },
             ChatMessage {
                 role: "assistant".into(),
@@ -666,6 +948,7 @@ mod tests {
                     name: "calc".into(),
                     arguments: json!({"x": 1}),
                 }]),
+                images: Vec::new(),
             },
         ];
 
@@ -695,6 +978,133 @@ mod tests {
         assert_eq!(out.turn.engine_decode_ms, Some(100.0));
 
         flush_ollama_model(&base, "tiny:q8").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_isolated_ollama_session_env_and_multimodal_payload() {
+        use bench_core::{GpuRunConfig, GpuSelectionMode};
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!("llm_bench_iso_ollama_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // Create a dummy JPEG image and a mock `ollama` executable that records its env vars & POST body
+        let img_path = tmp.join("sample.jpg");
+        std::fs::write(&img_path, b"\xFF\xD8\xFF\xE0mockjpeg").unwrap();
+        let env_dump = tmp.join("captured_env.json");
+        let body_dump = tmp.join("captured_body.json");
+
+        let mock_bin_tmp = tmp.join("mock_ollama.py.tmp");
+        let mock_bin = tmp.join("mock_ollama.py");
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import os, sys, json, http.server
+host = os.environ.get("OLLAMA_HOST", "127.0.0.1:11434")
+port = int(host.split(":")[-1])
+with open({env_dump:?}, "w") as f:
+    json.dump({{k: os.environ.get(k) for k in ["CUDA_VISIBLE_DEVICES","CUDA_DEVICE_ORDER","OLLAMA_VULKAN","OLLAMA_SCHED_SPREAD","OLLAMA_FLASH_ATTENTION","OLLAMA_KV_CACHE_TYPE"]}}, f)
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args): pass
+    def do_GET(self):
+        self.send_response(200); self.end_headers(); self.wfile.write(b'{{"version":"0.40-iso"}}')
+    def do_POST(self):
+        l = int(self.headers.get("Content-Length", 0))
+        data = self.rfile.read(l).decode("utf-8")
+        with open({body_dump:?}, "w") as f:
+            f.write(data)
+        self.send_response(200); self.end_headers()
+        self.wfile.write(b'{{"message":{{"role":"assistant","content":"vision-ok"}},"done":false}}\n{{"done":true,"load_duration":25000000,"prompt_eval_count":15,"prompt_eval_duration":5000000,"eval_count":3,"eval_duration":15000000}}\n')
+http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
+"#,
+            env_dump = env_dump.to_string_lossy(),
+            body_dump = body_dump.to_string_lossy(),
+        );
+        std::fs::write(&mock_bin_tmp, script).unwrap();
+        std::fs::set_permissions(&mock_bin_tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::rename(&mock_bin_tmp, &mock_bin).unwrap();
+
+        let gpu_cfg = GpuRunConfig {
+            profile_name: "gpu1-iso".into(),
+            mode: GpuSelectionMode::Single,
+            gpu_indices: vec![1],
+            gpu_uuids: vec!["GPU-MOCK-1".into()],
+            main_gpu: Some(0),
+            sched_spread: Some(false),
+            flash_attention: Some(true),
+            kv_cache_type: Some("q8_0".into()),
+            ..Default::default()
+        };
+        let recipe = OllamaRecipe {
+            binary_path: Some(mock_bin),
+            spawn_isolated_server: true,
+            gpu_config: Some(gpu_cfg),
+            ..Default::default()
+        };
+        let mut target = bench_core::ModelTarget::ollama("gemma4:e2b", "gpu1-iso");
+        target.recipe = bench_core::EngineRecipe::Ollama(recipe);
+
+        let session = crate::ActiveEngineSession::prepare(&target).await.unwrap();
+        assert!(session.server_startup_ms().is_some());
+        let out = session
+            .stream_chat(
+                &[ChatMessage {
+                    role: "user".into(),
+                    content: "Describe this image".into(),
+                    tool_call_id: None,
+                    tool_calls: None,
+                    images: vec![img_path.clone()],
+                }],
+                &SamplingParams::default(),
+                &[],
+                None,
+                |_| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.content, "vision-ok");
+        session.teardown().await.unwrap();
+
+        let env_val: Value =
+            serde_json::from_str(&std::fs::read_to_string(&env_dump).unwrap()).unwrap();
+        assert_eq!(env_val["CUDA_VISIBLE_DEVICES"], "GPU-MOCK-1");
+        assert_eq!(env_val["CUDA_DEVICE_ORDER"], "PCI_BUS_ID");
+        assert_eq!(env_val["OLLAMA_VULKAN"], "0");
+        assert_eq!(env_val["OLLAMA_SCHED_SPREAD"], "0");
+        assert_eq!(env_val["OLLAMA_KV_CACHE_TYPE"], "q8_0");
+
+        let body_val: Value =
+            serde_json::from_str(&std::fs::read_to_string(&body_dump).unwrap()).unwrap();
+        let imgs = body_val["messages"][0]["images"].as_array().unwrap();
+        assert_eq!(imgs.len(), 1);
+        assert_eq!(imgs[0].as_str().unwrap(), encode_base64(b"\xFF\xD8\xFF\xE0mockjpeg"));
+
+        // Also test manifests-v2 model + projector resolution
+        let blobs = tmp.join("blobs");
+        let v2_dir = tmp.join("manifests-v2/ollama.com/library/gemma4");
+        std::fs::create_dir_all(&blobs).unwrap();
+        std::fs::create_dir_all(&v2_dir).unwrap();
+        let model_blob = blobs.join("sha256-m1");
+        let proj_blob = blobs.join("sha256-p1");
+        std::fs::write(&model_blob, b"GGUF").unwrap();
+        std::fs::write(&proj_blob, b"MMPROJ").unwrap();
+        let mfile = v2_dir.join("e2b");
+        std::fs::write(
+            &mfile,
+            r#"{"layers":[{"mediaType":"application/vnd.ollama.image.model","digest":"sha256:m1"},{"mediaType":"application/vnd.ollama.image.projector","digest":"sha256:p1"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parse_ollama_manifest_layer(&tmp, &mfile, "application/vnd.ollama.image.model").unwrap(),
+            model_blob
+        );
+        assert_eq!(
+            parse_ollama_manifest_layer(&tmp, &mfile, "application/vnd.ollama.image.projector")
+                .unwrap(),
+            proj_blob
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
 

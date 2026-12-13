@@ -49,6 +49,11 @@ impl LlamaCppSession {
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        if let Some(gpu_cfg) = &recipe.gpu_config {
+            for (k, v) in gpu_cfg.isolation_env(false) {
+                cmd.env(k, v);
+            }
+        }
         configure_process_group(&mut cmd);
 
         // Preserve & augment LD_LIBRARY_PATH on Linux so libggml-cuda.so / libllama.so always load
@@ -201,6 +206,14 @@ pub fn build_llama_server_args(
             args.push(ctv.clone());
         }
     }
+    if let Some(mg) = recipe.main_gpu {
+        args.push("--main-gpu".to_string());
+        args.push(mg.to_string());
+    }
+    if let Some(mmproj) = &recipe.mmproj_path {
+        args.push("--mmproj".to_string());
+        args.push(mmproj.to_string_lossy().to_string());
+    }
     if let Some(sm) = &recipe.split_mode {
         if !sm.trim().is_empty() {
             args.push("--split-mode".to_string());
@@ -345,8 +358,11 @@ mod tests {
             jinja: false,
             no_warmup: false,
             spec_draft_model: Some(PathBuf::from("/models/draft.gguf")),
+            mmproj_path: Some(PathBuf::from("/models/mmproj.gguf")),
+            main_gpu: Some(1),
             extra_args: vec!["--mlock".into(), "".into()],
             port: 9001,
+            gpu_config: None,
         };
         let args = build_llama_server_args(&recipe, Path::new("/models/test.gguf"), 9001);
         let joined = args.join(" ");
@@ -356,6 +372,8 @@ mod tests {
         assert!(joined.contains("-c 8192"));
         assert!(joined.contains("-ctk q8_0"));
         assert!(joined.contains("-ctv q4_0"));
+        assert!(joined.contains("--main-gpu 1"));
+        assert!(joined.contains("--mmproj /models/mmproj.gguf"));
         assert!(joined.contains("--split-mode layer"));
         assert!(joined.contains("-ts 0.4,0.6"));
         assert!(joined.contains("-t 8"));
@@ -437,6 +455,7 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
                     content: "hi".into(),
                     tool_call_id: None,
                     tool_calls: None,
+                    images: Vec::new(),
                 }],
                 &bench_core::SamplingParams::default(),
                 &[],

@@ -1,5 +1,8 @@
 use crate::ollama::split_inline_think_tags;
-use crate::{shared_loopback_client, ChatCompletionOutput, ChatMessage, ToolCallRequest};
+use crate::{
+    encode_base64, image_mime_type, shared_loopback_client, ChatCompletionOutput, ChatMessage,
+    ToolCallRequest,
+};
 use anyhow::{anyhow, Context, Result};
 use bench_core::{RawTurnCapture, SamplingParams};
 use futures::StreamExt;
@@ -31,9 +34,29 @@ where
     let mut oai_messages = Vec::with_capacity(messages.len());
     for m in messages {
         prompt_chars += m.content.len();
+        let content_val = if m.images.is_empty() {
+            Value::String(m.content.clone())
+        } else {
+            let mut parts = Vec::with_capacity(1 + m.images.len());
+            if !m.content.is_empty() {
+                parts.push(json!({ "type": "text", "text": m.content }));
+            }
+            for img_path in &m.images {
+                let bytes = tokio::fs::read(img_path).await.with_context(|| {
+                    format!("Failed reading prompt image '{}'", img_path.display())
+                })?;
+                let mime = image_mime_type(img_path);
+                let data_url = format!("data:{};base64,{}", mime, encode_base64(&bytes));
+                parts.push(json!({
+                    "type": "image_url",
+                    "image_url": { "url": data_url }
+                }));
+            }
+            Value::Array(parts)
+        };
         let mut msg = json!({
             "role": m.role,
-            "content": m.content,
+            "content": content_val,
         });
         if let Some(tc_id) = &m.tool_call_id {
             msg["tool_call_id"] = json!(tc_id);
@@ -308,6 +331,7 @@ where
     };
 
     let turn = RawTurnCapture {
+        server_startup_ms: None,
         load_duration_ms: None,
         load_excluded_from_ttft: false,
         ttft_ms,
@@ -375,12 +399,14 @@ mod tests {
                 content: "test".into(),
                 tool_call_id: None,
                 tool_calls: None,
+                images: Vec::new(),
             },
             ChatMessage {
                 role: "tool".into(),
                 content: "ok".into(),
                 tool_call_id: Some("tc_0".into()),
                 tool_calls: None,
+                images: Vec::new(),
             },
         ];
         let mut streamed = String::new();
@@ -476,6 +502,66 @@ mod tests {
         assert_eq!(out.tool_calls[0].arguments, json!({}));
         assert_eq!(out.turn.prompt_tokens, Some(11));
         assert_eq!(out.turn.completion_tokens, Some(7));
+    }
+
+    #[tokio::test]
+    async fn test_stream_openai_chat_multimodal_data_url() {
+        use std::sync::{Arc, Mutex};
+
+        let captured = Arc::new(Mutex::new(String::new()));
+        let cap_srv = Arc::clone(&captured);
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |body: String| {
+                let cap = Arc::clone(&cap_srv);
+                async move {
+                    *cap.lock().unwrap() = body;
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"seen\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                    )
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let tmp = std::env::temp_dir().join(format!("llm_bench_oai_img_{}.png", std::process::id()));
+        std::fs::write(&tmp, b"PNGDATA").unwrap();
+        let msgs = vec![ChatMessage {
+            role: "user".into(),
+            content: "What is shown?".into(),
+            tool_call_id: None,
+            tool_calls: None,
+            images: vec![tmp.clone()],
+        }];
+        let out = stream_openai_chat(
+            &base,
+            "m",
+            &msgs,
+            &SamplingParams::default(),
+            &[],
+            None,
+            false,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        let _ = std::fs::remove_file(&tmp);
+
+        assert_eq!(out.content, "seen");
+        let sent: Value = serde_json::from_str(&captured.lock().unwrap()).unwrap();
+        let parts = sent["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0]["type"], "text");
+        assert_eq!(parts[1]["type"], "image_url");
+        assert!(parts[1]["image_url"]["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/png;base64,"));
     }
 }
 

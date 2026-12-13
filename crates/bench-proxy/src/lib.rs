@@ -1087,6 +1087,7 @@ impl TurnParser {
         };
         let text = self.content.clone();
         let turn = RawTurnCapture {
+            server_startup_ms: None,
             load_duration_ms: self.load_duration_ms,
             load_excluded_from_ttft: false,
             ttft_ms,

@@ -102,6 +102,11 @@ impl VllmSession {
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        if let Some(gpu_cfg) = &recipe.gpu_config {
+            for (k, v) in gpu_cfg.isolation_env(false) {
+                cmd.env(k, v);
+            }
+        }
         configure_process_group(&mut cmd);
 
         let mut child = cmd.spawn().with_context(|| {
@@ -234,6 +239,7 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
             enable_prefix_caching: true,
             extra_args: vec!["--disable-log-requests".into()],
             port: 0,
+            gpu_config: None,
         };
         let mut sess = VllmSession::start(&recipe, "fallback").await.unwrap();
         assert!(sess.base_url().starts_with("http://127.0.0.1:"));

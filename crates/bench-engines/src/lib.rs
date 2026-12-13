@@ -5,11 +5,12 @@ pub mod openai;
 pub mod vllm;
 
 use anyhow::{bail, Result};
-use bench_core::{EngineRecipe, ModelTarget, RawTurnCapture, SamplingParams};
+use bench_core::{EngineRecipe, GpuSelectionMode, ModelTarget, RawTurnCapture, SamplingParams};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::net::TcpListener;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -30,6 +31,54 @@ pub struct ChatMessage {
     pub tool_call_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ToolCallRequest>>,
+    /// Optional local image paths for multimodal/vision inference (base64-encoded at request time).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<PathBuf>,
+}
+
+/// Pure-Rust standard RFC 4648 base64 encoder (avoids extra crate dependency).
+pub fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let (chunks, rem) = input.as_chunks::<3>();
+    for c in chunks {
+        let n = ((c[0] as u32) << 16) | ((c[1] as u32) << 8) | (c[2] as u32);
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        out.push(TABLE[(n & 0x3f) as usize] as char);
+    }
+    if rem.len() == 1 {
+        let n = (rem[0] as u32) << 16;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push('=');
+        out.push('=');
+    } else if rem.len() == 2 {
+        let n = ((rem[0] as u32) << 16) | ((rem[1] as u32) << 8);
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        out.push('=');
+    }
+    out
+}
+
+/// Infer MIME type from image file extension for OpenAI `data:<mime>;base64,...` URLs.
+pub fn image_mime_type(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("png") => "image/png",
+        Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
+        Some("bmp") => "image/bmp",
+        _ => "application/octet-stream",
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -176,7 +225,9 @@ pub enum ActiveEngineSession {
     Ollama {
         base_url: String,
         model_id: String,
-        recipe: bench_core::OllamaRecipe,
+        recipe: Box<bench_core::OllamaRecipe>,
+        session: Option<ollama::OllamaSession>,
+        server_startup_ms: Option<f64>,
     },
     LlamaCpp(llamacpp::LlamaCppSession),
     Vllm(vllm::VllmSession),
@@ -185,21 +236,88 @@ pub enum ActiveEngineSession {
 
 impl ActiveEngineSession {
     pub async fn prepare(target: &ModelTarget) -> Result<Self> {
+        let target_gpu = target.effective_gpu_config().cloned();
         match &target.recipe {
             EngineRecipe::Ollama(recipe) => {
-                ollama::check_ollama_health(&recipe.base_url).await?;
-                Ok(Self::Ollama {
-                    base_url: recipe.base_url.trim_end_matches('/').to_string(),
-                    model_id: target.model_id.clone(),
-                    recipe: recipe.clone(),
-                })
+                let mut effective = recipe.clone();
+                if effective.gpu_config.is_none() {
+                    effective.gpu_config = target_gpu;
+                }
+                if let Some(ref gpu_cfg) = effective.gpu_config {
+                    if gpu_cfg.mode == GpuSelectionMode::CpuOnly {
+                        effective.num_gpu = Some(0);
+                    }
+                    if effective.main_gpu.is_none() {
+                        effective.main_gpu = gpu_cfg.local_main_gpu();
+                    }
+                }
+                let should_spawn = effective.spawn_isolated_server
+                    || effective
+                        .gpu_config
+                        .as_ref()
+                        .map(|g| g.requires_isolated_env())
+                        .unwrap_or(false);
+                if should_spawn {
+                    let sess = ollama::OllamaSession::start(&effective, &target.model_id).await?;
+                    let base_url = sess.base_url().to_string();
+                    let server_startup_ms = Some(sess.server_startup_ms());
+                    Ok(Self::Ollama {
+                        base_url,
+                        model_id: target.model_id.clone(),
+                        recipe: Box::new(effective),
+                        session: Some(sess),
+                        server_startup_ms,
+                    })
+                } else {
+                    ollama::check_ollama_health(&effective.base_url).await?;
+                    Ok(Self::Ollama {
+                        base_url: effective.base_url.trim_end_matches('/').to_string(),
+                        model_id: target.model_id.clone(),
+                        recipe: Box::new(effective),
+                        session: None,
+                        server_startup_ms: None,
+                    })
+                }
             }
             EngineRecipe::LlamaCpp(recipe) => {
-                let session = llamacpp::LlamaCppSession::start(recipe, &target.model_id).await?;
+                let mut effective = recipe.clone();
+                if effective.gpu_config.is_none() {
+                    effective.gpu_config = target_gpu;
+                }
+                if let Some(ref gpu_cfg) = effective.gpu_config {
+                    if gpu_cfg.mode == GpuSelectionMode::CpuOnly {
+                        effective.n_gpu_layers = 0;
+                    }
+                    if effective.main_gpu.is_none() {
+                        effective.main_gpu = gpu_cfg.local_main_gpu();
+                    }
+                    if effective.split_mode.is_none() {
+                        effective.split_mode = gpu_cfg.split_mode.clone();
+                    }
+                    if effective.tensor_split.is_none() {
+                        effective.tensor_split = gpu_cfg.tensor_split.clone();
+                    }
+                    if let Some(fa) = gpu_cfg.flash_attention {
+                        effective.flash_attn = if fa { "on" } else { "off" }.to_string();
+                    }
+                    if let Some(ref kv) = gpu_cfg.kv_cache_type {
+                        if effective.cache_type_k.is_none() {
+                            effective.cache_type_k = Some(kv.clone());
+                        }
+                        if effective.cache_type_v.is_none() {
+                            effective.cache_type_v = Some(kv.clone());
+                        }
+                    }
+                }
+                let session = llamacpp::LlamaCppSession::start(&effective, &target.model_id).await?;
                 Ok(Self::LlamaCpp(session))
             }
             EngineRecipe::Vllm(recipe) => {
-                let session = vllm::VllmSession::start(recipe, &target.model_id).await?;
+                let mut effective = recipe.clone();
+                if effective.gpu_config.is_none() {
+                    effective.gpu_config = target_gpu;
+                }
+                let session = vllm::VllmSession::start(&effective, &target.model_id).await?;
                 Ok(Self::Vllm(session))
             }
             EngineRecipe::Mlx(recipe) => {
@@ -240,10 +358,26 @@ impl ActiveEngineSession {
         }
     }
 
-    /// Measured startup/load time if the engine spawned a dedicated server (llama.cpp / vLLM / MLX).
+    /// Measured model weight startup/load time if the engine spawned a dedicated server that
+    /// preloads weights before reporting healthy (llama.cpp / vLLM / MLX).
+    /// Note: For isolated Ollama servers, server boot time is reported by `server_startup_ms()`
+    /// while model weight load time is captured natively via Ollama's `load_duration`.
     pub fn startup_load_ms(&self) -> Option<f64> {
         match self {
             Self::Ollama { .. } => None,
+            Self::LlamaCpp(s) => Some(s.startup_load_ms()),
+            Self::Vllm(s) => s.startup_load_ms(),
+            Self::Mlx(s) => s.startup_load_ms(),
+        }
+    }
+
+    /// Measured process boot + GPU discovery time for isolated spawned servers (including isolated
+    /// `ollama serve`, `llama-server`, `vllm serve`, and `mlx_lm.server`).
+    pub fn server_startup_ms(&self) -> Option<f64> {
+        match self {
+            Self::Ollama {
+                server_startup_ms, ..
+            } => *server_startup_ms,
             Self::LlamaCpp(s) => Some(s.startup_load_ms()),
             Self::Vllm(s) => s.startup_load_ms(),
             Self::Mlx(s) => s.startup_load_ms(),
@@ -267,6 +401,7 @@ impl ActiveEngineSession {
                 base_url,
                 model_id,
                 recipe,
+                ..
             } => {
                 ollama::stream_ollama_chat(
                     base_url,
@@ -329,8 +464,13 @@ impl ActiveEngineSession {
                 base_url,
                 model_id,
                 recipe,
+                session,
+                ..
             } => {
-                if recipe.flush_after_model {
+                if let Some(mut s) = session {
+                    // Terminating the isolated process group immediately releases all GPU contexts & VRAM.
+                    s.shutdown().await?;
+                } else if recipe.flush_after_model {
                     if let Err(e) = ollama::flush_ollama_model(&base_url, &model_id).await {
                         tracing::warn!("Failed flushing Ollama model '{}': {}", model_id, e);
                     }
@@ -400,6 +540,7 @@ mod tests {
                     content: "hi".into(),
                     tool_call_id: None,
                     tool_calls: None,
+                    images: Vec::new(),
                 }],
                 &SamplingParams::default(),
                 &[],
@@ -422,6 +563,7 @@ mod tests {
                 ..Default::default()
             }),
             sampling: SamplingParams::default(),
+            gpu_config: None,
         };
         let vsess = ActiveEngineSession::prepare(&t_vllm).await.unwrap();
         assert_eq!(vsess.api_style(), ApiStyle::OpenAiCompatible);
@@ -434,6 +576,7 @@ mod tests {
                     content: "hi".into(),
                     tool_call_id: None,
                     tool_calls: None,
+                    images: Vec::new(),
                 }],
                 &SamplingParams::default(),
                 &[],
@@ -458,6 +601,7 @@ mod tests {
                     ..Default::default()
                 }),
                 sampling: SamplingParams::default(),
+                gpu_config: None,
             };
             assert!(ActiveEngineSession::prepare(&t_mlx).await.is_err());
         }
@@ -479,6 +623,19 @@ mod tests {
         ms.shutdown().await.unwrap();
 
         assert!(pick_ephemeral_port().unwrap() > 0);
+    }
+
+    #[test]
+    fn test_base64_and_image_mime_type() {
+        assert_eq!(encode_base64(b""), "");
+        assert_eq!(encode_base64(b"f"), "Zg==");
+        assert_eq!(encode_base64(b"fo"), "Zm8=");
+        assert_eq!(encode_base64(b"foo"), "Zm9v");
+        assert_eq!(encode_base64(b"foobar"), "Zm9vYmFy");
+        assert_eq!(image_mime_type(Path::new("photo.JPG")), "image/jpeg");
+        assert_eq!(image_mime_type(Path::new("chart.png")), "image/png");
+        assert_eq!(image_mime_type(Path::new("anim.webp")), "image/webp");
+        assert_eq!(image_mime_type(Path::new("raw.bin")), "application/octet-stream");
     }
 }
 
