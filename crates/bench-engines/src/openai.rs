@@ -1,11 +1,11 @@
 use crate::ollama::split_inline_think_tags;
-use crate::{loopback_http_client, ChatCompletionOutput, ChatMessage, ToolCallRequest};
+use crate::{shared_loopback_client, ChatCompletionOutput, ChatMessage, ToolCallRequest};
 use anyhow::{anyhow, Context, Result};
 use bench_core::{RawTurnCapture, SamplingParams};
 use futures::StreamExt;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// OpenAI-compatible streaming `/v1/chat/completions` client used by llama.cpp, vLLM, and MLX.
 /// Captures native llama-server `timings` (exact prompt_ms, predicted_ms, cache_n) as well as
@@ -24,7 +24,7 @@ pub async fn stream_openai_chat<F>(
 where
     F: FnMut(&str) + Send,
 {
-    let client = loopback_http_client(600)?;
+    let client = shared_loopback_client()?;
     let url = format!("{}/v1/chat/completions", base_url.trim_end_matches('/'));
 
     let mut prompt_chars = 0_usize;
@@ -69,6 +69,13 @@ where
     if let Some(seed) = sampling.seed {
         body["seed"] = json!(seed);
     }
+    if let Some(rp) = sampling.repeat_penalty {
+        if is_llamacpp {
+            body["repeat_penalty"] = json!(rp);
+        } else {
+            body["repetition_penalty"] = json!(rp);
+        }
+    }
     if is_llamacpp {
         // Ask llama-server to attach its exact server-side timings object to SSE chunks
         body["timings_per_token"] = json!(true);
@@ -80,6 +87,7 @@ where
     let t_start = Instant::now();
     let resp = client
         .post(&url)
+        .timeout(Duration::from_secs(600))
         .json(&body)
         .send()
         .await
@@ -108,126 +116,156 @@ where
     let mut completion_tokens = None;
     let mut stop_reason = None;
 
+    let mut handle_line = |trimmed: &str| -> bool {
+        if trimmed.is_empty() || !trimmed.starts_with("data:") {
+            return false;
+        }
+        let payload = trimmed.trim_start_matches("data:").trim();
+        if payload == "[DONE]" {
+            return false;
+        }
+        let val = match serde_json::from_str::<Value>(payload) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::debug!("Skipping malformed OpenAI SSE payload: {}", e);
+                return false;
+            }
+        };
+
+        let mut emitted_any = false;
+
+        if let Some(choices) = val.get("choices").and_then(|c| c.as_array()) {
+            if let Some(c0) = choices.first() {
+                if let Some(fr) = c0.get("finish_reason").and_then(|v| v.as_str()) {
+                    stop_reason = Some(fr.to_string());
+                }
+                if let Some(delta) = c0.get("delta") {
+                    for key in ["reasoning_content", "reasoning"] {
+                        if let Some(r) = delta.get(key).and_then(|v| v.as_str()) {
+                            if !r.is_empty() {
+                                reasoning.push_str(r);
+                                emitted_any = true;
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(c) = delta.get("content").and_then(|v| v.as_str()) {
+                        if !c.is_empty() {
+                            content.push_str(c);
+                            on_delta(c);
+                            emitted_any = true;
+                        }
+                    }
+                    if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
+                        for tc in tcs {
+                            let idx = tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0)
+                                as usize;
+                            let entry = pending_tools.entry(idx).or_insert_with(|| {
+                                (format!("call_{}", idx), String::new(), String::new())
+                            });
+                            if let Some(id) = tc.get("id").and_then(|v| v.as_str()) {
+                                if !id.is_empty() {
+                                    entry.0 = id.to_string();
+                                }
+                            }
+                            if let Some(f) = tc.get("function") {
+                                if let Some(name) = f.get("name").and_then(|v| v.as_str()) {
+                                    entry.1.push_str(name);
+                                }
+                                if let Some(args) = f.get("arguments").and_then(|v| v.as_str()) {
+                                    entry.2.push_str(args);
+                                }
+                            }
+                            emitted_any = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Parse standard OpenAI usage chunk
+        if let Some(usage) = val.get("usage").and_then(|u| u.as_object()) {
+            if let Some(pt) = usage.get("prompt_tokens").and_then(|v| v.as_u64()) {
+                prompt_tokens = Some(pt);
+            }
+            if let Some(ct) = usage.get("completion_tokens").and_then(|v| v.as_u64()) {
+                completion_tokens = Some(ct);
+            }
+            if let Some(cached) = usage
+                .get("prompt_tokens_details")
+                .and_then(|d| d.get("cached_tokens"))
+                .and_then(|v| v.as_u64())
+            {
+                cached_prompt_tokens = cached;
+            }
+        }
+
+        // Parse llama.cpp native `timings` object (exact prefill/decode ms & cache_n!)
+        if let Some(timings) = val.get("timings").and_then(|t| t.as_object()) {
+            if let Some(p_ms) = timings.get("prompt_ms").and_then(|v| v.as_f64()) {
+                engine_prefill_ms = Some(p_ms);
+            }
+            if let Some(d_ms) = timings.get("predicted_ms").and_then(|v| v.as_f64()) {
+                engine_decode_ms = Some(d_ms);
+            }
+            if let Some(pn) = timings.get("prompt_n").and_then(|v| v.as_u64()) {
+                let cn = timings
+                    .get("cache_n")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                cached_prompt_tokens = cn;
+                // llama.cpp `prompt_n` is uncached tokens evaluated; total prompt tokens is `prompt_n + cache_n`
+                if prompt_tokens.is_none() {
+                    prompt_tokens = Some(pn + cn);
+                }
+            }
+            if let Some(dn) = timings.get("predicted_n").and_then(|v| v.as_u64()) {
+                completion_tokens = Some(dn);
+            }
+        }
+        emitted_any
+    };
+
     while let Some(chunk_res) = stream.next().await {
         let bytes = chunk_res?;
+        let chunk_now = Instant::now();
         buffer.extend_from_slice(&bytes);
 
-        while let Some(pos) = buffer.iter().position(|&b| b == b'\n') {
-            let line: Vec<u8> = buffer.drain(..=pos).collect();
-            let line_str = String::from_utf8_lossy(&line);
-            let trimmed = line_str.trim();
-            if trimmed.is_empty() || !trimmed.starts_with("data:") {
-                continue;
+        let mut consumed = 0_usize;
+        let mut chunk_emitted = false;
+        while let Some(rel_pos) = buffer[consumed..].iter().position(|&b| b == b'\n') {
+            let line_end = consumed + rel_pos;
+            let line_str = String::from_utf8_lossy(&buffer[consumed..line_end]);
+            if handle_line(line_str.trim()) {
+                chunk_emitted = true;
             }
-            let payload = trimmed.trim_start_matches("data:").trim();
-            if payload == "[DONE]" {
-                continue;
-            }
-            let Ok(val) = serde_json::from_str::<Value>(payload) else {
-                continue;
-            };
+            consumed = line_end + 1;
+        }
+        if consumed > 0 {
+            buffer.drain(..consumed);
+        }
 
-            let now = Instant::now();
-            let mut emitted_any = false;
-
-            if let Some(choices) = val.get("choices").and_then(|c| c.as_array()) {
-                if let Some(c0) = choices.first() {
-                    if let Some(fr) = c0.get("finish_reason").and_then(|v| v.as_str()) {
-                        stop_reason = Some(fr.to_string());
-                    }
-                    if let Some(delta) = c0.get("delta") {
-                        for key in ["reasoning_content", "reasoning"] {
-                            if let Some(r) = delta.get(key).and_then(|v| v.as_str()) {
-                                if !r.is_empty() {
-                                    reasoning.push_str(r);
-                                    emitted_any = true;
-                                }
-                            }
-                        }
-                        if let Some(c) = delta.get("content").and_then(|v| v.as_str()) {
-                            if !c.is_empty() {
-                                content.push_str(c);
-                                on_delta(c);
-                                emitted_any = true;
-                            }
-                        }
-                        if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
-                            for tc in tcs {
-                                let idx = tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0)
-                                    as usize;
-                                let entry = pending_tools.entry(idx).or_insert_with(|| {
-                                    (format!("call_{}", idx), String::new(), String::new())
-                                });
-                                if let Some(id) = tc.get("id").and_then(|v| v.as_str()) {
-                                    if !id.is_empty() {
-                                        entry.0 = id.to_string();
-                                    }
-                                }
-                                if let Some(f) = tc.get("function") {
-                                    if let Some(name) = f.get("name").and_then(|v| v.as_str()) {
-                                        entry.1.push_str(name);
-                                    }
-                                    if let Some(args) = f.get("arguments").and_then(|v| v.as_str())
-                                    {
-                                        entry.2.push_str(args);
-                                    }
-                                }
-                                emitted_any = true;
-                            }
-                        }
-                    }
-                }
+        if chunk_emitted {
+            if first_token_at.is_none() {
+                first_token_at = Some(chunk_now);
+            } else if let Some(prev) = last_token_at {
+                chunk_itl_ms.push(chunk_now.duration_since(prev).as_secs_f64() * 1000.0);
             }
+            last_token_at = Some(chunk_now);
+        }
+    }
 
-            if emitted_any {
-                if first_token_at.is_none() {
-                    first_token_at = Some(now);
-                } else if let Some(prev) = last_token_at {
-                    chunk_itl_ms.push(now.duration_since(prev).as_secs_f64() * 1000.0);
-                }
-                last_token_at = Some(now);
+    // Flush any trailing line without trailing `\n` before EOF
+    if !buffer.is_empty() {
+        let now = Instant::now();
+        let line_str = String::from_utf8_lossy(&buffer);
+        if handle_line(line_str.trim()) {
+            if first_token_at.is_none() {
+                first_token_at = Some(now);
+            } else if let Some(prev) = last_token_at {
+                chunk_itl_ms.push(now.duration_since(prev).as_secs_f64() * 1000.0);
             }
-
-            // Parse standard OpenAI usage chunk
-            if let Some(usage) = val.get("usage").and_then(|u| u.as_object()) {
-                if let Some(pt) = usage.get("prompt_tokens").and_then(|v| v.as_u64()) {
-                    prompt_tokens = Some(pt);
-                }
-                if let Some(ct) = usage.get("completion_tokens").and_then(|v| v.as_u64()) {
-                    completion_tokens = Some(ct);
-                }
-                if let Some(cached) = usage
-                    .get("prompt_tokens_details")
-                    .and_then(|d| d.get("cached_tokens"))
-                    .and_then(|v| v.as_u64())
-                {
-                    cached_prompt_tokens = cached;
-                }
-            }
-
-            // Parse llama.cpp native `timings` object (exact prefill/decode ms & cache_n!)
-            if let Some(timings) = val.get("timings").and_then(|t| t.as_object()) {
-                if let Some(p_ms) = timings.get("prompt_ms").and_then(|v| v.as_f64()) {
-                    engine_prefill_ms = Some(p_ms);
-                }
-                if let Some(d_ms) = timings.get("predicted_ms").and_then(|v| v.as_f64()) {
-                    engine_decode_ms = Some(d_ms);
-                }
-                if let Some(pn) = timings.get("prompt_n").and_then(|v| v.as_u64()) {
-                    let cn = timings
-                        .get("cache_n")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0);
-                    cached_prompt_tokens = cn;
-                    // llama.cpp `prompt_n` is uncached tokens evaluated; total prompt tokens is `prompt_n + cache_n`
-                    if prompt_tokens.is_none() {
-                        prompt_tokens = Some(pn + cn);
-                    }
-                }
-                if let Some(dn) = timings.get("predicted_n").and_then(|v| v.as_u64()) {
-                    completion_tokens = Some(dn);
-                }
-            }
+            last_token_at = Some(now);
         }
     }
 
@@ -243,7 +281,12 @@ where
     let tool_calls: Vec<ToolCallRequest> = pending_tools
         .into_values()
         .map(|(id, name, args_str)| {
-            let arguments = serde_json::from_str(&args_str).unwrap_or(Value::String(args_str));
+            let trimmed_args = args_str.trim();
+            let arguments = if trimmed_args.is_empty() {
+                json!({})
+            } else {
+                serde_json::from_str(trimmed_args).unwrap_or(Value::String(args_str))
+            };
             ToolCallRequest {
                 id,
                 name,
@@ -252,13 +295,21 @@ where
         })
         .collect();
 
-    let (clean_content, inline_reasoning) = split_inline_think_tags(&content);
-    if !inline_reasoning.is_empty() && reasoning.is_empty() {
-        reasoning = inline_reasoning;
-    }
+    let content_chars = if reasoning.is_empty() {
+        let (clean_content, inline_reasoning) = split_inline_think_tags(&content);
+        if !inline_reasoning.is_empty() {
+            reasoning = inline_reasoning;
+            clean_content.len()
+        } else {
+            content.len()
+        }
+    } else {
+        content.len()
+    };
 
     let turn = RawTurnCapture {
         load_duration_ms: None,
+        load_excluded_from_ttft: false,
         ttft_ms,
         engine_prefill_ms,
         engine_decode_ms,
@@ -269,7 +320,7 @@ where
         cached_prompt_tokens,
         completion_tokens,
         reasoning_chars: reasoning.len(),
-        content_chars: clean_content.len(),
+        content_chars,
         prompt_chars,
         stop_reason,
         tool_calls_count: tool_calls.len() as u32,
@@ -385,6 +436,46 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.to_string().contains("500"));
+    }
+
+    #[tokio::test]
+    async fn test_openai_regression_dedup_reasoning_empty_args_and_eof_flush() {
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                // Both reasoning_content & reasoning aliases in same chunk, empty tool args,
+                // and final usage line WITHOUT trailing newline before EOF
+                let sse = concat!(
+                    "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"think\",\"reasoning\":\"think\"}}]}\n",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"ok\",\"tool_calls\":[{\"index\":0,\"id\":\"c0\",\"function\":{\"name\":\"noop\",\"arguments\":\"\"}}]},\"finish_reason\":\"tool_calls\"}]}\n",
+                    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7}}"
+                );
+                ([(axum::http::header::CONTENT_TYPE, "text/event-stream")], sse)
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let out = stream_openai_chat(
+            &base,
+            "m",
+            &[],
+            &SamplingParams::default(),
+            &[],
+            None,
+            false,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.reasoning, "think"); // NOT "thinkthink"
+        assert_eq!(out.tool_calls.len(), 1);
+        assert_eq!(out.tool_calls[0].arguments, json!({}));
+        assert_eq!(out.turn.prompt_tokens, Some(11));
+        assert_eq!(out.turn.completion_tokens, Some(7));
     }
 }
 

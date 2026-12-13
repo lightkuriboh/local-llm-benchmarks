@@ -8,8 +8,12 @@ use anyhow::{bail, Result};
 use bench_core::{EngineRecipe, ModelTarget, RawTurnCapture, SamplingParams};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::VecDeque;
 use std::net::TcpListener;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::{Child, ChildStderr, Command};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -43,6 +47,23 @@ pub struct ChatCompletionOutput {
     pub turn: RawTurnCapture,
 }
 
+static SHARED_LOOPBACK_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+/// Return a shared, keep-alive pooled HTTP client that bypasses proxies for loopback servers.
+/// Callers should attach per-request `.timeout(Duration::from_secs(...))` as needed.
+pub fn shared_loopback_client() -> Result<reqwest::Client> {
+    if let Some(c) = SHARED_LOOPBACK_CLIENT.get() {
+        return Ok(c.clone());
+    }
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(10))
+        .pool_idle_timeout(Duration::from_secs(90))
+        .build()?;
+    let _ = SHARED_LOOPBACK_CLIENT.set(client.clone());
+    Ok(client)
+}
+
 /// Build an HTTP client that bypasses environment proxies for loopback local inference servers.
 pub fn loopback_http_client(timeout_secs: u64) -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
@@ -50,6 +71,97 @@ pub fn loopback_http_client(timeout_secs: u64) -> Result<reqwest::Client> {
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(timeout_secs))
         .build()?)
+}
+
+/// Put a spawned server child in its own Unix process group so shutdown cleanly tears down
+/// multi-process workers (e.g. vLLM CUDA/multiproc workers) without leaking VRAM.
+pub(crate) fn configure_process_group(cmd: &mut Command) {
+    #[cfg(unix)]
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setpgid(0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    #[cfg(not(unix))]
+    let _ = cmd;
+}
+
+/// Gracefully terminate a child and its entire process group (SIGTERM -> short grace -> SIGKILL).
+pub(crate) async fn terminate_child_process_group(child: &mut Child, label: &str) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        let pgid = -(pid as libc::pid_t);
+        unsafe {
+            libc::kill(pgid, libc::SIGTERM);
+        }
+        if tokio::time::timeout(Duration::from_millis(1500), child.wait())
+            .await
+            .is_ok()
+        {
+            return;
+        }
+        tracing::debug!(
+            "{} (pgid {}) did not exit on SIGTERM; escalating to SIGKILL",
+            label,
+            pid
+        );
+        unsafe {
+            libc::kill(pgid, libc::SIGKILL);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = label;
+
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+}
+
+/// Best-effort synchronous process-group kill used inside `Drop`.
+pub(crate) fn start_kill_process_group(child: &mut Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        let pgid = -(pid as libc::pid_t);
+        unsafe {
+            libc::kill(pgid, libc::SIGKILL);
+        }
+    }
+    let _ = child.start_kill();
+}
+
+/// Drain child stderr asynchronously into a bounded 80-line ring buffer while emitting `tracing::debug!`.
+pub(crate) fn spawn_stderr_ring(
+    stderr: ChildStderr,
+    label: &'static str,
+) -> Arc<Mutex<VecDeque<String>>> {
+    let ring = Arc::new(Mutex::new(VecDeque::<String>::with_capacity(80)));
+    let ring_bg = Arc::clone(&ring);
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(stderr).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            tracing::debug!(engine = label, "stderr: {}", line);
+            let mut guard = ring_bg.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.len() >= 80 {
+                guard.pop_front();
+            }
+            guard.push_back(line);
+        }
+    });
+    ring
+}
+
+pub(crate) fn format_stderr_tail(ring: &Arc<Mutex<VecDeque<String>>>) -> String {
+    let guard = ring.lock().unwrap_or_else(|e| e.into_inner());
+    let mut out = String::new();
+    for (i, line) in guard.iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        out.push_str(line);
+    }
+    out
 }
 
 /// Reserve an unused ephemeral TCP port on 127.0.0.1.
@@ -219,7 +331,9 @@ impl ActiveEngineSession {
                 recipe,
             } => {
                 if recipe.flush_after_model {
-                    let _ = ollama::flush_ollama_model(&base_url, &model_id).await;
+                    if let Err(e) = ollama::flush_ollama_model(&base_url, &model_id).await {
+                        tracing::warn!("Failed flushing Ollama model '{}': {}", model_id, e);
+                    }
                 }
                 Ok(())
             }

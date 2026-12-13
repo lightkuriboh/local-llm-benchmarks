@@ -1,4 +1,4 @@
-use crate::{loopback_http_client, ChatCompletionOutput, ChatMessage, ToolCallRequest};
+use crate::{shared_loopback_client, ChatCompletionOutput, ChatMessage, ToolCallRequest};
 use anyhow::{anyhow, Context, Result};
 use bench_core::{DiscoveredModel, EngineKind, OllamaRecipe, RawTurnCapture, SamplingParams};
 use futures::StreamExt;
@@ -29,10 +29,11 @@ struct OllamaModelDetails {
 }
 
 pub async fn check_ollama_health(base_url: &str) -> Result<String> {
-    let client = loopback_http_client(10)?;
+    let client = shared_loopback_client()?;
     let url = format!("{}/api/version", base_url.trim_end_matches('/'));
     let resp = client
         .get(&url)
+        .timeout(Duration::from_secs(10))
         .send()
         .await
         .with_context(|| format!("Cannot reach Ollama server at {}", base_url))?;
@@ -48,10 +49,11 @@ pub async fn check_ollama_health(base_url: &str) -> Result<String> {
 }
 
 pub async fn discover_ollama_models(base_url: &str) -> Result<Vec<DiscoveredModel>> {
-    let client = loopback_http_client(15)?;
+    let client = shared_loopback_client()?;
     let url = format!("{}/api/tags", base_url.trim_end_matches('/'));
     let resp = client
         .get(&url)
+        .timeout(Duration::from_secs(15))
         .send()
         .await
         .with_context(|| format!("Failed querying Ollama models at {}", url))?;
@@ -99,6 +101,9 @@ pub fn resolve_ollama_gguf_blob(model_tag: &str) -> Option<PathBuf> {
     if let Ok(home) = std::env::var("HOME") {
         candidate_roots.push(PathBuf::from(&home).join(".ollama/models"));
     }
+    if let Ok(userprofile) = std::env::var("USERPROFILE") {
+        candidate_roots.push(PathBuf::from(&userprofile).join(".ollama/models"));
+    }
     candidate_roots.push(PathBuf::from("/usr/share/ollama/.ollama/models"));
     candidate_roots.push(PathBuf::from("/var/lib/ollama/.ollama/models"));
 
@@ -133,40 +138,83 @@ fn parse_ollama_manifest_gguf(models_root: &Path, manifest_path: &Path) -> Optio
     None
 }
 
+/// Normalize an Ollama model tag so unqualified names like `llama3` match `/api/ps`'s `llama3:latest`.
+pub fn normalize_ollama_tag(model_id: &str) -> String {
+    let trimmed = model_id.trim();
+    if trimmed.contains(':') {
+        trimmed.to_string()
+    } else {
+        format!("{}:latest", trimmed)
+    }
+}
+
 /// Explicitly unload a model from Ollama VRAM (`keep_alive: 0`) so sequential runs stay isolated.
 pub async fn flush_ollama_model(base_url: &str, model_id: &str) -> Result<()> {
-    let client = loopback_http_client(30)?;
+    let client = shared_loopback_client()?;
     let url = format!("{}/api/generate", base_url.trim_end_matches('/'));
-    let _ = client
+    match client
         .post(&url)
+        .timeout(Duration::from_secs(30))
         .json(&json!({
             "model": model_id,
             "prompt": "",
             "keep_alive": 0
         }))
         .send()
-        .await;
+        .await
+    {
+        Ok(resp) if !resp.status().is_success() => {
+            tracing::warn!(
+                "Ollama flush request for '{}' returned HTTP {}",
+                model_id,
+                resp.status()
+            );
+        }
+        Err(e) => {
+            tracing::warn!("Ollama flush request for '{}' failed: {}", model_id, e);
+        }
+        Ok(_) => {}
+    }
 
-    // Poll /api/ps briefly up to 3s for unload confirmation
+    let expected_norm = normalize_ollama_tag(model_id);
+    // Poll /api/ps up to 8s (32 x 250ms) for unload confirmation
     let ps_url = format!("{}/api/ps", base_url.trim_end_matches('/'));
-    for _ in 0..10 {
+    let mut unloaded = false;
+    for _ in 0..32 {
         tokio::time::sleep(Duration::from_millis(250)).await;
-        if let Ok(resp) = client.get(&ps_url).send().await {
+        if let Ok(resp) = client
+            .get(&ps_url)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+        {
             if let Ok(v) = resp.json::<Value>().await {
                 let still_loaded = v
                     .get("models")
                     .and_then(|m| m.as_array())
                     .map(|arr| {
                         arr.iter().any(|item| {
-                            item.get("name").and_then(|n| n.as_str()) == Some(model_id)
+                            item.get("name")
+                                .and_then(|n| n.as_str())
+                                .map(|n| normalize_ollama_tag(n) == expected_norm)
+                                .unwrap_or(false)
                         })
                     })
                     .unwrap_or(false);
                 if !still_loaded {
+                    unloaded = true;
                     break;
                 }
             }
         }
+    }
+    if !unloaded {
+        tracing::warn!(
+            "Timed out waiting for Ollama model '{}' to unload from /api/ps after 8s",
+            model_id
+        );
+    } else {
+        tracing::debug!("Confirmed Ollama model '{}' unloaded from VRAM", model_id);
     }
     Ok(())
 }
@@ -187,7 +235,7 @@ pub async fn stream_ollama_chat<F>(
 where
     F: FnMut(&str) + Send,
 {
-    let client = loopback_http_client(600)?;
+    let client = shared_loopback_client()?;
     let url = format!("{}/api/chat", base_url.trim_end_matches('/'));
 
     let mut ollama_messages = Vec::with_capacity(messages.len());
@@ -252,6 +300,7 @@ where
     let t_start = Instant::now();
     let resp = client
         .post(&url)
+        .timeout(Duration::from_secs(600))
         .json(&body)
         .send()
         .await
@@ -280,90 +329,123 @@ where
     let mut completion_tokens = None;
     let mut stop_reason = None;
 
+    let mut handle_line = |trimmed: &str| -> Result<bool> {
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        let val = match serde_json::from_str::<Value>(trimmed) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::debug!("Skipping malformed Ollama NDJSON frame: {}", e);
+                return Ok(false);
+            }
+        };
+        if let Some(err) = val.get("error").and_then(|e| e.as_str()) {
+            return Err(anyhow!("Ollama stream error: {}", err));
+        }
+
+        let mut emitted_any = false;
+
+        if let Some(msg) = val.get("message") {
+            if let Some(think) = msg.get("thinking").and_then(|v| v.as_str()) {
+                if !think.is_empty() {
+                    reasoning.push_str(think);
+                    emitted_any = true;
+                }
+            }
+            if let Some(delta) = msg.get("content").and_then(|v| v.as_str()) {
+                if !delta.is_empty() {
+                    content.push_str(delta);
+                    on_delta(delta);
+                    emitted_any = true;
+                }
+            }
+            if let Some(tcs) = msg.get("tool_calls").and_then(|v| v.as_array()) {
+                for tc in tcs {
+                    if let Some(func) = tc.get("function") {
+                        let name = func
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("unknown")
+                            .to_string();
+                        let args = func.get("arguments").cloned().unwrap_or(json!({}));
+                        let call_idx = tool_calls.len();
+                        tool_calls.push(ToolCallRequest {
+                            id: format!("ollama_call_{}", call_idx),
+                            name,
+                            arguments: args,
+                        });
+                        emitted_any = true;
+                    }
+                }
+            }
+        }
+
+        if val.get("done").and_then(|d| d.as_bool()).unwrap_or(false) {
+            load_duration_ms = val
+                .get("load_duration")
+                .and_then(|v| v.as_u64())
+                .map(|ns| (ns as f64) / 1_000_000.0);
+            engine_prefill_ms = val
+                .get("prompt_eval_duration")
+                .and_then(|v| v.as_u64())
+                .map(|ns| (ns as f64) / 1_000_000.0);
+            engine_decode_ms = val
+                .get("eval_duration")
+                .and_then(|v| v.as_u64())
+                .map(|ns| (ns as f64) / 1_000_000.0);
+            prompt_tokens = val.get("prompt_eval_count").and_then(|v| v.as_u64());
+            completion_tokens = val.get("eval_count").and_then(|v| v.as_u64());
+            stop_reason = val
+                .get("done_reason")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+        }
+        Ok(emitted_any)
+    };
+
     while let Some(chunk_res) = stream.next().await {
         let bytes = chunk_res?;
+        // Capture chunk arrival timestamp once per network read so OS-coalesced NDJSON frames
+        // do not inject spurious ~0.001ms ITL samples.
+        let chunk_now = Instant::now();
         buffer.extend_from_slice(&bytes);
 
-        while let Some(pos) = buffer.iter().position(|&b| b == b'\n') {
-            let line: Vec<u8> = buffer.drain(..=pos).collect();
-            let line_str = String::from_utf8_lossy(&line);
-            let trimmed = line_str.trim();
-            if trimmed.is_empty() {
-                continue;
+        let mut consumed = 0_usize;
+        let mut chunk_emitted = false;
+        while let Some(rel_pos) = buffer[consumed..].iter().position(|&b| b == b'\n') {
+            let line_end = consumed + rel_pos;
+            let line_str = String::from_utf8_lossy(&buffer[consumed..line_end]);
+            if handle_line(line_str.trim())? {
+                chunk_emitted = true;
             }
-            let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-                continue;
-            };
-            if let Some(err) = val.get("error").and_then(|e| e.as_str()) {
-                return Err(anyhow!("Ollama stream error: {}", err));
-            }
+            consumed = line_end + 1;
+        }
+        if consumed > 0 {
+            buffer.drain(..consumed);
+        }
 
-            let now = Instant::now();
-            let mut emitted_any = false;
-
-            if let Some(msg) = val.get("message") {
-                if let Some(think) = msg.get("thinking").and_then(|v| v.as_str()) {
-                    if !think.is_empty() {
-                        reasoning.push_str(think);
-                        emitted_any = true;
-                    }
-                }
-                if let Some(delta) = msg.get("content").and_then(|v| v.as_str()) {
-                    if !delta.is_empty() {
-                        content.push_str(delta);
-                        on_delta(delta);
-                        emitted_any = true;
-                    }
-                }
-                if let Some(tcs) = msg.get("tool_calls").and_then(|v| v.as_array()) {
-                    for (idx, tc) in tcs.iter().enumerate() {
-                        if let Some(func) = tc.get("function") {
-                            let name = func
-                                .get("name")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("unknown")
-                                .to_string();
-                            let args = func.get("arguments").cloned().unwrap_or(json!({}));
-                            tool_calls.push(ToolCallRequest {
-                                id: format!("ollama_call_{}", idx),
-                                name,
-                                arguments: args,
-                            });
-                            emitted_any = true;
-                        }
-                    }
-                }
+        if chunk_emitted {
+            if first_token_at.is_none() {
+                first_token_at = Some(chunk_now);
+            } else if let Some(prev) = last_token_at {
+                chunk_itl_ms.push(chunk_now.duration_since(prev).as_secs_f64() * 1000.0);
             }
+            last_token_at = Some(chunk_now);
+        }
+    }
 
-            if emitted_any {
-                if first_token_at.is_none() {
-                    first_token_at = Some(now);
-                } else if let Some(prev) = last_token_at {
-                    chunk_itl_ms.push(now.duration_since(prev).as_secs_f64() * 1000.0);
-                }
-                last_token_at = Some(now);
+    // Flush any trailing line not terminated with `\n` before EOF
+    if !buffer.is_empty() {
+        let now = Instant::now();
+        let line_str = String::from_utf8_lossy(&buffer);
+        if handle_line(line_str.trim())? {
+            if first_token_at.is_none() {
+                first_token_at = Some(now);
+            } else if let Some(prev) = last_token_at {
+                chunk_itl_ms.push(now.duration_since(prev).as_secs_f64() * 1000.0);
             }
-
-            if val.get("done").and_then(|d| d.as_bool()).unwrap_or(false) {
-                load_duration_ms = val
-                    .get("load_duration")
-                    .and_then(|v| v.as_u64())
-                    .map(|ns| (ns as f64) / 1_000_000.0);
-                engine_prefill_ms = val
-                    .get("prompt_eval_duration")
-                    .and_then(|v| v.as_u64())
-                    .map(|ns| (ns as f64) / 1_000_000.0);
-                engine_decode_ms = val
-                    .get("eval_duration")
-                    .and_then(|v| v.as_u64())
-                    .map(|ns| (ns as f64) / 1_000_000.0);
-                prompt_tokens = val.get("prompt_eval_count").and_then(|v| v.as_u64());
-                completion_tokens = val.get("eval_count").and_then(|v| v.as_u64());
-                stop_reason = val
-                    .get("done_reason")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string());
-            }
+            last_token_at = Some(now);
         }
     }
 
@@ -376,14 +458,29 @@ where
         _ => 0.0,
     };
 
-    // Extract inline <think>...</think> blocks if model emitted reasoning inline
-    let (clean_content, inline_reasoning) = split_inline_think_tags(&content);
-    if !inline_reasoning.is_empty() && reasoning.is_empty() {
-        reasoning = inline_reasoning;
+    // Only extract inline <think>...</think> blocks when native `message.thinking` was absent
+    let content_chars = if reasoning.is_empty() {
+        let (clean_content, inline_reasoning) = split_inline_think_tags(&content);
+        if !inline_reasoning.is_empty() {
+            reasoning = inline_reasoning;
+            clean_content.len()
+        } else {
+            content.len()
+        }
+    } else {
+        content.len()
+    };
+
+    if prompt_tokens.is_none() && engine_prefill_ms.is_some() {
+        tracing::debug!(
+            "Ollama omitted prompt_eval_count for '{}' (likely KV prefix cache hit)",
+            model_id
+        );
     }
 
     let turn = RawTurnCapture {
         load_duration_ms,
+        load_excluded_from_ttft: false,
         ttft_ms,
         engine_prefill_ms,
         engine_decode_ms,
@@ -394,7 +491,7 @@ where
         cached_prompt_tokens: 0,
         completion_tokens,
         reasoning_chars: reasoning.len(),
-        content_chars: clean_content.len(),
+        content_chars,
         prompt_chars,
         stop_reason,
         tool_calls_count: tool_calls.len() as u32,
@@ -409,17 +506,43 @@ where
     })
 }
 
+/// Extract one or more `<think>...</think>` blocks (including unclosed trailing `<think>...`
+/// when a reasoning model hits `max_tokens` mid-thought).
 pub fn split_inline_think_tags(text: &str) -> (String, String) {
-    if let (Some(start), Some(end)) = (text.find("<think>"), text.find("</think>")) {
-        if end > start {
-            let think = text[start + 7..end].trim().to_string();
-            let mut rest = String::new();
-            rest.push_str(&text[..start]);
-            rest.push_str(&text[end + 8..]);
-            return (rest.trim().to_string(), think);
+    let mut clean = String::new();
+    let mut think_parts = Vec::new();
+    let mut cursor = 0_usize;
+
+    while let Some(rel_start) = text[cursor..].find("<think>") {
+        let start = cursor + rel_start;
+        clean.push_str(&text[cursor..start]);
+        let after_open = start + "<think>".len();
+        if let Some(rel_end) = text[after_open..].find("</think>") {
+            let end = after_open + rel_end;
+            let segment = text[after_open..end].trim();
+            if !segment.is_empty() {
+                think_parts.push(segment);
+            }
+            cursor = end + "</think>".len();
+        } else {
+            // Unclosed <think> block (model hit max_tokens while thinking)
+            let segment = text[after_open..].trim();
+            if !segment.is_empty() {
+                think_parts.push(segment);
+            }
+            cursor = text.len();
+            break;
         }
     }
-    (text.to_string(), String::new())
+
+    if cursor < text.len() {
+        clean.push_str(&text[cursor..]);
+    }
+    if think_parts.is_empty() {
+        (text.to_string(), String::new())
+    } else {
+        (clean.trim().to_string(), think_parts.join("\n"))
+    }
 }
 
 #[cfg(test)]
@@ -438,6 +561,24 @@ mod tests {
         let (plain, no_think) = split_inline_think_tags("no tags here");
         assert_eq!(plain, "no tags here");
         assert!(no_think.is_empty());
+
+        // Regression: unclosed <think> (hit max_tokens), stray leading </think>, multiple blocks
+        let (unclosed_clean, unclosed_think) = split_inline_think_tags("<think>truncated chain");
+        assert_eq!(unclosed_clean, "");
+        assert_eq!(unclosed_think, "truncated chain");
+
+        let (stray_clean, stray_think) =
+            split_inline_think_tags("mention </think> first <think>real thought</think> answer");
+        assert_eq!(stray_clean, "mention </think> first  answer");
+        assert_eq!(stray_think, "real thought");
+
+        let (multi_clean, multi_think) =
+            split_inline_think_tags("<think>a</think>mid<think>b</think>end");
+        assert_eq!(multi_clean, "midend");
+        assert_eq!(multi_think, "a\nb");
+
+        assert_eq!(normalize_ollama_tag("llama3"), "llama3:latest");
+        assert_eq!(normalize_ollama_tag("qwen2.5:0.5b"), "qwen2.5:0.5b");
 
         // Test parse_ollama_manifest_gguf with temp OCI manifest + blob
         let tmp = std::env::temp_dir().join(format!("llm_bench_om_{}", std::process::id()));
@@ -498,12 +639,16 @@ mod tests {
         assert_eq!(models[0].model_id, "tiny:q8");
         assert_eq!(models[0].quantization.as_deref(), Some("Q8_0"));
 
-        let mut recipe = OllamaRecipe::default();
-        recipe.base_url = base.clone();
-        recipe.num_gpu = Some(99);
-        recipe.num_thread = Some(8);
-        let mut sampling = SamplingParams::default();
-        sampling.repeat_penalty = Some(1.1);
+        let recipe = OllamaRecipe {
+            base_url: base.clone(),
+            num_gpu: Some(99),
+            num_thread: Some(8),
+            ..Default::default()
+        };
+        let sampling = SamplingParams {
+            repeat_penalty: Some(1.1),
+            ..Default::default()
+        };
 
         let msgs = vec![
             ChatMessage {

@@ -1,7 +1,12 @@
-use crate::{loopback_http_client, pick_ephemeral_port};
+use crate::{
+    configure_process_group, format_stderr_tail, pick_ephemeral_port, shared_loopback_client,
+    spawn_stderr_ring, start_kill_process_group, terminate_child_process_group,
+};
 use anyhow::{anyhow, Context, Result};
 use bench_core::MlxRecipe;
+use std::collections::VecDeque;
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::process::{Child, Command};
 
@@ -12,6 +17,7 @@ pub struct MlxSession {
     base_url: String,
     model_name: String,
     startup_load_ms: Option<f64>,
+    stderr_lines: Arc<Mutex<VecDeque<String>>>,
 }
 
 impl MlxSession {
@@ -24,11 +30,24 @@ impl MlxSession {
 
         if let Some(existing_url) = &recipe.base_url {
             if !existing_url.trim().is_empty() {
+                let base_url = existing_url.trim_end_matches('/').to_string();
+                let client = shared_loopback_client()?;
+                let resp = client
+                    .get(format!("{}/v1/models", base_url))
+                    .timeout(Duration::from_secs(10))
+                    .send()
+                    .await
+                    .with_context(|| format!("Cannot reach MLX server at {}", base_url))?;
+                if !resp.status().is_success() {
+                    return Err(anyhow!("MLX health check failed: HTTP {}", resp.status()));
+                }
+                tracing::info!("Connected to existing MLX server at {}", base_url);
                 return Ok(Self {
                     child: None,
-                    base_url: existing_url.trim_end_matches('/').to_string(),
+                    base_url,
                     model_name,
                     startup_load_ms: None,
+                    stderr_lines: Arc::new(Mutex::new(VecDeque::new())),
                 });
             }
         }
@@ -70,39 +89,68 @@ impl MlxSession {
         }
         args.extend(recipe.extra_args.clone());
 
+        tracing::info!("Spawning MLX server: {} {}", bin.display(), args.join(" "));
         let t_start = Instant::now();
-        let mut child = Command::new(&bin)
-            .args(&args)
+        let mut cmd = Command::new(&bin);
+        cmd.args(&args)
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        configure_process_group(&mut cmd);
+
+        let mut child = cmd
             .spawn()
             .with_context(|| format!("Failed to spawn MLX server `{}`", bin.display()))?;
 
-        let client = loopback_http_client(5)?;
+        let stderr_lines = if let Some(stderr) = child.stderr.take() {
+            spawn_stderr_ring(stderr, "mlx")
+        } else {
+            Arc::new(Mutex::new(VecDeque::new()))
+        };
+
+        let client = shared_loopback_client()?;
         let models_url = format!("{}/v1/models", base_url);
         let deadline = Instant::now() + Duration::from_secs(180);
         loop {
             if let Some(st) = child.try_wait()? {
-                return Err(anyhow!("mlx_lm.server exited prematurely: {}", st));
+                let tail = format_stderr_tail(&stderr_lines);
+                return Err(anyhow!(
+                    "mlx_lm.server exited prematurely ({}).\nStderr tail:\n{}",
+                    st,
+                    tail
+                ));
             }
-            if let Ok(resp) = client.get(&models_url).send().await {
+            if let Ok(resp) = client
+                .get(&models_url)
+                .timeout(Duration::from_secs(5))
+                .send()
+                .await
+            {
                 if resp.status().is_success() {
                     break;
                 }
             }
             if Instant::now() >= deadline {
-                let _ = child.kill().await;
-                return Err(anyhow!("Timed out waiting for mlx_lm.server at {}", models_url));
+                terminate_child_process_group(&mut child, "mlx").await;
+                let tail = format_stderr_tail(&stderr_lines);
+                return Err(anyhow!(
+                    "Timed out waiting for mlx_lm.server at {}.\nStderr tail:\n{}",
+                    models_url,
+                    tail
+                ));
             }
             tokio::time::sleep(Duration::from_millis(300)).await;
         }
+
+        let startup_ms = t_start.elapsed().as_secs_f64() * 1000.0;
+        tracing::info!("MLX server ready on {} in {:.0} ms", base_url, startup_ms);
 
         Ok(Self {
             child: Some(child),
             base_url,
             model_name,
-            startup_load_ms: Some(t_start.elapsed().as_secs_f64() * 1000.0),
+            startup_load_ms: Some(startup_ms),
+            stderr_lines,
         })
     }
 
@@ -118,10 +166,13 @@ impl MlxSession {
         self.startup_load_ms
     }
 
+    pub fn stderr_tail(&self) -> String {
+        format_stderr_tail(&self.stderr_lines)
+    }
+
     pub async fn shutdown(&mut self) -> Result<()> {
         if let Some(mut c) = self.child.take() {
-            let _ = c.kill().await;
-            let _ = c.wait().await;
+            terminate_child_process_group(&mut c, "mlx").await;
         }
         Ok(())
     }
@@ -130,7 +181,7 @@ impl MlxSession {
 impl Drop for MlxSession {
     fn drop(&mut self) {
         if let Some(mut c) = self.child.take() {
-            let _ = c.start_kill();
+            start_kill_process_group(&mut c);
         }
     }
 }

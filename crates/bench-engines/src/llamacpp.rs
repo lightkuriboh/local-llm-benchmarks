@@ -1,11 +1,15 @@
 use crate::ollama::resolve_ollama_gguf_blob;
-use crate::{loopback_http_client, pick_ephemeral_port};
+use crate::{
+    configure_process_group, format_stderr_tail, pick_ephemeral_port, shared_loopback_client,
+    spawn_stderr_ring, start_kill_process_group, terminate_child_process_group,
+};
 use anyhow::{anyhow, Context, Result};
 use bench_core::LlamaCppRecipe;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 
 pub struct LlamaCppSession {
@@ -13,6 +17,7 @@ pub struct LlamaCppSession {
     base_url: String,
     model_name: String,
     startup_load_ms: f64,
+    stderr_lines: Arc<Mutex<VecDeque<String>>>,
 }
 
 impl LlamaCppSession {
@@ -44,6 +49,7 @@ impl LlamaCppSession {
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        configure_process_group(&mut cmd);
 
         // Preserve & augment LD_LIBRARY_PATH on Linux so libggml-cuda.so / libllama.so always load
         #[cfg(target_os = "linux")]
@@ -63,29 +69,21 @@ impl LlamaCppSession {
             .with_context(|| format!("Failed to spawn llama-server at {}", binary.display()))?;
 
         // Drain stderr asynchronously into a bounded ring buffer so the child never blocks on pipe fill
-        let stderr_lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-        if let Some(stderr) = child.stderr.take() {
-            let buf_ref = std::sync::Arc::clone(&stderr_lines);
-            tokio::spawn(async move {
-                let mut lines = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    let mut guard = buf_ref.lock().unwrap();
-                    if guard.len() >= 80 {
-                        guard.remove(0);
-                    }
-                    guard.push(line);
-                }
-            });
-        }
+        // and mid-run crashes retain diagnostic stderr context.
+        let stderr_lines = if let Some(stderr) = child.stderr.take() {
+            spawn_stderr_ring(stderr, "llama-server")
+        } else {
+            Arc::new(Mutex::new(VecDeque::new()))
+        };
 
         // Poll /health until HTTP 200 (or process crash / 120s timeout)
-        let client = loopback_http_client(5)?;
+        let client = shared_loopback_client()?;
         let health_url = format!("{}/health", base_url);
         let deadline = Instant::now() + Duration::from_secs(120);
 
         loop {
             if let Some(status) = child.try_wait()? {
-                let tail = stderr_lines.lock().unwrap().join("\n");
+                let tail = format_stderr_tail(&stderr_lines);
                 return Err(anyhow!(
                     "llama-server exited prematurely ({}) while loading {}.\nStderr tail:\n{}",
                     status,
@@ -94,15 +92,20 @@ impl LlamaCppSession {
                 ));
             }
 
-            if let Ok(resp) = client.get(&health_url).send().await {
+            if let Ok(resp) = client
+                .get(&health_url)
+                .timeout(Duration::from_secs(5))
+                .send()
+                .await
+            {
                 if resp.status().is_success() {
                     break;
                 }
             }
 
             if Instant::now() >= deadline {
-                let _ = child.kill().await;
-                let tail = stderr_lines.lock().unwrap().join("\n");
+                terminate_child_process_group(&mut child, "llama-server").await;
+                let tail = format_stderr_tail(&stderr_lines);
                 return Err(anyhow!(
                     "Timed out waiting for llama-server /health at {}.\nStderr tail:\n{}",
                     health_url,
@@ -124,6 +127,7 @@ impl LlamaCppSession {
             base_url,
             model_name: model_label.to_string(),
             startup_load_ms,
+            stderr_lines,
         })
     }
 
@@ -139,10 +143,13 @@ impl LlamaCppSession {
         self.startup_load_ms
     }
 
+    pub fn stderr_tail(&self) -> String {
+        format_stderr_tail(&self.stderr_lines)
+    }
+
     pub async fn shutdown(&mut self) -> Result<()> {
         if let Some(mut child) = self.child.take() {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            terminate_child_process_group(&mut child, "llama-server").await;
         }
         Ok(())
     }
@@ -151,7 +158,7 @@ impl LlamaCppSession {
 impl Drop for LlamaCppSession {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
-            let _ = child.start_kill();
+            start_kill_process_group(&mut child);
         }
     }
 }
@@ -256,7 +263,7 @@ pub fn resolve_model_path(source: &str) -> Result<PathBuf> {
         });
     }
     let path = PathBuf::from(trimmed);
-    if path.exists() {
+    if path.is_file() {
         return Ok(path);
     }
     // Convenience fallback: try resolving bare Ollama tag if path didn't exist directly
@@ -268,7 +275,7 @@ pub fn resolve_model_path(source: &str) -> Result<PathBuf> {
 
 pub fn find_llama_server_binary(explicit: Option<&Path>) -> Option<PathBuf> {
     if let Some(p) = explicit {
-        if p.exists() {
+        if p.is_file() {
             return Some(p.to_path_buf());
         }
     }
@@ -282,7 +289,7 @@ pub fn find_llama_server_binary(explicit: Option<&Path>) -> Option<PathBuf> {
     if let Ok(path_env) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path_env) {
             let cand = dir.join(exe_name);
-            if cand.exists() {
+            if cand.is_file() {
                 return Some(cand);
             }
         }
@@ -307,7 +314,7 @@ pub fn find_llama_server_binary(explicit: Option<&Path>) -> Option<PathBuf> {
 
     for dir in extra_dirs {
         let cand = dir.join(exe_name);
-        if cand.exists() {
+        if cand.is_file() {
             return Some(cand);
         }
     }
