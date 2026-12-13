@@ -4,8 +4,30 @@ use directories::ProjectDirs;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use walkdir::WalkDir;
+use std::time::UNIX_EPOCH;
+use walkdir::{DirEntry, WalkDir};
+
+/// Maximum file size hashed byte-for-byte in workspace snapshots (64 MiB).
+/// Larger artifacts (compiled binaries, downloaded weights/datasets) use a metadata fingerprint.
+const MAX_STREAM_HASH_BYTES: u64 = 64 * 1024 * 1024;
+
+const IGNORED_WORKSPACE_DIRS: &[&str] = &[
+    ".git",
+    "target",
+    "node_modules",
+    ".venv",
+    "__pycache__",
+    ".zed",
+];
+
+const IGNORED_WORKSPACE_FILES: &[&str] = &[
+    ".opencode.json",
+    "BENCHMARK_PROMPT.md",
+    ".aider.chat.history.md",
+    ".aider.input.history",
+];
 
 /// Resolve the default application data directory (Linux XDG, macOS Application Support, Windows LocalAppData).
 pub fn default_data_dir() -> PathBuf {
@@ -39,14 +61,65 @@ pub fn slugify(input: &str, max_len: usize) -> String {
     out.trim_matches('-').to_string()
 }
 
+/// Sanitize a string into a cross-platform filesystem-safe slug, appending a deterministic
+/// 6-char SHA-256 suffix whenever truncation would otherwise risk collisions (e.g. long model tags
+/// differing only in quantization suffix).
+pub fn slugify_unique(input: &str, max_len: usize) -> String {
+    let full = slugify(input, usize::MAX);
+    if full.len() <= max_len {
+        return full;
+    }
+    let hash = sha256_hex(input);
+    let suffix = &hash[..6];
+    let prefix_budget = max_len.saturating_sub(7);
+    let prefix = slugify(input, prefix_budget);
+    tracing::debug!(
+        "Truncated workspace slug '{}' to '{}-{}' to prevent directory collisions",
+        input,
+        prefix,
+        suffix
+    );
+    if prefix.is_empty() {
+        suffix.to_string()
+    } else {
+        format!("{}-{}", prefix, suffix)
+    }
+}
+
 pub fn sha256_hex(content: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(content.as_bytes());
     hex::encode(hasher.finalize())
 }
 
+/// Single-pass `{{key}}` template renderer that avoids double-substituting placeholder tokens
+/// inside replacement values.
+pub fn replace_placeholders_single_pass(template: &str, replacements: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(open) = rest.find("{{") {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 2..];
+        if let Some(close) = after_open.find("}}") {
+            let token = &rest[open..open + 2 + close + 2];
+            if let Some((_, val)) = replacements.iter().find(|(k, _)| *k == token) {
+                out.push_str(val);
+            } else {
+                out.push_str(token);
+            }
+            rest = &after_open[close + 2..];
+        } else {
+            out.push_str(&rest[open..]);
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Compose the base system prompt template with any attached skill markdown files,
 /// then substitute template variables (`{{model}}`, `{{config}}`, `{{prompt_id}}`, `{{output_dir}}`, `{{workspace_dir}}`, `{{run_id}}`).
+#[allow(clippy::too_many_arguments)]
 pub fn render_system_prompt(
     template: &str,
     skill_files: &[PathBuf],
@@ -70,16 +143,27 @@ pub fn render_system_prompt(
             );
             combined.push('\n');
             combined.push_str(&content);
+        } else {
+            tracing::warn!(
+                "Configured skill file does not exist and will be skipped: {}",
+                path.display()
+            );
         }
     }
 
-    let rendered = combined
-        .replace("{{run_id}}", run_id)
-        .replace("{{model}}", model)
-        .replace("{{config}}", config)
-        .replace("{{prompt_id}}", prompt_id)
-        .replace("{{output_dir}}", &output_dir.display().to_string())
-        .replace("{{workspace_dir}}", &workspace_dir.display().to_string());
+    let output_dir_s = output_dir.display().to_string();
+    let workspace_dir_s = workspace_dir.display().to_string();
+    let rendered = replace_placeholders_single_pass(
+        &combined,
+        &[
+            ("{{run_id}}", run_id),
+            ("{{model}}", model),
+            ("{{config}}", config),
+            ("{{prompt_id}}", prompt_id),
+            ("{{output_dir}}", &output_dir_s),
+            ("{{workspace_dir}}", &workspace_dir_s),
+        ],
+    );
 
     let hash = sha256_hex(&rendered);
     Ok((rendered, hash))
@@ -87,6 +171,7 @@ pub fn render_system_prompt(
 
 /// Prepare an isolated directory pair `(output_dir, workspace_dir)` for a single trial,
 /// optionally copying a seed workspace template and returning a pre-trial file hash snapshot.
+#[allow(clippy::too_many_arguments)]
 pub fn prepare_trial_workspace(
     runs_root: &Path,
     run_id: &str,
@@ -101,20 +186,20 @@ pub fn prepare_trial_workspace(
 ) -> Result<(PathBuf, PathBuf, BTreeMap<String, String>)> {
     let combo_slug = format!(
         "{}__{}__{}__{}",
-        slugify(engine, 12),
-        slugify(model_id, 28),
-        slugify(config_name, 20),
-        slugify(harness_name, 16),
+        slugify_unique(engine, 12),
+        slugify_unique(model_id, 28),
+        slugify_unique(config_name, 20),
+        slugify_unique(harness_name, 16),
     );
     let prompt_slug = if iteration > 1 {
         format!(
             "{:02}_{}_iter{}",
             prompt_idx + 1,
-            slugify(prompt_id, 28),
+            slugify_unique(prompt_id, 28),
             iteration
         )
     } else {
-        format!("{:02}_{}", prompt_idx + 1, slugify(prompt_id, 28))
+        format!("{:02}_{}", prompt_idx + 1, slugify_unique(prompt_id, 28))
     };
 
     let output_dir = runs_root.join(run_id).join(combo_slug).join(prompt_slug);
@@ -129,6 +214,11 @@ pub fn prepare_trial_workspace(
     if let Some(seed) = seed_dir {
         if seed.exists() && seed.is_dir() {
             copy_dir_recursive(seed, &workspace_dir)?;
+        } else {
+            tracing::warn!(
+                "Configured seed_dir does not exist or is not a directory, skipping: {}",
+                seed.display()
+            );
         }
     }
 
@@ -137,7 +227,14 @@ pub fn prepare_trial_workspace(
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
-    for entry in WalkDir::new(src).into_iter().filter_map(|e| e.ok()) {
+    for entry_res in WalkDir::new(src) {
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(e) => {
+                tracing::warn!("WalkDir error while copying seed dir {}: {}", src.display(), e);
+                continue;
+            }
+        };
         let rel = entry.path().strip_prefix(src)?;
         if rel.as_os_str().is_empty() {
             continue;
@@ -155,29 +252,84 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
+fn should_descend_workspace_entry(entry: &DirEntry, root: &Path) -> bool {
+    if entry.path() == root {
+        return true;
+    }
+    if entry.file_type().is_dir() {
+        let name = entry.file_name().to_string_lossy();
+        if IGNORED_WORKSPACE_DIRS.contains(&name.as_ref()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn hash_file_streaming(path: &Path) -> std::io::Result<String> {
+    let meta = fs::metadata(path)?;
+    if meta.len() > MAX_STREAM_HASH_BYTES {
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        return Ok(format!("large:{}:{}", meta.len(), mtime));
+    }
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0_u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
 pub fn snapshot_workspace_hashes(workspace_dir: &Path) -> Result<BTreeMap<String, String>> {
     let mut map = BTreeMap::new();
     if !workspace_dir.exists() {
         return Ok(map);
     }
-    for entry in WalkDir::new(workspace_dir)
+    let walker = WalkDir::new(workspace_dir)
         .into_iter()
-        .filter_map(|e| e.ok())
-    {
+        .filter_entry(|e| should_descend_workspace_entry(e, workspace_dir));
+
+    for entry_res in walker {
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(e) => {
+                tracing::warn!(
+                    "WalkDir error while snapshotting workspace {}: {}",
+                    workspace_dir.display(),
+                    e
+                );
+                continue;
+            }
+        };
         if entry.file_type().is_file() {
             let rel = entry
                 .path()
                 .strip_prefix(workspace_dir)?
                 .to_string_lossy()
                 .replace('\\', "/");
-            // Ignore hidden harness config files we inject ourselves
-            if rel.starts_with(".zed/") || rel == ".opencode.json" || rel == "BENCHMARK_PROMPT.md" {
+            if IGNORED_WORKSPACE_FILES.contains(&rel.as_str()) {
                 continue;
             }
-            if let Ok(bytes) = fs::read(entry.path()) {
-                let mut hasher = Sha256::new();
-                hasher.update(&bytes);
-                map.insert(rel, hex::encode(hasher.finalize()));
+            match hash_file_streaming(entry.path()) {
+                Ok(digest) => {
+                    map.insert(rel, digest);
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "Failed hashing workspace file {}: {}",
+                        entry.path().display(),
+                        e
+                    );
+                }
             }
         }
     }
@@ -223,17 +375,16 @@ pub fn scan_workspace_manifest(
 /// Open a directory in the OS native file manager (Linux: xdg-open, macOS: open, Windows: explorer).
 pub fn open_in_file_manager(path: &Path) -> Result<()> {
     #[cfg(target_os = "linux")]
-    {
-        std::process::Command::new("xdg-open").arg(path).spawn()?;
-    }
+    let mut child = std::process::Command::new("xdg-open").arg(path).spawn()?;
     #[cfg(target_os = "macos")]
-    {
-        std::process::Command::new("open").arg(path).spawn()?;
-    }
+    let mut child = std::process::Command::new("open").arg(path).spawn()?;
     #[cfg(target_os = "windows")]
-    {
-        std::process::Command::new("explorer").arg(path).spawn()?;
-    }
+    let mut child = std::process::Command::new("explorer").arg(path).spawn()?;
+
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
     Ok(())
 }
 
@@ -347,6 +498,46 @@ mod tests {
         assert!(snapshot_workspace_hashes(&tmp.join("does_not_exist"))
             .unwrap()
             .is_empty());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_regression_slug_disambiguation_single_pass_and_ignored_build_dirs() {
+        // 1. Long model tags sharing a 28-char prefix must NOT collide
+        let s_q4 = slugify_unique("qwen2.5-coder:32b-instruct-q4_K_M", 28);
+        let s_q8 = slugify_unique("qwen2.5-coder:32b-instruct-q8_0", 28);
+        assert_ne!(s_q4, s_q8);
+        assert!(s_q4.len() <= 28);
+        assert!(s_q8.len() <= 28);
+
+        // 2. Single-pass placeholder substitution must NOT double-substitute tokens inside values
+        let rendered = replace_placeholders_single_pass(
+            "Prompt={{prompt}} Sys={{system_prompt}}",
+            &[
+                ("{{prompt}}", "Explain {{system_prompt}} placeholders"),
+                ("{{system_prompt}}", "SECRET_SYS"),
+            ],
+        );
+        assert_eq!(
+            rendered,
+            "Prompt=Explain {{system_prompt}} placeholders Sys=SECRET_SYS"
+        );
+
+        // 3. Build artifact directories (.git, target, node_modules) must be ignored during snapshot
+        let tmp = std::env::temp_dir().join(format!("llm_bench_ign_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(tmp.join("target/debug")).unwrap();
+        fs::create_dir_all(tmp.join("node_modules/pkg")).unwrap();
+        fs::create_dir_all(tmp.join(".git/objects")).unwrap();
+        fs::create_dir_all(tmp.join("src")).unwrap();
+        fs::write(tmp.join("target/debug/big.bin"), b"binary").unwrap();
+        fs::write(tmp.join("node_modules/pkg/index.js"), b"module").unwrap();
+        fs::write(tmp.join(".git/objects/obj"), b"git").unwrap();
+        fs::write(tmp.join("src/main.rs"), b"fn main() {}").unwrap();
+
+        let hashes = snapshot_workspace_hashes(&tmp).unwrap();
+        assert_eq!(hashes.len(), 1);
+        assert!(hashes.contains_key("src/main.rs"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

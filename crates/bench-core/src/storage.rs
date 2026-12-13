@@ -2,11 +2,49 @@ use crate::models::{
     BenchmarkRun, EngineKind, HardwareEnvironment, HarnessConfig, McpServerConfig, ModelTarget,
     PromptSuite, TelemetrySample, TelemetrySummary, TrialMetrics, TrialResult, TrialStatus,
 };
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, Utc};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+type RawRunRow = (
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    String,
+    String,
+    String,
+    String,
+    String,
+);
+
+type RawTrialRow = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    u32,
+    i32,
+    String,
+    Option<String>,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    i64,
+    String,
+    String,
+);
 
 #[derive(Clone)]
 pub struct BenchmarkStore {
@@ -25,7 +63,8 @@ impl BenchmarkStore {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
-             PRAGMA foreign_keys = ON;",
+             PRAGMA foreign_keys = ON;
+             PRAGMA busy_timeout = 5000;",
         )?;
 
         let store = Self {
@@ -33,6 +72,7 @@ impl BenchmarkStore {
             db_path,
         };
         store.migrate()?;
+        tracing::debug!("Opened SQLite benchmark store at {}", store.db_path.display());
         Ok(store)
     }
 
@@ -40,8 +80,14 @@ impl BenchmarkStore {
         &self.db_path
     }
 
+    fn lock_conn(&self) -> Result<MutexGuard<'_, Connection>> {
+        self.conn
+            .lock()
+            .map_err(|e| anyhow!("SQLite connection mutex poisoned: {}", e))
+    }
+
     fn migrate(&self) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn()?;
         conn.execute_batch(
             "
             CREATE TABLE IF NOT EXISTS benchmark_runs (
@@ -86,7 +132,7 @@ impl BenchmarkStore {
             CREATE INDEX IF NOT EXISTS idx_trials_model ON trial_results(model_id, config_name);
 
             CREATE TABLE IF NOT EXISTS telemetry_samples (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id INTEGER PRIMARY KEY,
                 trial_id TEXT NOT NULL REFERENCES trial_results(id) ON DELETE CASCADE,
                 elapsed_ms REAL NOT NULL,
                 sample_json TEXT NOT NULL
@@ -107,7 +153,7 @@ impl BenchmarkStore {
     }
 
     pub fn insert_run(&self, run: &BenchmarkRun) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn()?;
         conn.execute(
             "INSERT INTO benchmark_runs
              (id, name, suite_name, created_at, finished_at, status, system_prompt_hash, output_root_dir, environment_json, notes)
@@ -129,7 +175,7 @@ impl BenchmarkStore {
     }
 
     pub fn finish_run(&self, run_id: &str, status: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn()?;
         conn.execute(
             "UPDATE benchmark_runs SET finished_at = ?1, status = ?2 WHERE id = ?3",
             params![Utc::now().to_rfc3339(), status, run_id],
@@ -138,7 +184,7 @@ impl BenchmarkStore {
     }
 
     pub fn insert_trial(&self, trial: &TrialResult, samples: &[TelemetrySample]) -> Result<()> {
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.lock_conn()?;
         let tx = conn.transaction()?;
         tx.execute(
             "INSERT INTO trial_results
@@ -189,8 +235,71 @@ impl BenchmarkStore {
         Ok(())
     }
 
+    fn parse_run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawRunRow> {
+        Ok((
+            row.get(0)?,
+            row.get(1)?,
+            row.get(2)?,
+            row.get(3)?,
+            row.get(4)?,
+            row.get(5)?,
+            row.get(6)?,
+            row.get(7)?,
+            row.get(8)?,
+            row.get(9)?,
+        ))
+    }
+
+    fn hydrate_run(raw: RawRunRow) -> Result<BenchmarkRun> {
+        let (id, name, suite_name, created_s, finished_s, status, hash, out_dir, env_j, notes) =
+            raw;
+        let created_at = match DateTime::parse_from_rfc3339(&created_s) {
+            Ok(d) => d.with_timezone(&Utc),
+            Err(e) => {
+                tracing::warn!("Run '{}' has invalid created_at '{}': {}", id, created_s, e);
+                Utc::now()
+            }
+        };
+        let finished_at = finished_s.and_then(|s| match DateTime::parse_from_rfc3339(&s) {
+            Ok(d) => Some(d.with_timezone(&Utc)),
+            Err(e) => {
+                tracing::warn!("Run '{}' has invalid finished_at '{}': {}", id, s, e);
+                None
+            }
+        });
+        let environment: HardwareEnvironment = serde_json::from_str(&env_j)
+            .with_context(|| format!("Failed deserializing environment_json for run '{}'", id))?;
+        Ok(BenchmarkRun {
+            id,
+            name,
+            suite_name,
+            created_at,
+            finished_at,
+            status,
+            system_prompt_hash: hash,
+            output_root_dir: PathBuf::from(out_dir),
+            environment,
+            notes,
+        })
+    }
+
+    pub fn get_run(&self, run_id: &str) -> Result<Option<BenchmarkRun>> {
+        let conn = self.lock_conn()?;
+        let raw = conn
+            .query_row(
+                "SELECT id, name, suite_name, created_at, finished_at, status, system_prompt_hash,
+                        output_root_dir, environment_json, notes
+                 FROM benchmark_runs
+                 WHERE id = ?1",
+                params![run_id],
+                Self::parse_run_row,
+            )
+            .optional()?;
+        raw.map(Self::hydrate_run).transpose()
+    }
+
     pub fn list_runs(&self, limit: usize) -> Result<Vec<BenchmarkRun>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
             "SELECT id, name, suite_name, created_at, finished_at, status, system_prompt_hash,
                     output_root_dir, environment_json, notes
@@ -198,55 +307,157 @@ impl BenchmarkStore {
              ORDER BY created_at DESC
              LIMIT ?1",
         )?;
-        let rows = stmt.query_map(params![limit as i64], |row| {
-            let created_s: String = row.get(3)?;
-            let finished_s: Option<String> = row.get(4)?;
-            let env_json: String = row.get(8)?;
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                created_s,
-                finished_s,
-                row.get::<_, String>(5)?,
-                row.get::<_, String>(6)?,
-                row.get::<_, String>(7)?,
-                env_json,
-                row.get::<_, String>(9)?,
-            ))
-        })?;
+        let rows = stmt.query_map(params![limit.min(i64::MAX as usize) as i64], Self::parse_run_row)?;
 
         let mut runs = Vec::new();
         for r in rows {
-            let (id, name, suite_name, created_s, finished_s, status, hash, out_dir, env_j, notes) =
-                r?;
-            let created_at = DateTime::parse_from_rfc3339(&created_s)
-                .map(|d| d.with_timezone(&Utc))
-                .unwrap_or_else(|_| Utc::now());
-            let finished_at = finished_s.and_then(|s| {
-                DateTime::parse_from_rfc3339(&s)
-                    .ok()
-                    .map(|d| d.with_timezone(&Utc))
-            });
-            let environment: HardwareEnvironment = serde_json::from_str(&env_j)?;
-            runs.push(BenchmarkRun {
-                id,
-                name,
-                suite_name,
-                created_at,
-                finished_at,
-                status,
-                system_prompt_hash: hash,
-                output_root_dir: PathBuf::from(out_dir),
-                environment,
-                notes,
-            });
+            runs.push(Self::hydrate_run(r?)?);
         }
         Ok(runs)
     }
 
+    fn parse_trial_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawTrialRow> {
+        Ok((
+            row.get(0)?,
+            row.get(1)?,
+            row.get(2)?,
+            row.get(3)?,
+            row.get(4)?,
+            row.get(5)?,
+            row.get(6)?,
+            row.get(7)?,
+            row.get(8)?,
+            row.get(9)?,
+            row.get(10)?,
+            row.get(11)?,
+            row.get(12)?,
+            row.get(13)?,
+            row.get(14)?,
+            row.get(15)?,
+            row.get(16)?,
+            row.get(17)?,
+            row.get(18)?,
+            row.get(19)?,
+            row.get(20)?,
+            row.get(21)?,
+        ))
+    }
+
+    fn hydrate_trial(raw: RawTrialRow) -> Result<TrialResult> {
+        let (
+            id,
+            run_id,
+            engine_s,
+            model_id,
+            config_name,
+            harness_name,
+            prompt_id,
+            prompt_title,
+            iteration,
+            is_warmup,
+            status_s,
+            error_message,
+            started_s,
+            finished_s,
+            metrics_j,
+            telemetry_j,
+            output_dir,
+            workspace_dir,
+            files_j,
+            output_bytes,
+            response_preview,
+            recipe_json,
+        ) = raw;
+
+        let engine = match engine_s.as_str() {
+            "ollama" => EngineKind::Ollama,
+            "llamacpp" => EngineKind::LlamaCpp,
+            "vllm" => EngineKind::Vllm,
+            "mlx" => EngineKind::Mlx,
+            other => {
+                tracing::warn!(
+                    "Trial '{}' has unknown engine '{}'; defaulting to ollama",
+                    id,
+                    other
+                );
+                EngineKind::Ollama
+            }
+        };
+        let status: TrialStatus = match serde_json::from_str(&status_s) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!(
+                    "Trial '{}' has invalid status '{}': {}; defaulting to Failed",
+                    id,
+                    status_s,
+                    e
+                );
+                TrialStatus::Failed
+            }
+        };
+        let metrics: TrialMetrics = serde_json::from_str(&metrics_j)
+            .with_context(|| format!("Failed deserializing metrics_json for trial '{}'", id))?;
+        let telemetry: TelemetrySummary = serde_json::from_str(&telemetry_j)
+            .with_context(|| format!("Failed deserializing telemetry_json for trial '{}'", id))?;
+        let files_created: Vec<String> = match serde_json::from_str(&files_j) {
+            Ok(f) => f,
+            Err(e) => {
+                tracing::warn!(
+                    "Trial '{}' has invalid files_created_json: {}",
+                    id,
+                    e
+                );
+                Vec::new()
+            }
+        };
+        let started_at = match DateTime::parse_from_rfc3339(&started_s) {
+            Ok(d) => d.with_timezone(&Utc),
+            Err(e) => {
+                tracing::warn!("Trial '{}' has invalid started_at '{}': {}", id, started_s, e);
+                Utc::now()
+            }
+        };
+        let finished_at = match DateTime::parse_from_rfc3339(&finished_s) {
+            Ok(d) => d.with_timezone(&Utc),
+            Err(e) => {
+                tracing::warn!(
+                    "Trial '{}' has invalid finished_at '{}': {}",
+                    id,
+                    finished_s,
+                    e
+                );
+                Utc::now()
+            }
+        };
+
+        Ok(TrialResult {
+            id,
+            run_id,
+            engine,
+            model_id,
+            config_name,
+            harness_name,
+            prompt_id,
+            prompt_title,
+            iteration,
+            is_warmup: is_warmup != 0,
+            status,
+            error_message,
+            started_at,
+            finished_at,
+            metrics,
+            telemetry,
+            output_dir: PathBuf::from(output_dir),
+            workspace_dir: PathBuf::from(workspace_dir),
+            files_created,
+            output_bytes_written: output_bytes.max(0) as u64,
+            response_preview,
+            recipe_json,
+        })
+    }
+
     pub fn get_trials_for_run(&self, run_id: &str) -> Result<Vec<TrialResult>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
             "SELECT id, run_id, engine, model_id, config_name, harness_name, prompt_id, prompt_title,
                     iteration, is_warmup, status, error_message, started_at, finished_at,
@@ -256,126 +467,34 @@ impl BenchmarkStore {
              WHERE run_id = ?1
              ORDER BY started_at ASC",
         )?;
-        let rows = stmt.query_map(params![run_id], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, String>(5)?,
-                row.get::<_, String>(6)?,
-                row.get::<_, String>(7)?,
-                row.get::<_, u32>(8)?,
-                row.get::<_, i32>(9)?,
-                row.get::<_, String>(10)?,
-                row.get::<_, Option<String>>(11)?,
-                row.get::<_, String>(12)?,
-                row.get::<_, String>(13)?,
-                row.get::<_, String>(14)?,
-                row.get::<_, String>(15)?,
-                row.get::<_, String>(16)?,
-                row.get::<_, String>(17)?,
-                row.get::<_, String>(18)?,
-                row.get::<_, i64>(19)?,
-                row.get::<_, String>(20)?,
-                row.get::<_, String>(21)?,
-            ))
-        })?;
+        let rows = stmt.query_map(params![run_id], Self::parse_trial_row)?;
 
         let mut results = Vec::new();
         for r in rows {
-            let (
-                id,
-                run_id,
-                engine_s,
-                model_id,
-                config_name,
-                harness_name,
-                prompt_id,
-                prompt_title,
-                iteration,
-                is_warmup,
-                status_s,
-                error_message,
-                started_s,
-                finished_s,
-                metrics_j,
-                telemetry_j,
-                output_dir,
-                workspace_dir,
-                files_j,
-                output_bytes,
-                response_preview,
-                recipe_json,
-            ) = r?;
-
-            let engine = match engine_s.as_str() {
-                "ollama" => EngineKind::Ollama,
-                "llamacpp" => EngineKind::LlamaCpp,
-                "vllm" => EngineKind::Vllm,
-                "mlx" => EngineKind::Mlx,
-                _ => EngineKind::Ollama,
-            };
-            let status: TrialStatus =
-                serde_json::from_str(&status_s).unwrap_or(TrialStatus::Failed);
-            let metrics: TrialMetrics = serde_json::from_str(&metrics_j)?;
-            let telemetry: TelemetrySummary = serde_json::from_str(&telemetry_j)?;
-            let files_created: Vec<String> = serde_json::from_str(&files_j).unwrap_or_default();
-            let started_at = DateTime::parse_from_rfc3339(&started_s)
-                .map(|d| d.with_timezone(&Utc))
-                .unwrap_or_else(|_| Utc::now());
-            let finished_at = DateTime::parse_from_rfc3339(&finished_s)
-                .map(|d| d.with_timezone(&Utc))
-                .unwrap_or_else(|_| Utc::now());
-
-            results.push(TrialResult {
-                id,
-                run_id,
-                engine,
-                model_id,
-                config_name,
-                harness_name,
-                prompt_id,
-                prompt_title,
-                iteration,
-                is_warmup: is_warmup != 0,
-                status,
-                error_message,
-                started_at,
-                finished_at,
-                metrics,
-                telemetry,
-                output_dir: PathBuf::from(output_dir),
-                workspace_dir: PathBuf::from(workspace_dir),
-                files_created,
-                output_bytes_written: output_bytes.max(0) as u64,
-                response_preview,
-                recipe_json,
-            });
+            results.push(Self::hydrate_trial(r?)?);
         }
         Ok(results)
     }
 
     pub fn get_trial_by_id(&self, trial_id: &str) -> Result<Option<TrialResult>> {
-        let conn = self.conn.lock().unwrap();
-        let run_id: Option<String> = conn
+        let conn = self.lock_conn()?;
+        let raw = conn
             .query_row(
-                "SELECT run_id FROM trial_results WHERE id = ?1",
+                "SELECT id, run_id, engine, model_id, config_name, harness_name, prompt_id, prompt_title,
+                        iteration, is_warmup, status, error_message, started_at, finished_at,
+                        metrics_json, telemetry_json, output_dir, workspace_dir, files_created_json,
+                        output_bytes_written, response_preview, recipe_json
+                 FROM trial_results
+                 WHERE id = ?1",
                 params![trial_id],
-                |r| r.get(0),
+                Self::parse_trial_row,
             )
-            .ok();
-        drop(conn);
-        if let Some(rid) = run_id {
-            let trials = self.get_trials_for_run(&rid)?;
-            return Ok(trials.into_iter().find(|t| t.id == trial_id));
-        }
-        Ok(None)
+            .optional()?;
+        raw.map(Self::hydrate_trial).transpose()
     }
 
     pub fn get_telemetry_samples(&self, trial_id: &str) -> Result<Vec<TelemetrySample>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
             "SELECT sample_json FROM telemetry_samples WHERE trial_id = ?1 ORDER BY elapsed_ms ASC",
         )?;
@@ -383,15 +502,22 @@ impl BenchmarkStore {
         let mut out = Vec::new();
         for r in rows {
             let json = r?;
-            if let Ok(sample) = serde_json::from_str::<TelemetrySample>(&json) {
-                out.push(sample);
+            match serde_json::from_str::<TelemetrySample>(&json) {
+                Ok(sample) => out.push(sample),
+                Err(e) => {
+                    tracing::warn!(
+                        "Dropped corrupt telemetry sample JSON for trial '{}': {}",
+                        trial_id,
+                        e
+                    );
+                }
             }
         }
         Ok(out)
     }
 
     pub fn delete_run(&self, run_id: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn()?;
         conn.execute("DELETE FROM benchmark_runs WHERE id = ?1", params![run_id])?;
         Ok(())
     }
@@ -399,7 +525,7 @@ impl BenchmarkStore {
     // --- Saved user configs (recipes, harnesses, prompt suites, MCP servers) ---
 
     pub fn save_config<T: serde::Serialize>(&self, kind: &str, name: &str, value: &T) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn()?;
         conn.execute(
             "INSERT INTO saved_configs (kind, name, payload_json, updated_at)
              VALUES (?1, ?2, ?3, ?4)
@@ -410,22 +536,33 @@ impl BenchmarkStore {
     }
 
     pub fn load_configs<T: serde::de::DeserializeOwned>(&self, kind: &str) -> Result<Vec<T>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
-            "SELECT payload_json FROM saved_configs WHERE kind = ?1 ORDER BY name ASC",
+            "SELECT name, payload_json FROM saved_configs WHERE kind = ?1 ORDER BY name ASC",
         )?;
-        let rows = stmt.query_map(params![kind], |r| r.get::<_, String>(0))?;
+        let rows = stmt.query_map(params![kind], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
         let mut out = Vec::new();
         for r in rows {
-            if let Ok(item) = serde_json::from_str::<T>(&r?) {
-                out.push(item);
+            let (name, payload) = r?;
+            match serde_json::from_str::<T>(&payload) {
+                Ok(item) => out.push(item),
+                Err(e) => {
+                    tracing::warn!(
+                        "Failed to deserialize saved config kind='{}' name='{}': {}",
+                        kind,
+                        name,
+                        e
+                    );
+                }
             }
         }
         Ok(out)
     }
 
     pub fn delete_config(&self, kind: &str, name: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn()?;
         conn.execute(
             "DELETE FROM saved_configs WHERE kind = ?1 AND name = ?2",
             params![kind, name],
@@ -546,8 +683,7 @@ impl BenchmarkStore {
     }
 
     pub fn export_run_json(&self, run_id: &str, path: impl AsRef<Path>) -> Result<()> {
-        let runs = self.list_runs(500)?;
-        let run = runs.into_iter().find(|r| r.id == run_id);
+        let run = self.get_run(run_id)?;
         let trials = self.get_trials_for_run(run_id)?;
         let aggregated = crate::metrics::aggregate_trials(&trials);
         let payload = serde_json::json!({

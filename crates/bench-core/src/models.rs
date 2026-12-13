@@ -44,10 +44,7 @@ impl EngineKind {
     }
 
     pub fn is_supported_on_current_os(&self) -> bool {
-        match self {
-            Self::Mlx => cfg!(target_os = "macos"),
-            _ => true,
-        }
+        !matches!(self, Self::Mlx) || cfg!(target_os = "macos")
     }
 }
 
@@ -209,7 +206,7 @@ impl Default for VllmRecipe {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MlxRecipe {
     /// macOS Apple Silicon only (`mlx_lm.server`)
     pub base_url: Option<String>,
@@ -221,22 +218,6 @@ pub struct MlxRecipe {
     pub max_kv_size: Option<u32>,
     pub extra_args: Vec<String>,
     pub port: u16,
-}
-
-impl Default for MlxRecipe {
-    fn default() -> Self {
-        Self {
-            base_url: None,
-            python_or_binary: None,
-            model: String::new(),
-            adapter_path: None,
-            kv_bits: None,
-            kv_group_size: None,
-            max_kv_size: None,
-            extra_args: Vec::new(),
-            port: 0,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

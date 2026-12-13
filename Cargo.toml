@@ -32,6 +32,7 @@ egui_extras = "0.29"
 egui_plot = "0.29"
 futures = "0.3"
 hex = "0.4"
+libc = "0.2"
 nvml-wrapper = "0.10"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 rusqlite = { version = "0.32", features = ["bundled"] }

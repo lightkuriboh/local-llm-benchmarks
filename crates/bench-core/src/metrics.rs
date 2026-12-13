@@ -9,6 +9,12 @@ use std::collections::BTreeMap;
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RawTurnCapture {
     pub load_duration_ms: Option<f64>,
+    /// True when `load_duration_ms` was measured *outside* the HTTP request (e.g. dedicated
+    /// `llama-server` / `vllm` / `mlx_lm.server` process startup) and therefore is NOT included
+    /// inside `ttft_ms`. When false (e.g. Ollama in-request `load_duration`), fallback prefill
+    /// subtracts `load_duration_ms` from `ttft_ms`.
+    #[serde(default)]
+    pub load_excluded_from_ttft: bool,
     pub ttft_ms: f64,
     pub engine_prefill_ms: Option<f64>,
     pub engine_decode_ms: Option<f64>,
@@ -35,13 +41,11 @@ pub fn estimate_tokens_from_chars(char_count: usize) -> u64 {
     ((char_count as f64) / 3.8).ceil() as u64
 }
 
-/// Compute linear-interpolated percentile (p in 0.0..=100.0) over a slice.
-pub fn percentile(values: &[f64], p: f64) -> f64 {
-    if values.is_empty() {
+/// Compute linear-interpolated percentile (p in 0.0..=100.0) over a pre-sorted slice.
+pub fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
         return 0.0;
     }
-    let mut sorted = values.to_vec();
-    sorted.sort_by(|a, b| a.total_cmp(b));
     if sorted.len() == 1 {
         return sorted[0];
     }
@@ -55,6 +59,16 @@ pub fn percentile(values: &[f64], p: f64) -> f64 {
         let weight = rank - (lower as f64);
         sorted[lower] * (1.0 - weight) + sorted[upper] * weight
     }
+}
+
+/// Compute linear-interpolated percentile (p in 0.0..=100.0) over a slice.
+pub fn percentile(values: &[f64], p: f64) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    percentile_sorted(&sorted, p)
 }
 
 pub fn mean(values: &[f64]) -> f64 {
@@ -257,16 +271,27 @@ pub fn compute_trial_metrics(
     let mut tool_calls_count = 0_u32;
     let mut any_estimated = false;
     let mut any_proxy = false;
+    let mut any_client_decode_fallback = false;
     let mut stop_reason = None;
 
     for t in turns {
         let l = t.load_duration_ms.unwrap_or(0.0);
         load_ms += l;
-        let p_ms = t
-            .engine_prefill_ms
-            .unwrap_or_else(|| (t.ttft_ms - l).max(0.0));
+        let p_ms = t.engine_prefill_ms.unwrap_or_else(|| {
+            if t.load_excluded_from_ttft {
+                t.ttft_ms.max(0.0)
+            } else {
+                (t.ttft_ms - l).max(0.0)
+            }
+        });
         prefill_ms += p_ms;
-        let d_ms = t.engine_decode_ms.unwrap_or(t.client_decode_ms).max(0.0);
+        let d_ms = match t.engine_decode_ms {
+            Some(ms) => ms.max(0.0),
+            None => {
+                any_client_decode_fallback = true;
+                t.client_decode_ms.max(0.0)
+            }
+        };
         decode_ms += d_ms;
         llm_e2e_sum_ms += t.e2e_ms;
         all_itl.extend_from_slice(&t.chunk_itl_ms);
@@ -298,14 +323,19 @@ pub fn compute_trial_metrics(
     }
 
     let ttft_ms = turns[0].ttft_ms;
-    let e2e_duration_ms = trial_wall_ms.max(llm_e2e_sum_ms);
+    // Prefer wall-clock trial duration when available so parallel harness turns never inflate E2E time.
+    let e2e_duration_ms = if trial_wall_ms > 0.0 {
+        trial_wall_ms
+    } else {
+        llm_e2e_sum_ms
+    };
     let harness_overhead_ms = (e2e_duration_ms - llm_e2e_sum_ms - mcp_tool_duration_ms).max(0.0);
 
     let uncached_prompt_tokens = prompt_tokens.saturating_sub(cached_prompt_tokens);
+    // Do NOT fall back to total prompt_tokens when 100% of tokens were KV-cache hits
+    // (uncached_prompt_tokens == 0); gross_prefill_tps captures cached-inclusive throughput.
     let prefill_tps = if prefill_ms > 0.0 && uncached_prompt_tokens > 0 {
         (uncached_prompt_tokens as f64) / (prefill_ms / 1000.0)
-    } else if prefill_ms > 0.0 && prompt_tokens > 0 {
-        (prompt_tokens as f64) / (prefill_ms / 1000.0)
     } else {
         0.0
     };
@@ -324,13 +354,18 @@ pub fn compute_trial_metrics(
     } else {
         0.0
     };
-    let tpot_ms = if completion_tokens > 1 {
-        decode_ms / ((completion_tokens - 1) as f64)
-    } else if completion_tokens == 1 {
-        decode_ms
+    let tpot_ms = if completion_tokens > 0 {
+        let denom = if any_client_decode_fallback {
+            completion_tokens.saturating_sub(turns.len() as u64).max(1)
+        } else {
+            completion_tokens
+        };
+        decode_ms / (denom as f64)
     } else {
         0.0
     };
+
+    all_itl.sort_by(|a, b| a.total_cmp(b));
 
     let kv_cache_hit_ratio = if prompt_tokens > 0 {
         (cached_prompt_tokens as f64) / (prompt_tokens as f64)
@@ -373,9 +408,9 @@ pub fn compute_trial_metrics(
         mcp_tool_duration_ms,
         tpot_ms,
         itl_mean_ms: mean(&all_itl),
-        itl_p50_ms: percentile(&all_itl, 50.0),
-        itl_p95_ms: percentile(&all_itl, 95.0),
-        itl_p99_ms: percentile(&all_itl, 99.0),
+        itl_p50_ms: percentile_sorted(&all_itl, 50.0),
+        itl_p95_ms: percentile_sorted(&all_itl, 95.0),
+        itl_p99_ms: percentile_sorted(&all_itl, 99.0),
         itl_stddev_ms: stddev(&all_itl),
         prefill_tps,
         gross_prefill_tps,
@@ -398,11 +433,13 @@ pub fn compute_trial_metrics(
     }
 }
 
+type TrialGroupKey = (String, String, String, String);
+type TrialGroupBucket<'a> = (EngineKind, Vec<&'a TrialResult>);
+
 /// Group trial results by `(engine, model_id, config_name, harness_name)` (excluding warmups)
 /// and compute aggregated suite metrics across all prompts.
 pub fn aggregate_trials(trials: &[TrialResult]) -> Vec<AggregatedMetrics> {
-    let mut groups: BTreeMap<(String, String, String, String), (EngineKind, Vec<&TrialResult>)> =
-        BTreeMap::new();
+    let mut groups: BTreeMap<TrialGroupKey, TrialGroupBucket<'_>> = BTreeMap::new();
 
     for t in trials.iter().filter(|t| !t.is_warmup) {
         let key = (
@@ -433,9 +470,11 @@ pub fn aggregate_trials(trials: &[TrialResult]) -> Vec<AggregatedMetrics> {
             0.0
         };
 
-        let decode_tps_vals: Vec<f64> = succeeded.iter().map(|t| t.metrics.decode_tps).collect();
+        let mut decode_tps_vals: Vec<f64> = succeeded.iter().map(|t| t.metrics.decode_tps).collect();
+        decode_tps_vals.sort_by(|a, b| a.total_cmp(b));
         let prefill_tps_vals: Vec<f64> = succeeded.iter().map(|t| t.metrics.prefill_tps).collect();
-        let ttft_vals: Vec<f64> = succeeded.iter().map(|t| t.metrics.ttft_ms).collect();
+        let mut ttft_vals: Vec<f64> = succeeded.iter().map(|t| t.metrics.ttft_ms).collect();
+        ttft_vals.sort_by(|a, b| a.total_cmp(b));
         let itl_p95_vals: Vec<f64> = succeeded.iter().map(|t| t.metrics.itl_p95_ms).collect();
         let load_vals: Vec<f64> = succeeded
             .iter()
@@ -468,8 +507,6 @@ pub fn aggregate_trials(trials: &[TrialResult]) -> Vec<AggregatedMetrics> {
         };
         let weighted_prefill_tps = if total_prefill_s > 0.0 && uncached_prompt_total > 0 {
             (uncached_prompt_total as f64) / total_prefill_s
-        } else if total_prefill_s > 0.0 {
-            (total_prompt_tokens as f64) / total_prefill_s
         } else {
             0.0
         };
@@ -488,18 +525,22 @@ pub fn aggregate_trials(trials: &[TrialResult]) -> Vec<AggregatedMetrics> {
             .flat_map(|t| t.telemetry.gpus.iter().map(|g| g.gpu_util_peak_pct))
             .fold(0.0_f32, f32::max);
 
-        let energy_vals: Vec<f64> = succeeded
-            .iter()
-            .filter_map(|t| t.telemetry.total_energy_joules)
-            .collect();
-        let total_energy_joules = if energy_vals.is_empty() {
-            None
-        } else {
-            Some(energy_vals.iter().sum::<f64>())
-        };
+        // Sum energy and tokens over the exact same subset of trials that have energy data
+        // so trials without power telemetry never inflate agg_tokens_per_joule.
+        let mut energy_sum = 0.0_f64;
+        let mut energy_tokens = 0_u64;
+        let mut any_energy = false;
+        for t in &succeeded {
+            if let Some(j) = t.telemetry.total_energy_joules {
+                any_energy = true;
+                energy_sum += j;
+                energy_tokens += t.metrics.completion_tokens;
+            }
+        }
+        let total_energy_joules = if any_energy { Some(energy_sum) } else { None };
         let agg_tokens_per_joule = total_energy_joules.and_then(|j| {
-            if j > 0.0 && total_completion_tokens > 0 {
-                Some((total_completion_tokens as f64) / j)
+            if j > 0.0 && energy_tokens > 0 {
+                Some((energy_tokens as f64) / j)
             } else {
                 None
             }
@@ -528,23 +569,15 @@ pub fn aggregate_trials(trials: &[TrialResult]) -> Vec<AggregatedMetrics> {
             weighted_prefill_tps,
             weighted_e2e_tps,
             mean_decode_tps: mean(&decode_tps_vals),
-            p50_decode_tps: percentile(&decode_tps_vals, 50.0),
-            p95_decode_tps: percentile(&decode_tps_vals, 95.0),
-            min_decode_tps: decode_tps_vals
-                .iter()
-                .copied()
-                .reduce(f64::min)
-                .unwrap_or(0.0),
-            max_decode_tps: decode_tps_vals
-                .iter()
-                .copied()
-                .reduce(f64::max)
-                .unwrap_or(0.0),
+            p50_decode_tps: percentile_sorted(&decode_tps_vals, 50.0),
+            p95_decode_tps: percentile_sorted(&decode_tps_vals, 95.0),
+            min_decode_tps: decode_tps_vals.first().copied().unwrap_or(0.0),
+            max_decode_tps: decode_tps_vals.last().copied().unwrap_or(0.0),
             stddev_decode_tps: stddev(&decode_tps_vals),
             mean_prefill_tps: mean(&prefill_tps_vals),
             mean_ttft_ms: mean(&ttft_vals),
-            p50_ttft_ms: percentile(&ttft_vals, 50.0),
-            p95_ttft_ms: percentile(&ttft_vals, 95.0),
+            p50_ttft_ms: percentile_sorted(&ttft_vals, 50.0),
+            p95_ttft_ms: percentile_sorted(&ttft_vals, 95.0),
             mean_itl_p95_ms: mean(&itl_p95_vals),
             mean_load_duration_ms: mean(&load_vals),
             total_e2e_duration_ms: total_e2e_ms,
@@ -808,5 +841,91 @@ mod tests {
         assert_eq!(agg[0].total_files_created, 1);
         assert_eq!(agg[1].model_id, "slow");
         assert!((agg[1].success_rate_pct - 100.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_regression_100pct_cache_hit_startup_load_and_energy_subset() {
+        let tel_with_energy = TelemetrySummary {
+            total_energy_joules: Some(100.0),
+            ..Default::default()
+        };
+
+        // 1. 100% KV cache hit must NOT inflate uncached prefill_tps into gross_prefill_tps
+        let full_cache_turn = RawTurnCapture {
+            ttft_ms: 10.0,
+            engine_prefill_ms: Some(2.0),
+            engine_decode_ms: Some(500.0),
+            e2e_ms: 510.0,
+            prompt_tokens: Some(1000),
+            cached_prompt_tokens: 1000,
+            completion_tokens: Some(50),
+            ..Default::default()
+        };
+        let m_cached = compute_trial_metrics(&[full_cache_turn], 510.0, 0.0, &tel_with_energy);
+        assert_eq!(m_cached.prefill_tps, 0.0);
+        assert!((m_cached.gross_prefill_tps - 500_000.0).abs() < 1.0);
+
+        // 2. Pre-started server load_duration_ms (vLLM/MLX) must NOT zero out fallback prefill_ms
+        let vllm_turn = RawTurnCapture {
+            load_duration_ms: Some(12_000.0),
+            load_excluded_from_ttft: true,
+            ttft_ms: 80.0,
+            engine_prefill_ms: None,
+            engine_decode_ms: None,
+            client_decode_ms: 400.0,
+            e2e_ms: 480.0,
+            prompt_tokens: Some(400),
+            completion_tokens: Some(21),
+            ..Default::default()
+        };
+        let m_vllm = compute_trial_metrics(&[vllm_turn], 480.0, 0.0, &tel_with_energy);
+        assert!((m_vllm.prefill_duration_ms - 80.0).abs() < 1e-6);
+        assert!((m_vllm.prefill_tps - 5000.0).abs() < 1e-3);
+        assert!((m_vllm.tpot_ms - 20.0).abs() < 1e-6); // 400ms / (21 - 1)
+
+        // 3. agg_tokens_per_joule must only count completion tokens from trials that have energy
+        use chrono::Utc;
+        use std::path::PathBuf;
+        let mk = |id: &str, toks: u64, energy: Option<f64>| TrialResult {
+            id: id.into(),
+            run_id: "r1".into(),
+            engine: EngineKind::LlamaCpp,
+            model_id: "m".into(),
+            config_name: "c".into(),
+            harness_name: "direct".into(),
+            prompt_id: id.into(),
+            prompt_title: id.into(),
+            iteration: 1,
+            is_warmup: false,
+            status: TrialStatus::Succeeded,
+            error_message: None,
+            started_at: Utc::now(),
+            finished_at: Utc::now(),
+            metrics: TrialMetrics {
+                prompt_tokens: 100,
+                cached_prompt_tokens: 100,
+                completion_tokens: toks,
+                prefill_duration_ms: 5.0,
+                decode_duration_ms: 1000.0,
+                e2e_duration_ms: 1005.0,
+                ..Default::default()
+            },
+            telemetry: TelemetrySummary {
+                total_energy_joules: energy,
+                ..Default::default()
+            },
+            output_dir: PathBuf::from("/tmp/o"),
+            workspace_dir: PathBuf::from("/tmp/w"),
+            files_created: Vec::new(),
+            output_bytes_written: 0,
+            response_preview: String::new(),
+            recipe_json: "{}".into(),
+        };
+        let agg = aggregate_trials(&[mk("t1", 50, Some(100.0)), mk("t2", 500, None)]);
+        assert_eq!(agg.len(), 1);
+        // 50 / 100 = 0.5 tok/J (NOT (50+500)/100 = 5.5)
+        assert!((agg[0].agg_tokens_per_joule.unwrap() - 0.5).abs() < 1e-6);
+        // All prompt tokens cached => weighted_prefill_tps must be 0.0
+        assert_eq!(agg[0].weighted_prefill_tps, 0.0);
     }
 }

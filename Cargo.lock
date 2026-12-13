@@ -305,6 +305,7 @@ dependencies = [
  "sha2",
  "thiserror 2.0.21",
  "toml",
+ "tracing",
  "uuid",
  "walkdir",
 ]
@@ -318,6 +319,7 @@ dependencies = [
  "bench-core",
  "bytes",
  "futures",
+ "libc",
  "reqwest",
  "serde",
  "serde_json",
@@ -331,6 +333,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bench-core",
+ "libc",
  "serde",
  "serde_json",
  "tokio",
