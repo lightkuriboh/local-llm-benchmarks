@@ -73,6 +73,8 @@ impl GpuTelemetryBackend for NvmlBackend {
                 }
             };
             let name = dev.name().unwrap_or_else(|_| format!("NVIDIA GPU {}", i));
+            let uuid = dev.uuid().ok();
+            let pci_bus_id = dev.pci_info().ok().map(|p| p.bus_id);
             let mem = dev.memory_info().ok();
             let util = dev.utilization_rates().ok();
             let power_mw = dev.power_usage().ok();
@@ -84,6 +86,8 @@ impl GpuTelemetryBackend for NvmlBackend {
                 index: i,
                 name,
                 vendor: "NVIDIA".to_string(),
+                uuid,
+                pci_bus_id,
                 vram_used_mib: mem
                     .as_ref()
                     .map(|m| (m.used as f64) / (1024.0 * 1024.0))
@@ -114,7 +118,7 @@ impl GpuTelemetryBackend for NvidiaSmiBackend {
     fn sample_gpus(&self) -> Vec<GpuSnapshot> {
         let out = match Command::new("nvidia-smi")
             .args([
-                "--query-gpu=index,name,memory.used,memory.total,utilization.gpu,utilization.memory,power.draw,temperature.gpu,clocks.gr,clocks.mem",
+                "--query-gpu=index,name,memory.used,memory.total,utilization.gpu,utilization.memory,power.draw,temperature.gpu,clocks.gr,clocks.mem,uuid,pci.bus_id",
                 "--format=csv,noheader,nounits",
             ])
             .output()
@@ -140,6 +144,8 @@ impl GpuTelemetryBackend for NvidiaSmiBackend {
                 index: parts[0].parse().unwrap_or(0),
                 name: parts[1].to_string(),
                 vendor: "NVIDIA".to_string(),
+                uuid: parts.get(10).map(|s| s.to_string()).filter(|s| !s.is_empty()),
+                pci_bus_id: parts.get(11).map(|s| s.to_string()).filter(|s| !s.is_empty()),
                 vram_used_mib: parts[2].parse().unwrap_or(0.0),
                 vram_total_mib: parts[3].parse().unwrap_or(0.0),
                 gpu_util_pct: parts[4].parse().unwrap_or(0.0),
@@ -202,11 +208,16 @@ impl GpuTelemetryBackend for AmdSysfsBackend {
                 .unwrap_or(0.0);
 
             let (power_watts, temp_celsius) = read_amd_hwmon(&dev);
+            let pci_bus_id = fs::read_link(&dev)
+                .ok()
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()));
 
             gpus.push(GpuSnapshot {
                 index: idx as u32,
                 name: format!("AMD GPU ({})", name),
                 vendor: "AMD".to_string(),
+                uuid: None,
+                pci_bus_id,
                 vram_used_mib: used,
                 vram_total_mib: total,
                 gpu_util_pct: util,

@@ -42,12 +42,16 @@ impl GpuTelemetryBackend for WinNvmlBackend {
                 continue;
             };
             let name = dev.name().unwrap_or_else(|_| format!("NVIDIA GPU {}", i));
+            let uuid = dev.uuid().ok();
+            let pci_bus_id = dev.pci_info().ok().map(|p| p.bus_id);
             let mem = dev.memory_info().ok();
             let util = dev.utilization_rates().ok();
             out.push(GpuSnapshot {
                 index: i,
                 name,
                 vendor: "NVIDIA".to_string(),
+                uuid,
+                pci_bus_id,
                 vram_used_mib: mem
                     .as_ref()
                     .map(|m| (m.used as f64) / (1024.0 * 1024.0))
