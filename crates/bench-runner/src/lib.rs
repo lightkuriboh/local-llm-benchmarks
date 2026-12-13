@@ -15,8 +15,7 @@ use bench_telemetry::HardwareMonitor;
 use chrono::Utc;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -24,6 +23,95 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 pub use mcp_backend::RunnerMcpBackend;
+
+async fn wait_for_cancel(cancel: &AtomicBool) {
+    while !cancel.load(Ordering::Relaxed) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Reusable pool of connected stdio MCP servers for Direct-mode trials.
+/// Connecting once *outside* trial wall-clock timers and telemetry prevents MCP cold-start
+/// overhead (e.g. `npx` launch latency) from distorting `e2e_duration_ms` and GPU energy.
+struct DirectMcpPool {
+    clients: Vec<McpClient>,
+    tool_to_client: HashMap<String, usize>,
+    tool_schemas: Vec<Value>,
+}
+
+impl DirectMcpPool {
+    async fn connect(
+        enabled_mcp: &[McpServerConfig],
+        events: &Option<mpsc::UnboundedSender<RunnerEvent>>,
+    ) -> Self {
+        let mut clients = Vec::new();
+        let mut tool_to_client = HashMap::new();
+        let mut tool_schemas = Vec::new();
+
+        for cfg in enabled_mcp.iter().filter(|s| s.enabled) {
+            match McpClient::connect(cfg).await {
+                Ok(mut client) => match client.list_tools().await {
+                    Ok(descs) => {
+                        let client_idx = clients.len();
+                        tracing::info!(
+                            mcp_server = %cfg.name,
+                            tool_count = descs.len(),
+                            "Connected MCP server for direct benchmark trials"
+                        );
+                        for d in descs {
+                            tool_to_client.insert(d.name.clone(), client_idx);
+                            tool_schemas.push(d.to_openai_tool());
+                        }
+                        clients.push(client);
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            mcp_server = %cfg.name,
+                            "MCP server list_tools failed: {}",
+                            e
+                        );
+                        if let Some(tx) = events {
+                            let _ = tx.send(RunnerEvent::Status {
+                                message: format!(
+                                    "Warning: MCP server '{}' tools/list failed: {}",
+                                    cfg.name, e
+                                ),
+                            });
+                        }
+                        client.close().await;
+                    }
+                },
+                Err(e) => {
+                    tracing::warn!(
+                        mcp_server = %cfg.name,
+                        "Failed connecting MCP server: {}",
+                        e
+                    );
+                    if let Some(tx) = events {
+                        let _ = tx.send(RunnerEvent::Status {
+                            message: format!(
+                                "Warning: Failed connecting MCP server '{}': {}",
+                                cfg.name, e
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+
+        Self {
+            clients,
+            tool_to_client,
+            tool_schemas,
+        }
+    }
+
+    async fn close_all(self) {
+        for client in self.clients {
+            client.close().await;
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum RunnerEvent {
@@ -47,7 +135,7 @@ pub enum RunnerEvent {
         text: String,
     },
     TrialCompleted {
-        trial: TrialResult,
+        trial: Box<TrialResult>,
     },
     RunFinished {
         run_id: String,
@@ -110,9 +198,10 @@ impl BenchmarkRunner {
         );
         let runs_root = self.data_dir.join("runs");
         let run_dir = runs_root.join(&run_id);
-        fs::create_dir_all(&run_dir)?;
+        tokio::fs::create_dir_all(&run_dir).await?;
 
-        let env_snap = self.monitor.environment_snapshot();
+        let mon_env = Arc::clone(&self.monitor);
+        let env_snap = tokio::task::spawn_blocking(move || mon_env.environment_snapshot()).await?;
         let sys_hash = sha256_hex(&plan.suite.system_prompt_template);
 
         let run = BenchmarkRun {
@@ -127,7 +216,95 @@ impl BenchmarkRunner {
             environment: env_snap,
             notes: plan.notes.clone(),
         };
-        self.store.insert_run(&run)?;
+        {
+            let store = self.store.clone();
+            let run_insert = run.clone();
+            tokio::task::spawn_blocking(move || store.insert_run(&run_insert)).await??;
+        }
+        tracing::info!(
+            run_id = %run_id,
+            run_name = %plan.run_name,
+            targets = plan.targets.len(),
+            prompts = plan.suite.prompts.len(),
+            "Benchmark run started"
+        );
+
+        let body_res = self
+            .execute_plan_body(&run_id, &runs_root, &run_dir, plan, cancel, &events)
+            .await;
+
+        match body_res {
+            Ok((final_status, all_trials)) => {
+                {
+                    let store = self.store.clone();
+                    let rid = run_id.clone();
+                    let st = final_status.clone();
+                    tokio::task::spawn_blocking(move || store.finish_run(&rid, &st)).await??;
+                }
+
+                let aggregated = aggregate_trials(&all_trials);
+                let summary_path = run_dir.join("run_summary.json");
+                let summary_json = serde_json::to_string_pretty(&json!({
+                    "run_id": run_id,
+                    "name": plan.run_name,
+                    "status": final_status,
+                    "aggregated": aggregated,
+                    "trial_count": all_trials.len(),
+                }))?;
+                if let Err(e) = tokio::fs::write(&summary_path, summary_json).await {
+                    tracing::warn!(
+                        run_id = %run_id,
+                        "Failed writing run_summary.json to {}: {}",
+                        summary_path.display(),
+                        e
+                    );
+                }
+
+                tracing::info!(
+                    run_id = %run_id,
+                    status = %final_status,
+                    trials = all_trials.len(),
+                    "Benchmark run finished"
+                );
+                emit(RunnerEvent::RunFinished {
+                    run_id: run_id.clone(),
+                    status: final_status.clone(),
+                });
+
+                let mut finished_run = run;
+                finished_run.status = final_status;
+                finished_run.finished_at = Some(Utc::now());
+
+                Ok(CompletedRunReport {
+                    run: finished_run,
+                    trials: all_trials,
+                    aggregated,
+                })
+            }
+            Err(err) => {
+                tracing::error!(run_id = %run_id, "Benchmark run failed with error: {}", err);
+                let store = self.store.clone();
+                let rid = run_id.clone();
+                let _ = tokio::task::spawn_blocking(move || store.finish_run(&rid, "failed")).await;
+                Err(err)
+            }
+        }
+    }
+
+    async fn execute_plan_body(
+        &self,
+        run_id: &str,
+        runs_root: &Path,
+        _run_dir: &Path,
+        plan: &BenchmarkPlan,
+        cancel: Arc<AtomicBool>,
+        events: &Option<mpsc::UnboundedSender<RunnerEvent>>,
+    ) -> Result<(String, Vec<TrialResult>)> {
+        let emit = |ev: RunnerEvent| {
+            if let Some(tx) = events {
+                let _ = tx.send(ev);
+            }
+        };
 
         let harnesses: Vec<HarnessConfig> = if plan.harnesses.is_empty() {
             vec![HarnessConfig::direct()]
@@ -140,7 +317,7 @@ impl BenchmarkRunner {
             * (plan.warmup_runs as usize + plan.suite.prompts.len() * (iters as usize));
 
         emit(RunnerEvent::RunStarted {
-            run_id: run_id.clone(),
+            run_id: run_id.to_string(),
             total_steps,
         });
 
@@ -155,6 +332,13 @@ impl BenchmarkRunner {
                 break;
             }
 
+            tracing::info!(
+                run_id = %run_id,
+                engine = %target.recipe.kind(),
+                model = %target.model_id,
+                config = %target.config_name,
+                "Preparing engine session"
+            );
             emit(RunnerEvent::Status {
                 message: format!(
                     "Preparing engine {} -> {} ({})...",
@@ -164,10 +348,26 @@ impl BenchmarkRunner {
                 ),
             });
 
-            let session = match ActiveEngineSession::prepare(target).await {
+            let prepare_res = tokio::select! {
+                res = ActiveEngineSession::prepare(target) => Some(res),
+                _ = wait_for_cancel(&cancel) => None,
+            };
+            let Some(prepare_res) = prepare_res else {
+                tracing::info!(run_id = %run_id, "Cancelled during engine preparation");
+                was_cancelled = true;
+                break;
+            };
+
+            let session = match prepare_res {
                 Ok(s) => s,
                 Err(err) => {
-                    // Record failed trials for this target so errors are visible in UI & DB
+                    tracing::error!(
+                        run_id = %run_id,
+                        model = %target.model_id,
+                        config = %target.config_name,
+                        "Engine prepare failed: {}",
+                        err
+                    );
                     emit(RunnerEvent::Status {
                         message: format!(
                             "Failed preparing {} ({}): {}",
@@ -175,23 +375,28 @@ impl BenchmarkRunner {
                         ),
                     });
                     for harness in &harnesses {
+                        step_index += plan.warmup_runs as usize;
                         for (p_idx, prompt) in plan.suite.prompts.iter().enumerate() {
-                            step_index += 1;
-                            let trial = self.record_failed_trial(
-                                &run_id,
-                                &runs_root,
-                                target,
-                                harness,
-                                p_idx,
-                                prompt,
-                                1,
-                                false,
-                                format!("Engine prepare failed: {}", err),
-                            )?;
-                            emit(RunnerEvent::TrialCompleted {
-                                trial: trial.clone(),
-                            });
-                            all_trials.push(trial);
+                            for iter in 1..=iters {
+                                step_index += 1;
+                                let trial = self
+                                    .record_failed_trial(
+                                        run_id,
+                                        runs_root,
+                                        target,
+                                        harness,
+                                        p_idx,
+                                        prompt,
+                                        iter,
+                                        false,
+                                        format!("Engine prepare failed: {}", err),
+                                    )
+                                    .await?;
+                                emit(RunnerEvent::TrialCompleted {
+                                    trial: Box::new(trial.clone()),
+                                });
+                                all_trials.push(trial);
+                            }
                         }
                     }
                     continue;
@@ -201,25 +406,40 @@ impl BenchmarkRunner {
             // Attach local intercepting telemetry proxy if any non-direct harness is selected
             let needs_proxy = harnesses.iter().any(|h| h.kind != HarnessKind::Direct);
             let proxy = if needs_proxy {
-                Some(
-                    TelemetryProxy::start(
-                        session.base_url(),
-                        target.recipe.kind() == EngineKind::LlamaCpp,
-                        None,
-                    )
-                    .await?,
+                match TelemetryProxy::start(
+                    session.base_url(),
+                    target.recipe.kind() == EngineKind::LlamaCpp,
+                    None,
                 )
+                .await
+                {
+                    Ok(p) => Some(p),
+                    Err(e) => {
+                        if let Err(te) = session.teardown().await {
+                            tracing::warn!("Session teardown error after proxy start fail: {}", te);
+                        }
+                        return Err(e);
+                    }
+                }
             } else {
                 None
             };
 
             let mut first_trial_for_target = true;
+            let mut target_err: Option<anyhow::Error> = None;
 
-            for harness in &harnesses {
+            'harness_loop: for harness in &harnesses {
                 if cancel.load(Ordering::Relaxed) {
                     was_cancelled = true;
                     break;
                 }
+
+                // Connect Direct-mode MCP servers once per harness outside trial timing & telemetry
+                let mut mcp_pool = if harness.kind == HarnessKind::Direct {
+                    Some(DirectMcpPool::connect(&plan.mcp_servers, events).await)
+                } else {
+                    None
+                };
 
                 // Optional warmup runs (excluded from aggregate metrics)
                 for w_idx in 0..plan.warmup_runs {
@@ -247,12 +467,13 @@ impl BenchmarkRunner {
                         is_warmup: true,
                     });
 
-                    let trial = self
+                    match self
                         .execute_single_trial(
-                            &run_id,
-                            &runs_root,
+                            run_id,
+                            runs_root,
                             &session,
                             proxy.as_ref(),
+                            mcp_pool.as_mut(),
                             target,
                             harness,
                             &plan.suite.system_prompt_template,
@@ -264,63 +485,98 @@ impl BenchmarkRunner {
                             true,
                             first_trial_for_target,
                             plan.telemetry_interval_ms,
-                            &events,
+                            &cancel,
+                            events,
                         )
-                        .await?;
-                    first_trial_for_target = false;
-                    emit(RunnerEvent::TrialCompleted {
-                        trial: trial.clone(),
-                    });
-                    all_trials.push(trial);
+                        .await
+                    {
+                        Ok(trial) => {
+                            first_trial_for_target = false;
+                            let trial_cancelled = trial.status == TrialStatus::Cancelled;
+                            emit(RunnerEvent::TrialCompleted {
+                                trial: Box::new(trial.clone()),
+                            });
+                            all_trials.push(trial);
+                            if trial_cancelled {
+                                was_cancelled = true;
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            target_err = Some(e);
+                            break;
+                        }
+                    }
                 }
 
                 // Measured prompt list
-                for (p_idx, prompt) in plan.suite.prompts.iter().enumerate() {
-                    for iter in 1..=iters {
-                        if cancel.load(Ordering::Relaxed) {
-                            was_cancelled = true;
-                            break;
-                        }
-                        step_index += 1;
-                        emit(RunnerEvent::TrialStarted {
-                            step_index,
-                            total_steps,
-                            model_id: target.model_id.clone(),
-                            config_name: target.config_name.clone(),
-                            harness_name: harness.name.clone(),
-                            prompt_title: prompt.title.clone(),
-                            is_warmup: false,
-                        });
+                if !was_cancelled && target_err.is_none() {
+                    'prompt_loop: for (p_idx, prompt) in plan.suite.prompts.iter().enumerate() {
+                        for iter in 1..=iters {
+                            if cancel.load(Ordering::Relaxed) {
+                                was_cancelled = true;
+                                break 'prompt_loop;
+                            }
+                            step_index += 1;
+                            emit(RunnerEvent::TrialStarted {
+                                step_index,
+                                total_steps,
+                                model_id: target.model_id.clone(),
+                                config_name: target.config_name.clone(),
+                                harness_name: harness.name.clone(),
+                                prompt_title: prompt.title.clone(),
+                                is_warmup: false,
+                            });
 
-                        let trial = self
-                            .execute_single_trial(
-                                &run_id,
-                                &runs_root,
-                                &session,
-                                proxy.as_ref(),
-                                target,
-                                harness,
-                                &plan.suite.system_prompt_template,
-                                &plan.suite.skill_files,
-                                &plan.mcp_servers,
-                                p_idx,
-                                prompt,
-                                iter,
-                                false,
-                                first_trial_for_target,
-                                plan.telemetry_interval_ms,
-                                &events,
-                            )
-                            .await?;
-                        first_trial_for_target = false;
-                        emit(RunnerEvent::TrialCompleted {
-                            trial: trial.clone(),
-                        });
-                        all_trials.push(trial);
+                            match self
+                                .execute_single_trial(
+                                    run_id,
+                                    runs_root,
+                                    &session,
+                                    proxy.as_ref(),
+                                    mcp_pool.as_mut(),
+                                    target,
+                                    harness,
+                                    &plan.suite.system_prompt_template,
+                                    &plan.suite.skill_files,
+                                    &plan.mcp_servers,
+                                    p_idx,
+                                    prompt,
+                                    iter,
+                                    false,
+                                    first_trial_for_target,
+                                    plan.telemetry_interval_ms,
+                                    &cancel,
+                                    events,
+                                )
+                                .await
+                            {
+                                Ok(trial) => {
+                                    first_trial_for_target = false;
+                                    let trial_cancelled = trial.status == TrialStatus::Cancelled;
+                                    emit(RunnerEvent::TrialCompleted {
+                                        trial: Box::new(trial.clone()),
+                                    });
+                                    all_trials.push(trial);
+                                    if trial_cancelled {
+                                        was_cancelled = true;
+                                        break 'prompt_loop;
+                                    }
+                                }
+                                Err(e) => {
+                                    target_err = Some(e);
+                                    break 'prompt_loop;
+                                }
+                            }
+                        }
                     }
-                    if was_cancelled {
-                        break;
-                    }
+                }
+
+                if let Some(pool) = mcp_pool {
+                    pool.close_all().await;
+                }
+                if target_err.is_some() || was_cancelled {
+                    break 'harness_loop;
                 }
             }
 
@@ -334,10 +590,27 @@ impl BenchmarkRunner {
                     target.model_id, target.config_name
                 ),
             });
-            let _ = session.teardown().await;
+            if let Err(e) = session.teardown().await {
+                tracing::warn!(
+                    run_id = %run_id,
+                    model = %target.model_id,
+                    "Engine teardown reported error: {}",
+                    e
+                );
+            }
+
+            if let Some(err) = target_err {
+                return Err(err);
+            }
 
             if plan.cooldown_ms > 0 && !was_cancelled {
-                tokio::time::sleep(Duration::from_millis(plan.cooldown_ms)).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(plan.cooldown_ms)) => {}
+                    _ = wait_for_cancel(&cancel) => {
+                        was_cancelled = true;
+                        break;
+                    }
+                }
             }
         }
 
@@ -346,44 +619,17 @@ impl BenchmarkRunner {
         } else {
             "completed".to_string()
         };
-        self.store.finish_run(&run_id, &final_status)?;
-
-        let aggregated = aggregate_trials(&all_trials);
-        let summary_path = run_dir.join("run_summary.json");
-        let _ = fs::write(
-            &summary_path,
-            serde_json::to_string_pretty(&json!({
-                "run_id": run_id,
-                "name": plan.run_name,
-                "status": final_status,
-                "aggregated": aggregated,
-                "trial_count": all_trials.len(),
-            }))?,
-        );
-
-        emit(RunnerEvent::RunFinished {
-            run_id: run_id.clone(),
-            status: final_status.clone(),
-        });
-
-        let mut finished_run = run;
-        finished_run.status = final_status;
-        finished_run.finished_at = Some(Utc::now());
-
-        Ok(CompletedRunReport {
-            run: finished_run,
-            trials: all_trials,
-            aggregated,
-        })
+        Ok((final_status, all_trials))
     }
 
     #[allow(clippy::too_many_arguments)]
     async fn execute_single_trial(
         &self,
         run_id: &str,
-        runs_root: &PathBuf,
+        runs_root: &Path,
         session: &ActiveEngineSession,
         proxy: Option<&TelemetryProxy>,
+        mcp_pool: Option<&mut DirectMcpPool>,
         target: &ModelTarget,
         harness: &HarnessConfig,
         suite_sys_prompt: &str,
@@ -395,23 +641,37 @@ impl BenchmarkRunner {
         is_warmup: bool,
         attach_startup_load: bool,
         telemetry_interval_ms: u64,
+        cancel: &AtomicBool,
         events: &Option<mpsc::UnboundedSender<RunnerEvent>>,
     ) -> Result<TrialResult> {
         let trial_id = Uuid::new_v4().to_string();
         let started_at = Utc::now();
 
-        let (output_dir, workspace_dir, before_hashes) = prepare_trial_workspace(
-            runs_root,
-            run_id,
-            target.recipe.kind().as_str(),
-            &target.model_id,
-            &target.config_name,
-            &harness.name,
-            prompt_idx,
-            &prompt.id,
-            iteration,
-            prompt.seed_dir.as_deref(),
-        )?;
+        let (output_dir, workspace_dir, before_hashes) = {
+            let runs_root_owned = runs_root.to_path_buf();
+            let run_id_s = run_id.to_string();
+            let engine_s = target.recipe.kind().as_str().to_string();
+            let model_s = target.model_id.clone();
+            let cfg_s = target.config_name.clone();
+            let harness_s = harness.name.clone();
+            let prompt_id_s = prompt.id.clone();
+            let seed_owned = prompt.seed_dir.clone();
+            tokio::task::spawn_blocking(move || {
+                prepare_trial_workspace(
+                    &runs_root_owned,
+                    &run_id_s,
+                    &engine_s,
+                    &model_s,
+                    &cfg_s,
+                    &harness_s,
+                    prompt_idx,
+                    &prompt_id_s,
+                    iteration,
+                    seed_owned.as_deref(),
+                )
+            })
+            .await??
+        };
 
         let sys_template = prompt
             .system_prompt_override
@@ -433,9 +693,11 @@ impl BenchmarkRunner {
             "# System Prompt\n\n{}\n\n---\n\n# User Prompt ({})\n\n{}\n",
             rendered_sys_prompt, prompt.title, prompt.prompt
         );
-        let _ = fs::write(output_dir.join("prompt.md"), &prompt_md);
+        if let Err(e) = tokio::fs::write(output_dir.join("prompt.md"), &prompt_md).await {
+            tracing::warn!(trial_id = %trial_id, "Failed writing prompt.md: {}", e);
+        }
 
-        let tel_handle = self.monitor.start_trial_recorder(telemetry_interval_ms);
+        let tel_handle = self.monitor.start_trial_recorder(telemetry_interval_ms).await;
         let t_wall_start = Instant::now();
 
         let mut turns: Vec<RawTurnCapture> = Vec::new();
@@ -445,31 +707,37 @@ impl BenchmarkRunner {
         let mut error_message: Option<String> = None;
 
         if harness.kind == HarnessKind::Direct {
-            // Optional direct MCP client tool-calling loop
-            let enabled_mcp: Vec<McpServerConfig> = mcp_servers
-                .iter()
-                .filter(|s| s.enabled)
-                .cloned()
-                .collect();
-
-            match self
-                .run_direct_with_optional_mcp(
-                    session,
-                    target,
-                    &rendered_sys_prompt,
-                    &prompt.prompt,
-                    prompt.max_tokens_override,
-                    &enabled_mcp,
-                    events,
-                )
-                .await
-            {
-                Ok((direct_turns, resp, mcp_ms)) => {
+            let direct_fut = self.run_direct_with_mcp_pool(
+                session,
+                target,
+                &rendered_sys_prompt,
+                &prompt.prompt,
+                prompt.max_tokens_override,
+                mcp_pool,
+                events,
+            );
+            let outcome = tokio::select! {
+                res = direct_fut => Some(res),
+                _ = wait_for_cancel(cancel) => None,
+            };
+            match outcome {
+                None => {
+                    status = TrialStatus::Cancelled;
+                    error_message = Some("Cancelled by user".to_string());
+                }
+                Some(Ok((direct_turns, resp, mcp_ms))) => {
                     turns = direct_turns;
                     final_response = resp;
                     mcp_tool_duration_ms = mcp_ms;
                 }
-                Err(e) => {
+                Some(Err(e)) => {
+                    tracing::warn!(
+                        trial_id = %trial_id,
+                        model = %target.model_id,
+                        prompt = %prompt.id,
+                        "Direct trial failed: {}",
+                        e
+                    );
                     status = TrialStatus::Failed;
                     error_message = Some(e.to_string());
                 }
@@ -491,16 +759,35 @@ impl BenchmarkRunner {
                 mcp_servers: mcp_servers.to_vec(),
             };
 
-            match run_external_harness(harness, &hctx).await {
-                Ok(out) => {
-                    turns = proxy_ref.captured_turns();
-                    let proxy_text = proxy_ref.last_response_text();
+            let outcome = tokio::select! {
+                res = run_external_harness(harness, &hctx) => Some(res),
+                _ = wait_for_cancel(cancel) => None,
+            };
+
+            // Deterministically wait for in-flight proxy SSE/NDJSON finalizers before reading turns
+            proxy_ref.drain_in_flight(Duration::from_secs(5)).await;
+            turns = proxy_ref.captured_turns();
+            let proxy_text = proxy_ref.last_response_text();
+
+            match outcome {
+                None => {
+                    status = TrialStatus::Cancelled;
+                    error_message = Some("Cancelled by user".to_string());
+                    final_response = proxy_text;
+                }
+                Some(Ok(out)) => {
                     final_response = if !out.extracted_response.trim().is_empty() {
                         out.extracted_response
                     } else {
                         proxy_text
                     };
                     if out.exit_code != 0 {
+                        tracing::warn!(
+                            trial_id = %trial_id,
+                            harness = %harness.name,
+                            exit_code = out.exit_code,
+                            "External harness exited non-zero"
+                        );
                         status = TrialStatus::Failed;
                         error_message = Some(format!(
                             "Harness '{}' exited with code {}: {}",
@@ -510,9 +797,15 @@ impl BenchmarkRunner {
                         ));
                     }
                 }
-                Err(e) => {
-                    turns = proxy_ref.captured_turns();
+                Some(Err(e)) => {
+                    final_response = proxy_text;
                     let msg = e.to_string();
+                    tracing::warn!(
+                        trial_id = %trial_id,
+                        harness = %harness.name,
+                        "External harness error: {}",
+                        msg
+                    );
                     status = if msg.contains("timed out") {
                         TrialStatus::Timeout
                     } else {
@@ -526,12 +819,15 @@ impl BenchmarkRunner {
         let trial_wall_ms = t_wall_start.elapsed().as_secs_f64() * 1000.0;
         let (samples, telemetry_summary) = tel_handle.stop().await;
 
-        // If llama-server / vLLM / MLX measured dedicated startup load time, attribute to first trial
+        // If llama-server / vLLM / MLX measured dedicated startup load time, attribute it to
+        // the first trial AND mark `load_excluded_from_ttft = true` so fallback prefill math
+        // does not subtract pre-started server boot time from request TTFT.
         if attach_startup_load {
             if let Some(load_ms) = session.startup_load_ms() {
                 if let Some(first) = turns.first_mut() {
                     if first.load_duration_ms.is_none() {
                         first.load_duration_ms = Some(load_ms);
+                        first.load_excluded_from_ttft = true;
                     }
                 }
             }
@@ -543,20 +839,29 @@ impl BenchmarkRunner {
             mcp_tool_duration_ms,
             &telemetry_summary,
         );
-        let manifest = scan_workspace_manifest(&output_dir, &workspace_dir, &before_hashes)?;
+        let manifest = {
+            let out_clone = output_dir.clone();
+            let ws_clone = workspace_dir.clone();
+            tokio::task::spawn_blocking(move || {
+                scan_workspace_manifest(&out_clone, &ws_clone, &before_hashes)
+            })
+            .await??
+        };
 
         // Write isolated output artifacts
-        let _ = fs::write(output_dir.join("response.md"), &final_response);
-        let _ = fs::write(
-            output_dir.join("telemetry.json"),
-            serde_json::to_string_pretty(&samples)?,
-        );
+        if let Err(e) = tokio::fs::write(output_dir.join("response.md"), &final_response).await {
+            tracing::warn!(trial_id = %trial_id, "Failed writing response.md: {}", e);
+        }
+        let samples_json = serde_json::to_string_pretty(&samples)?;
+        if let Err(e) = tokio::fs::write(output_dir.join("telemetry.json"), samples_json).await {
+            tracing::warn!(trial_id = %trial_id, "Failed writing telemetry.json: {}", e);
+        }
 
         let response_preview: String = final_response.chars().take(400).collect();
         let recipe_json = serde_json::to_string(&target.recipe).unwrap_or_else(|_| "{}".into());
 
         let trial = TrialResult {
-            id: trial_id,
+            id: trial_id.clone(),
             run_id: run_id.to_string(),
             engine: target.recipe.kind(),
             model_id: target.model_id.clone(),
@@ -580,44 +885,46 @@ impl BenchmarkRunner {
             recipe_json,
         };
 
-        let _ = fs::write(
-            output_dir.join("metadata.json"),
-            serde_json::to_string_pretty(&trial)?,
+        let meta_json = serde_json::to_string_pretty(&trial)?;
+        if let Err(e) = tokio::fs::write(output_dir.join("metadata.json"), meta_json).await {
+            tracing::warn!(trial_id = %trial_id, "Failed writing metadata.json: {}", e);
+        }
+
+        {
+            let store = self.store.clone();
+            let trial_db = trial.clone();
+            tokio::task::spawn_blocking(move || store.insert_trial(&trial_db, &samples)).await??;
+        }
+
+        tracing::info!(
+            trial_id = %trial.id,
+            model = %trial.model_id,
+            harness = %trial.harness_name,
+            prompt = %trial.prompt_id,
+            status = ?trial.status,
+            decode_tps = format_args!("{:.1}", trial.metrics.decode_tps),
+            prefill_tps = format_args!("{:.1}", trial.metrics.prefill_tps),
+            ttft_ms = format_args!("{:.0}", trial.metrics.ttft_ms),
+            "Trial completed"
         );
-        self.store.insert_trial(&trial, &samples)?;
         Ok(trial)
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn run_direct_with_optional_mcp(
+    async fn run_direct_with_mcp_pool(
         &self,
         session: &ActiveEngineSession,
         target: &ModelTarget,
         system_prompt: &str,
         user_prompt: &str,
         max_tokens_override: Option<u32>,
-        enabled_mcp: &[McpServerConfig],
+        mut mcp_pool: Option<&mut DirectMcpPool>,
         events: &Option<mpsc::UnboundedSender<RunnerEvent>>,
     ) -> Result<(Vec<RawTurnCapture>, String, f64)> {
-        // Connect to any enabled MCP servers to collect tool schemas
-        let mut mcp_clients: Vec<McpClient> = Vec::new();
-        let mut tool_to_client: HashMap<String, usize> = HashMap::new();
-        let mut tool_schemas: Vec<Value> = Vec::new();
-
-        for cfg in enabled_mcp {
-            if let Ok(mut client) = McpClient::connect(cfg).await {
-                if let Ok(descs) = client.list_tools().await {
-                    let client_idx = mcp_clients.len();
-                    for d in descs {
-                        tool_to_client.insert(d.name.clone(), client_idx);
-                        tool_schemas.push(d.to_openai_tool());
-                    }
-                    mcp_clients.push(client);
-                } else {
-                    client.close().await;
-                }
-            }
-        }
+        let tool_schemas: Vec<Value> = mcp_pool
+            .as_ref()
+            .map(|p| p.tool_schemas.clone())
+            .unwrap_or_default();
 
         let mut messages = vec![
             ChatMessage {
@@ -662,7 +969,11 @@ impl BenchmarkRunner {
                 final_text = output.content.clone();
             }
 
-            if output.tool_calls.is_empty() || mcp_clients.is_empty() {
+            let has_clients = mcp_pool
+                .as_ref()
+                .map(|p| !p.clients.is_empty())
+                .unwrap_or(false);
+            if output.tool_calls.is_empty() || !has_clients {
                 break;
             }
 
@@ -673,39 +984,37 @@ impl BenchmarkRunner {
                 tool_calls: Some(output.tool_calls.clone()),
             });
 
-            for tc in output.tool_calls {
-                let t_tool = Instant::now();
-                let tool_result = if let Some(&c_idx) = tool_to_client.get(&tc.name) {
-                    mcp_clients[c_idx]
-                        .call_tool(&tc.name, tc.arguments)
-                        .await
-                        .unwrap_or_else(|e| format!("MCP tool error: {}", e))
-                } else {
-                    format!("Unknown tool '{}'", tc.name)
-                };
-                total_mcp_ms += t_tool.elapsed().as_secs_f64() * 1000.0;
+            if let Some(pool) = mcp_pool.as_deref_mut() {
+                for tc in output.tool_calls {
+                    let t_tool = Instant::now();
+                    let tool_result = if let Some(&c_idx) = pool.tool_to_client.get(&tc.name) {
+                        pool.clients[c_idx]
+                            .call_tool(&tc.name, tc.arguments)
+                            .await
+                            .unwrap_or_else(|e| format!("MCP tool error: {}", e))
+                    } else {
+                        format!("Unknown tool '{}'", tc.name)
+                    };
+                    total_mcp_ms += t_tool.elapsed().as_secs_f64() * 1000.0;
 
-                messages.push(ChatMessage {
-                    role: "tool".to_string(),
-                    content: tool_result,
-                    tool_call_id: Some(tc.id),
-                    tool_calls: None,
-                });
+                    messages.push(ChatMessage {
+                        role: "tool".to_string(),
+                        content: tool_result,
+                        tool_call_id: Some(tc.id),
+                        tool_calls: None,
+                    });
+                }
             }
-        }
-
-        for client in mcp_clients {
-            client.close().await;
         }
 
         Ok((turns, final_text, total_mcp_ms))
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn record_failed_trial(
+    async fn record_failed_trial(
         &self,
         run_id: &str,
-        runs_root: &PathBuf,
+        runs_root: &Path,
         target: &ModelTarget,
         harness: &HarnessConfig,
         prompt_idx: usize,
@@ -714,18 +1023,30 @@ impl BenchmarkRunner {
         is_warmup: bool,
         err_msg: String,
     ) -> Result<TrialResult> {
-        let (output_dir, workspace_dir, _) = prepare_trial_workspace(
-            runs_root,
-            run_id,
-            target.recipe.kind().as_str(),
-            &target.model_id,
-            &target.config_name,
-            &harness.name,
-            prompt_idx,
-            &prompt.id,
-            iteration,
-            None,
-        )?;
+        let (output_dir, workspace_dir, _) = {
+            let runs_root_owned = runs_root.to_path_buf();
+            let run_id_s = run_id.to_string();
+            let engine_s = target.recipe.kind().as_str().to_string();
+            let model_s = target.model_id.clone();
+            let cfg_s = target.config_name.clone();
+            let harness_s = harness.name.clone();
+            let prompt_id_s = prompt.id.clone();
+            tokio::task::spawn_blocking(move || {
+                prepare_trial_workspace(
+                    &runs_root_owned,
+                    &run_id_s,
+                    &engine_s,
+                    &model_s,
+                    &cfg_s,
+                    &harness_s,
+                    prompt_idx,
+                    &prompt_id_s,
+                    iteration,
+                    None,
+                )
+            })
+            .await??
+        };
         let now = Utc::now();
         let trial = TrialResult {
             id: Uuid::new_v4().to_string(),
@@ -751,11 +1072,15 @@ impl BenchmarkRunner {
             response_preview: String::new(),
             recipe_json: serde_json::to_string(&target.recipe).unwrap_or_else(|_| "{}".into()),
         };
-        let _ = fs::write(
-            output_dir.join("metadata.json"),
-            serde_json::to_string_pretty(&trial)?,
-        );
-        self.store.insert_trial(&trial, &[])?;
+        let meta_json = serde_json::to_string_pretty(&trial)?;
+        if let Err(e) = tokio::fs::write(output_dir.join("metadata.json"), meta_json).await {
+            tracing::warn!("Failed writing failed-trial metadata.json: {}", e);
+        }
+        {
+            let store = self.store.clone();
+            let trial_db = trial.clone();
+            tokio::task::spawn_blocking(move || store.insert_trial(&trial_db, &[])).await??;
+        }
         Ok(trial)
     }
 }
@@ -768,6 +1093,7 @@ mod tests {
     use bench_core::{EngineRecipe, OllamaRecipe, PromptSuite, DEFAULT_SYSTEM_PROMPT};
     use bench_mcp::McpBenchmarkBackend;
     use std::collections::BTreeMap;
+    use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::AtomicUsize;
     use tokio::net::TcpListener;
@@ -990,6 +1316,25 @@ for line in sys.stdin:
             .await
             .unwrap();
         assert_eq!(mcp_run["status"], "completed");
+
+        // Regression: MCP backend rejects unknown engine and unknown harness instead of silent fallback
+        assert!(mcp_backend
+            .run_benchmark(json!({
+                "engine": "typo_engine",
+                "models": ["mock:0.5b"],
+                "prompts": ["hello"]
+            }))
+            .await
+            .is_err());
+        assert!(mcp_backend
+            .run_benchmark(json!({
+                "engine": "ollama",
+                "harness": "nonexistent-harness",
+                "models": ["mock:0.5b"],
+                "prompts": ["hello"]
+            }))
+            .await
+            .is_err());
 
         // Test cancellation path
         let cancel_runner = BenchmarkRunner::new(store, monitor, tmp.clone());

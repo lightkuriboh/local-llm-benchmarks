@@ -2,16 +2,38 @@ use crate::BenchmarkRunner;
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use bench_core::{
-    aggregate_trials, LlamaCppRecipe, ModelTarget, PromptItem, PromptSuite, SamplingParams,
-    DEFAULT_SYSTEM_PROMPT,
+    aggregate_trials, EngineRecipe, LlamaCppRecipe, MlxRecipe, ModelTarget, PromptItem,
+    PromptSuite, SamplingParams, VllmRecipe, DEFAULT_SYSTEM_PROMPT,
 };
 use bench_engines::ollama::discover_ollama_models;
-use bench_harness::{default_harness_presets, detect_harness_availability, discover_zed_external_agents};
+use bench_harness::{
+    default_harness_presets, detect_harness_availability, discover_zed_external_agents,
+    find_harness_preset,
+};
 use bench_mcp::McpBenchmarkBackend;
 use serde_json::{json, Value};
-use std::fs;
+use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+
+const MAX_INSPECT_FILE_BYTES: usize = 512 * 1024;
+
+async fn read_capped_text(path: &Path) -> Option<String> {
+    let text = tokio::fs::read_to_string(path).await.ok()?;
+    if text.len() <= MAX_INSPECT_FILE_BYTES {
+        return Some(text);
+    }
+    let mut end = MAX_INSPECT_FILE_BYTES;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(format!(
+        "{}\n\n... [truncated to {} bytes out of {} total]",
+        &text[..end],
+        end,
+        text.len()
+    ))
+}
 
 pub struct RunnerMcpBackend {
     runner: Arc<BenchmarkRunner>,
@@ -33,11 +55,15 @@ impl McpBenchmarkBackend for RunnerMcpBackend {
         let filter = engine_filter.unwrap_or_else(|| "all".to_string());
         let mut ollama_models = Vec::new();
         if filter == "all" || filter == "ollama" || filter == "llamacpp" {
-            ollama_models = discover_ollama_models(&self.ollama_url)
-                .await
-                .unwrap_or_default();
+            match discover_ollama_models(&self.ollama_url).await {
+                Ok(list) => ollama_models = list,
+                Err(e) => tracing::debug!("MCP list_models Ollama discovery failed: {}", e),
+            }
         }
-        let saved_targets = self.runner.store().load_saved_targets().unwrap_or_default();
+        let store = self.runner.store().clone();
+        let saved_targets = tokio::task::spawn_blocking(move || store.load_saved_targets())
+            .await?
+            .unwrap_or_default();
         Ok(json!({
             "ollama_discovered": ollama_models,
             "saved_recipes": saved_targets,
@@ -45,8 +71,13 @@ impl McpBenchmarkBackend for RunnerMcpBackend {
     }
 
     async fn get_hardware_status(&self) -> Result<Value> {
-        let env = self.runner.monitor().environment_snapshot();
-        let sample = self.runner.monitor().sample(0.0);
+        let monitor = Arc::clone(self.runner.monitor());
+        let (env, sample) = tokio::task::spawn_blocking(move || {
+            let env = monitor.environment_snapshot();
+            let sample = monitor.sample(0.0);
+            (env, sample)
+        })
+        .await?;
         Ok(json!({
             "environment": env,
             "live_sample": sample,
@@ -54,13 +85,19 @@ impl McpBenchmarkBackend for RunnerMcpBackend {
     }
 
     async fn list_recipes(&self) -> Result<Value> {
-        let saved = self.runner.store().load_saved_targets().unwrap_or_default();
+        let store = self.runner.store().clone();
+        let saved = tokio::task::spawn_blocking(move || store.load_saved_targets())
+            .await?
+            .unwrap_or_default();
         Ok(json!({ "recipes": saved }))
     }
 
     async fn list_harnesses(&self) -> Result<Value> {
         let mut presets = default_harness_presets();
-        let saved = self.runner.store().load_saved_harnesses().unwrap_or_default();
+        let store = self.runner.store().clone();
+        let saved = tokio::task::spawn_blocking(move || store.load_saved_harnesses())
+            .await?
+            .unwrap_or_default();
         for s in saved {
             if let Some(slot) = presets.iter_mut().find(|p| p.name == s.name) {
                 *slot = s;
@@ -133,22 +170,64 @@ impl McpBenchmarkBackend for RunnerMcpBackend {
             ..Default::default()
         };
 
+        let engine_norm = engine.trim().to_ascii_lowercase();
         let mut targets = Vec::new();
         for m in models {
-            let mut t = if engine == "llamacpp" {
-                let mut recipe = LlamaCppRecipe::default();
-                recipe.model_source = if m.ends_with(".gguf") || m.starts_with('/') {
-                    m.clone()
-                } else {
-                    format!("ollama://{}", m)
-                };
-                ModelTarget::llamacpp(m, "mcp-llamacpp", recipe)
-            } else {
-                let mut t = ModelTarget::ollama(m, "default");
-                if let bench_core::EngineRecipe::Ollama(ref mut r) = t.recipe {
-                    r.base_url = self.ollama_url.clone();
+            let mut t = match engine_norm.as_str() {
+                "ollama" => {
+                    let mut t = ModelTarget::ollama(&m, "default");
+                    if let EngineRecipe::Ollama(ref mut r) = t.recipe {
+                        r.base_url = self.ollama_url.clone();
+                    }
+                    t
                 }
-                t
+                "llamacpp" | "llama.cpp" => {
+                    let model_source = if m.ends_with(".gguf")
+                        || m.starts_with("ollama://")
+                        || Path::new(&m).is_absolute()
+                    {
+                        m.clone()
+                    } else {
+                        format!("ollama://{}", m)
+                    };
+                    let recipe = LlamaCppRecipe {
+                        model_source,
+                        ..Default::default()
+                    };
+                    ModelTarget::llamacpp(m, "mcp-llamacpp", recipe)
+                }
+                "vllm" => {
+                    let recipe = VllmRecipe {
+                        model: m.clone(),
+                        ..Default::default()
+                    };
+                    ModelTarget {
+                        id: format!("vllm:{}:mcp-vllm", m),
+                        config_name: "mcp-vllm".into(),
+                        model_id: m,
+                        recipe: EngineRecipe::Vllm(recipe),
+                        sampling: sampling.clone(),
+                    }
+                }
+                "mlx" => {
+                    let recipe = MlxRecipe {
+                        model: m.clone(),
+                        ..Default::default()
+                    };
+                    ModelTarget {
+                        id: format!("mlx:{}:mcp-mlx", m),
+                        config_name: "mcp-mlx".into(),
+                        model_id: m,
+                        recipe: EngineRecipe::Mlx(recipe),
+                        sampling: sampling.clone(),
+                    }
+                }
+                other => {
+                    return Err(anyhow!(
+                        "Unknown engine '{}'. Expected one of: ollama, llamacpp, vllm, mlx",
+                        other
+                    ));
+                }
             };
             t.sampling = sampling.clone();
             targets.push(t);
@@ -168,10 +247,31 @@ impl McpBenchmarkBackend for RunnerMcpBackend {
             })
             .collect();
 
-        let harness = default_harness_presets()
-            .into_iter()
-            .find(|h| h.name == harness_name)
-            .unwrap_or_else(bench_core::HarnessConfig::direct);
+        let store = self.runner.store().clone();
+        let (saved_harnesses, saved_mcp) = tokio::task::spawn_blocking(move || {
+            (
+                store.load_saved_harnesses().unwrap_or_default(),
+                store.load_saved_mcp_servers().unwrap_or_default(),
+            )
+        })
+        .await?;
+
+        let mut all_harnesses = default_harness_presets();
+        for s in saved_harnesses {
+            if let Some(slot) = all_harnesses.iter_mut().find(|p| p.name == s.name) {
+                *slot = s;
+            } else {
+                all_harnesses.push(s);
+            }
+        }
+        let harness = find_harness_preset(&all_harnesses, harness_name).ok_or_else(|| {
+            let names: Vec<&str> = all_harnesses.iter().map(|h| h.name.as_str()).collect();
+            anyhow!(
+                "Unknown harness '{}'. Available harnesses: {}",
+                harness_name,
+                names.join(", ")
+            )
+        })?;
 
         let plan = bench_core::BenchmarkPlan {
             run_name,
@@ -185,7 +285,7 @@ impl McpBenchmarkBackend for RunnerMcpBackend {
             },
             targets,
             harnesses: vec![harness],
-            mcp_servers: Vec::new(),
+            mcp_servers: saved_mcp,
             iterations: 1,
             warmup_runs: 0,
             cooldown_ms: 500,
@@ -205,12 +305,15 @@ impl McpBenchmarkBackend for RunnerMcpBackend {
     }
 
     async fn list_runs(&self, limit: usize) -> Result<Value> {
-        let runs = self.runner.store().list_runs(limit)?;
+        let store = self.runner.store().clone();
+        let runs = tokio::task::spawn_blocking(move || store.list_runs(limit)).await??;
         Ok(json!({ "runs": runs }))
     }
 
     async fn get_run_metrics(&self, run_id: &str) -> Result<Value> {
-        let trials = self.runner.store().get_trials_for_run(run_id)?;
+        let store = self.runner.store().clone();
+        let rid = run_id.to_string();
+        let trials = tokio::task::spawn_blocking(move || store.get_trials_for_run(&rid)).await??;
         let aggregated = aggregate_trials(&trials);
         Ok(json!({
             "run_id": run_id,
@@ -220,31 +323,36 @@ impl McpBenchmarkBackend for RunnerMcpBackend {
     }
 
     async fn compare_runs(&self, run_ids: Vec<String>) -> Result<Value> {
-        let mut combined = Vec::new();
-        for rid in run_ids {
-            let trials = self.runner.store().get_trials_for_run(&rid)?;
-            let agg = aggregate_trials(&trials);
-            combined.push(json!({
-                "run_id": rid,
-                "aggregated": agg,
-            }));
-        }
+        let store = self.runner.store().clone();
+        let combined = tokio::task::spawn_blocking(move || -> Result<Vec<Value>> {
+            let mut out = Vec::with_capacity(run_ids.len());
+            for rid in run_ids {
+                let trials = store.get_trials_for_run(&rid)?;
+                let agg = aggregate_trials(&trials);
+                out.push(json!({
+                    "run_id": rid,
+                    "aggregated": agg,
+                }));
+            }
+            Ok(out)
+        })
+        .await??;
         Ok(json!({ "comparisons": combined }))
     }
 
     async fn inspect_output(&self, trial_id: &str, include_response: bool) -> Result<Value> {
-        let trial = self
-            .runner
-            .store()
-            .get_trial_by_id(trial_id)?
+        let store = self.runner.store().clone();
+        let tid = trial_id.to_string();
+        let trial = tokio::task::spawn_blocking(move || store.get_trial_by_id(&tid))
+            .await??
             .ok_or_else(|| anyhow!("Trial '{}' not found", trial_id))?;
         let response_text = if include_response {
-            fs::read_to_string(trial.output_dir.join("response.md")).ok()
+            read_capped_text(&trial.output_dir.join("response.md")).await
         } else {
             None
         };
-        let prompt_text = fs::read_to_string(trial.output_dir.join("prompt.md")).ok();
-        let proxy_trace = fs::read_to_string(trial.output_dir.join("proxy_trace.jsonl")).ok();
+        let prompt_text = read_capped_text(&trial.output_dir.join("prompt.md")).await;
+        let proxy_trace = read_capped_text(&trial.output_dir.join("proxy_trace.jsonl")).await;
 
         Ok(json!({
             "trial_id": trial.id,
