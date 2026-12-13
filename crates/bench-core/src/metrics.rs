@@ -1,6 +1,6 @@
 use crate::models::{
-    AggregatedMetrics, EngineKind, GpuTelemetrySummary, TelemetrySample, TelemetrySummary,
-    TokenCountSource, TrialMetrics, TrialResult, TrialStatus,
+    AggregatedMetrics, EngineKind, GpuRunConfig, GpuSelectionMode, GpuTelemetrySummary,
+    TelemetrySample, TelemetrySummary, TokenCountSource, TrialMetrics, TrialResult, TrialStatus,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -15,6 +15,9 @@ pub struct RawTurnCapture {
     /// subtracts `load_duration_ms` from `ttft_ms`.
     #[serde(default)]
     pub load_excluded_from_ttft: bool,
+    /// Optional server startup readiness duration (ms) when an isolated engine server was booted.
+    #[serde(default)]
+    pub server_startup_ms: Option<f64>,
     pub ttft_ms: f64,
     pub engine_prefill_ms: Option<f64>,
     pub engine_decode_ms: Option<f64>,
@@ -260,6 +263,7 @@ pub fn compute_trial_metrics(
     }
 
     let mut load_ms = 0.0_f64;
+    let mut server_startup_ms = 0.0_f64;
     let mut prefill_ms = 0.0_f64;
     let mut decode_ms = 0.0_f64;
     let mut llm_e2e_sum_ms = 0.0_f64;
@@ -277,6 +281,9 @@ pub fn compute_trial_metrics(
     for t in turns {
         let l = t.load_duration_ms.unwrap_or(0.0);
         load_ms += l;
+        if let Some(ss) = t.server_startup_ms {
+            server_startup_ms = server_startup_ms.max(ss);
+        }
         let p_ms = t.engine_prefill_ms.unwrap_or_else(|| {
             if t.load_excluded_from_ttft {
                 t.ttft_ms.max(0.0)
@@ -400,6 +407,7 @@ pub fn compute_trial_metrics(
 
     TrialMetrics {
         load_duration_ms: load_ms,
+        server_startup_ms,
         ttft_ms,
         prefill_duration_ms: prefill_ms,
         decode_duration_ms: decode_ms,
@@ -430,33 +438,86 @@ pub fn compute_trial_metrics(
         joules_per_1k_tokens,
         tokens_per_watt,
         tokens_per_gb_vram,
+        non_selected_gpu_max_vram_delta_mib: None,
+        non_selected_gpu_max_util_pct: None,
     }
+}
+
+/// Audit per-GPU hardware telemetry against `gpu_config` to verify that non-selected GPUs did not
+/// allocate VRAM or execute compute kernels during Single/Multi/CpuOnly isolated runs.
+pub fn apply_gpu_isolation_audit(
+    metrics: &mut TrialMetrics,
+    telemetry: &TelemetrySummary,
+    gpu_config: Option<&GpuRunConfig>,
+) {
+    let Some(cfg) = gpu_config else {
+        return;
+    };
+    if cfg.mode == GpuSelectionMode::Auto {
+        return;
+    }
+    let mut max_delta: Option<f64> = None;
+    let mut max_util: Option<f32> = None;
+    for g in &telemetry.gpus {
+        let is_selected =
+            cfg.mode != GpuSelectionMode::CpuOnly && cfg.gpu_indices.contains(&g.index);
+        if !is_selected {
+            max_delta = Some(max_delta.map_or(g.vram_delta_mib, |cur| cur.max(g.vram_delta_mib)));
+            max_util = Some(max_util.map_or(g.gpu_util_peak_pct, |cur| {
+                cur.max(g.gpu_util_peak_pct)
+            }));
+        }
+    }
+    metrics.non_selected_gpu_max_vram_delta_mib = max_delta;
+    metrics.non_selected_gpu_max_util_pct = max_util;
 }
 
 type TrialGroupKey = (String, String, String, String);
 type TrialGroupBucket<'a> = (EngineKind, Vec<&'a TrialResult>);
 
-/// Group trial results by `(engine, model_id, config_name, harness_name)` (excluding warmups)
+/// Group trial results by `(engine, model_id, config_name, harness_name)` (excluding warmups from
+/// throughput averages while still preserving cold-load & server-startup measurements across warmups)
 /// and compute aggregated suite metrics across all prompts.
 pub fn aggregate_trials(trials: &[TrialResult]) -> Vec<AggregatedMetrics> {
     let mut groups: BTreeMap<TrialGroupKey, TrialGroupBucket<'_>> = BTreeMap::new();
+    let mut cold_load_by_group: BTreeMap<TrialGroupKey, (f64, f64)> = BTreeMap::new();
 
-    for t in trials.iter().filter(|t| !t.is_warmup) {
+    for t in trials {
         let key = (
             t.engine.as_str().to_string(),
             t.model_id.clone(),
             t.config_name.clone(),
             t.harness_name.clone(),
         );
-        groups
-            .entry(key)
-            .or_insert_with(|| (t.engine, Vec::new()))
-            .1
-            .push(t);
+        let entry = cold_load_by_group.entry(key.clone()).or_insert((0.0, 0.0));
+        entry.0 = entry.0.max(t.metrics.load_duration_ms);
+        entry.1 = entry.1.max(t.metrics.server_startup_ms);
+
+        if !t.is_warmup {
+            groups
+                .entry(key)
+                .or_insert_with(|| (t.engine, Vec::new()))
+                .1
+                .push(t);
+        }
     }
 
     let mut out = Vec::new();
-    for ((_, model_id, config_name, harness_name), (engine, items)) in groups {
+    for (key, (engine, items)) in groups {
+        let (_, model_id, config_name, harness_name) = &key;
+        let (cold_load_duration_ms, server_startup_ms) =
+            cold_load_by_group.get(&key).copied().unwrap_or((0.0, 0.0));
+        let gpu_cfg = items.iter().find_map(|t| t.gpu_config.as_ref());
+        let gpu_profile = gpu_cfg
+            .map(|c| {
+                if c.profile_name.is_empty() {
+                    c.mode.as_str().to_string()
+                } else {
+                    c.profile_name.clone()
+                }
+            })
+            .unwrap_or_else(|| "auto".to_string());
+        let selected_gpus = gpu_cfg.map(|c| c.gpu_indices.clone()).unwrap_or_default();
         let attempted = items.len();
         let succeeded: Vec<&TrialResult> = items
             .iter()
@@ -555,13 +616,24 @@ pub fn aggregate_trials(trials: &[TrialResult]) -> Vec<AggregatedMetrics> {
             Some(mean(&tpw_vals))
         };
 
+        let non_selected_gpu_max_vram_delta_mib = succeeded
+            .iter()
+            .filter_map(|t| t.metrics.non_selected_gpu_max_vram_delta_mib)
+            .reduce(f64::max);
+        let non_selected_gpu_max_util_pct = succeeded
+            .iter()
+            .filter_map(|t| t.metrics.non_selected_gpu_max_util_pct)
+            .reduce(f32::max);
+
         let total_files_created: usize = succeeded.iter().map(|t| t.files_created.len()).sum();
 
         out.push(AggregatedMetrics {
             engine,
-            model_id,
-            config_name,
-            harness_name,
+            model_id: model_id.clone(),
+            config_name: config_name.clone(),
+            harness_name: harness_name.clone(),
+            gpu_profile,
+            selected_gpus,
             trials_attempted: attempted,
             trials_succeeded: succ_count,
             success_rate_pct,
@@ -580,6 +652,8 @@ pub fn aggregate_trials(trials: &[TrialResult]) -> Vec<AggregatedMetrics> {
             p95_ttft_ms: percentile_sorted(&ttft_vals, 95.0),
             mean_itl_p95_ms: mean(&itl_p95_vals),
             mean_load_duration_ms: mean(&load_vals),
+            cold_load_duration_ms,
+            server_startup_ms,
             total_e2e_duration_ms: total_e2e_ms,
             total_prompt_tokens,
             total_cached_prompt_tokens,
@@ -589,6 +663,8 @@ pub fn aggregate_trials(trials: &[TrialResult]) -> Vec<AggregatedMetrics> {
             total_energy_joules,
             agg_tokens_per_joule,
             mean_tokens_per_watt,
+            non_selected_gpu_max_vram_delta_mib,
+            non_selected_gpu_max_util_pct,
             total_files_created,
         });
     }
@@ -680,6 +756,8 @@ mod tests {
             gpus: vec![
                 GpuSnapshot {
                     index: 0,
+                    uuid: None,
+                    pci_bus_id: None,
                     name: "GPU0".into(),
                     vendor: "NVIDIA".into(),
                     vram_used_mib: 500.0,
@@ -693,6 +771,8 @@ mod tests {
                 },
                 GpuSnapshot {
                     index: 1,
+                    uuid: None,
+                    pci_bus_id: None,
                     name: "GPU1".into(),
                     vendor: "AMD".into(),
                     vram_used_mib: 100.0,
@@ -716,6 +796,8 @@ mod tests {
             gpus: vec![
                 GpuSnapshot {
                     index: 0,
+                    uuid: None,
+                    pci_bus_id: None,
                     name: "GPU0".into(),
                     vendor: "NVIDIA".into(),
                     vram_used_mib: 2500.0,
@@ -729,6 +811,8 @@ mod tests {
                 },
                 GpuSnapshot {
                     index: 1,
+                    uuid: None,
+                    pci_bus_id: None,
                     name: "GPU1".into(),
                     vendor: "AMD".into(),
                     vram_used_mib: 200.0,
@@ -825,6 +909,7 @@ mod tests {
                 output_bytes_written: 10,
                 response_preview: "hi".into(),
                 recipe_json: "{}".into(),
+                gpu_config: None,
             }
         };
 
@@ -920,6 +1005,7 @@ mod tests {
             output_bytes_written: 0,
             response_preview: String::new(),
             recipe_json: "{}".into(),
+            gpu_config: None,
         };
         let agg = aggregate_trials(&[mk("t1", 50, Some(100.0)), mk("t2", 500, None)]);
         assert_eq!(agg.len(), 1);
@@ -927,5 +1013,137 @@ mod tests {
         assert!((agg[0].agg_tokens_per_joule.unwrap() - 0.5).abs() < 1e-6);
         // All prompt tokens cached => weighted_prefill_tps must be 0.0
         assert_eq!(agg[0].weighted_prefill_tps, 0.0);
+    }
+
+    #[test]
+    fn test_gpu_isolation_audit_and_cold_load_aggregation() {
+        use crate::models::{GpuRunConfig, GpuSelectionMode, GpuTelemetrySummary};
+        use chrono::Utc;
+        use std::path::PathBuf;
+
+        let tel = TelemetrySummary {
+            gpus: vec![
+                GpuTelemetrySummary {
+                    index: 0,
+                    name: "RTX 3080 Ti".into(),
+                    vram_baseline_mib: 500.0,
+                    vram_peak_mib: 9200.0,
+                    vram_mean_mib: 9000.0,
+                    vram_delta_mib: 8700.0,
+                    vram_total_mib: 16384.0,
+                    gpu_util_mean_pct: 92.0,
+                    gpu_util_peak_pct: 100.0,
+                    mem_util_mean_pct: 80.0,
+                    mem_util_peak_pct: 95.0,
+                    power_mean_watts: Some(140.0),
+                    power_peak_watts: Some(150.0),
+                    energy_joules: Some(280.0),
+                    temp_peak_celsius: Some(74.0),
+                    gpu_clock_mean_mhz: Some(1650.0),
+                },
+                GpuTelemetrySummary {
+                    index: 1,
+                    name: "RTX 3090".into(),
+                    vram_baseline_mib: 120.0,
+                    vram_peak_mib: 122.0,
+                    vram_mean_mib: 121.0,
+                    vram_delta_mib: 2.0,
+                    vram_total_mib: 24576.0,
+                    gpu_util_mean_pct: 0.0,
+                    gpu_util_peak_pct: 1.0,
+                    mem_util_mean_pct: 0.0,
+                    mem_util_peak_pct: 0.0,
+                    power_mean_watts: Some(7.0),
+                    power_peak_watts: Some(8.0),
+                    energy_joules: Some(14.0),
+                    temp_peak_celsius: Some(36.0),
+                    gpu_clock_mean_mhz: Some(210.0),
+                },
+            ],
+            total_vram_peak_mib: 9322.0,
+            total_energy_joules: Some(294.0),
+            ..Default::default()
+        };
+
+        let gpu0_cfg = GpuRunConfig {
+            profile_name: "gpu0-rtx3080ti".into(),
+            mode: GpuSelectionMode::Single,
+            gpu_indices: vec![0],
+            ..Default::default()
+        };
+        let mut m = TrialMetrics::default();
+        apply_gpu_isolation_audit(&mut m, &tel, Some(&gpu0_cfg));
+        assert!((m.non_selected_gpu_max_vram_delta_mib.unwrap() - 2.0).abs() < 1e-6);
+        assert!((m.non_selected_gpu_max_util_pct.unwrap() - 1.0).abs() < 1e-6);
+
+        // Multi-GPU covering all GPUs has no non-selected GPU
+        let multi_cfg = GpuRunConfig {
+            profile_name: "multi-gpu".into(),
+            mode: GpuSelectionMode::Multi,
+            gpu_indices: vec![0, 1],
+            ..Default::default()
+        };
+        let mut m_multi = TrialMetrics::default();
+        apply_gpu_isolation_audit(&mut m_multi, &tel, Some(&multi_cfg));
+        assert_eq!(m_multi.non_selected_gpu_max_vram_delta_mib, None);
+        assert_eq!(m_multi.non_selected_gpu_max_util_pct, None);
+
+        // Warmup captures cold load + server startup, measured trial captures steady-state throughput
+        let warmup = TrialResult {
+            id: "w1".into(),
+            run_id: "r_iso".into(),
+            engine: EngineKind::Ollama,
+            model_id: "gemma4:e2b".into(),
+            config_name: "gpu0-rtx3080ti".into(),
+            harness_name: "direct".into(),
+            prompt_id: "warmup_1".into(),
+            prompt_title: "Warmup".into(),
+            iteration: 1,
+            is_warmup: true,
+            status: TrialStatus::Succeeded,
+            error_message: None,
+            started_at: Utc::now(),
+            finished_at: Utc::now(),
+            metrics: TrialMetrics {
+                server_startup_ms: 420.0,
+                load_duration_ms: 1850.0,
+                completion_tokens: 1,
+                decode_duration_ms: 50.0,
+                ..Default::default()
+            },
+            telemetry: tel.clone(),
+            output_dir: PathBuf::from("/tmp/o"),
+            workspace_dir: PathBuf::from("/tmp/w"),
+            files_created: Vec::new(),
+            output_bytes_written: 0,
+            response_preview: String::new(),
+            recipe_json: "{}".into(),
+            gpu_config: Some(gpu0_cfg.clone()),
+        };
+        let mut measured = warmup.clone();
+        measured.id = "t1".into();
+        measured.prompt_id = "p1".into();
+        measured.is_warmup = false;
+        measured.metrics = TrialMetrics {
+            server_startup_ms: 0.0,
+            load_duration_ms: 12.0,
+            prompt_tokens: 200,
+            completion_tokens: 200,
+            prefill_duration_ms: 100.0,
+            decode_duration_ms: 2000.0,
+            e2e_duration_ms: 2100.0,
+            non_selected_gpu_max_vram_delta_mib: Some(2.0),
+            non_selected_gpu_max_util_pct: Some(1.0),
+            ..Default::default()
+        };
+
+        let agg = aggregate_trials(&[warmup, measured]);
+        assert_eq!(agg.len(), 1);
+        assert_eq!(agg[0].trials_succeeded, 1);
+        assert_eq!(agg[0].gpu_profile, "gpu0-rtx3080ti");
+        assert_eq!(agg[0].selected_gpus, vec![0]);
+        assert!((agg[0].cold_load_duration_ms - 1850.0).abs() < 1e-6);
+        assert!((agg[0].server_startup_ms - 420.0).abs() < 1e-6);
+        assert!((agg[0].non_selected_gpu_max_vram_delta_mib.unwrap() - 2.0).abs() < 1e-6);
     }
 }

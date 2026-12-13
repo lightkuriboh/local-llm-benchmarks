@@ -1,6 +1,7 @@
 use crate::models::{
-    BenchmarkRun, EngineKind, HardwareEnvironment, HarnessConfig, McpServerConfig, ModelTarget,
-    PromptSuite, TelemetrySample, TelemetrySummary, TrialMetrics, TrialResult, TrialStatus,
+    BenchmarkRun, EngineKind, GpuRunConfig, HardwareEnvironment, HarnessConfig, McpServerConfig,
+    ModelTarget, PromptSuite, TelemetrySample, TelemetrySummary, TrialMetrics, TrialResult,
+    TrialStatus,
 };
 use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, Utc};
@@ -42,6 +43,7 @@ type RawTrialRow = (
     String,
     String,
     i64,
+    String,
     String,
     String,
 );
@@ -125,7 +127,8 @@ impl BenchmarkStore {
                 files_created_json TEXT NOT NULL,
                 output_bytes_written INTEGER NOT NULL DEFAULT 0,
                 response_preview TEXT NOT NULL DEFAULT '',
-                recipe_json TEXT NOT NULL DEFAULT '{}'
+                recipe_json TEXT NOT NULL DEFAULT '{}',
+                gpu_config_json TEXT NOT NULL DEFAULT ''
             );
 
             CREATE INDEX IF NOT EXISTS idx_trials_run_id ON trial_results(run_id);
@@ -149,6 +152,22 @@ impl BenchmarkStore {
             );
             ",
         )?;
+        // Backwards-compatible additive migration for existing SQLite databases
+        let has_gpu_col = {
+            let mut stmt = conn.prepare("PRAGMA table_info(trial_results)")?;
+            let cols: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(1))?
+                .filter_map(|r| r.ok())
+                .collect();
+            cols.iter().any(|c| c == "gpu_config_json")
+        };
+        if !has_gpu_col {
+            conn.execute(
+                "ALTER TABLE trial_results ADD COLUMN gpu_config_json TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+            tracing::info!("Migrated SQLite trial_results table with gpu_config_json column");
+        }
         Ok(())
     }
 
@@ -171,6 +190,22 @@ impl BenchmarkStore {
                 run.notes,
             ],
         )?;
+        // Backwards-compatible additive migration for existing SQLite databases
+        let has_gpu_col = {
+            let mut stmt = conn.prepare("PRAGMA table_info(trial_results)")?;
+            let cols: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(1))?
+                .filter_map(|r| r.ok())
+                .collect();
+            cols.iter().any(|c| c == "gpu_config_json")
+        };
+        if !has_gpu_col {
+            conn.execute(
+                "ALTER TABLE trial_results ADD COLUMN gpu_config_json TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+            tracing::info!("Migrated SQLite trial_results table with gpu_config_json column");
+        }
         Ok(())
     }
 
@@ -180,19 +215,39 @@ impl BenchmarkStore {
             "UPDATE benchmark_runs SET finished_at = ?1, status = ?2 WHERE id = ?3",
             params![Utc::now().to_rfc3339(), status, run_id],
         )?;
+        // Backwards-compatible additive migration for existing SQLite databases
+        let has_gpu_col = {
+            let mut stmt = conn.prepare("PRAGMA table_info(trial_results)")?;
+            let cols: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(1))?
+                .filter_map(|r| r.ok())
+                .collect();
+            cols.iter().any(|c| c == "gpu_config_json")
+        };
+        if !has_gpu_col {
+            conn.execute(
+                "ALTER TABLE trial_results ADD COLUMN gpu_config_json TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+            tracing::info!("Migrated SQLite trial_results table with gpu_config_json column");
+        }
         Ok(())
     }
 
     pub fn insert_trial(&self, trial: &TrialResult, samples: &[TelemetrySample]) -> Result<()> {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction()?;
+        let gpu_config_json = match &trial.gpu_config {
+            Some(cfg) => serde_json::to_string(cfg)?,
+            None => String::new(),
+        };
         tx.execute(
             "INSERT INTO trial_results
              (id, run_id, engine, model_id, config_name, harness_name, prompt_id, prompt_title,
               iteration, is_warmup, status, error_message, started_at, finished_at,
               metrics_json, telemetry_json, output_dir, workspace_dir, files_created_json,
-              output_bytes_written, response_preview, recipe_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+              output_bytes_written, response_preview, recipe_json, gpu_config_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
             params![
                 trial.id,
                 trial.run_id,
@@ -216,6 +271,7 @@ impl BenchmarkStore {
                 trial.output_bytes_written as i64,
                 trial.response_preview,
                 trial.recipe_json,
+                gpu_config_json,
             ],
         )?;
 
@@ -340,6 +396,7 @@ impl BenchmarkStore {
             row.get(19)?,
             row.get(20)?,
             row.get(21)?,
+            row.get(22)?,
         ))
     }
 
@@ -367,6 +424,7 @@ impl BenchmarkStore {
             output_bytes,
             response_preview,
             recipe_json,
+            gpu_config_json,
         ) = raw;
 
         let engine = match engine_s.as_str() {
@@ -430,6 +488,18 @@ impl BenchmarkStore {
             }
         };
 
+        let gpu_config: Option<GpuRunConfig> = if gpu_config_json.trim().is_empty() {
+            None
+        } else {
+            match serde_json::from_str::<GpuRunConfig>(&gpu_config_json) {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    tracing::warn!("Trial '{}' has invalid gpu_config_json: {}", id, e);
+                    None
+                }
+            }
+        };
+
         Ok(TrialResult {
             id,
             run_id,
@@ -453,6 +523,7 @@ impl BenchmarkStore {
             output_bytes_written: output_bytes.max(0) as u64,
             response_preview,
             recipe_json,
+            gpu_config,
         })
     }
 
@@ -462,7 +533,7 @@ impl BenchmarkStore {
             "SELECT id, run_id, engine, model_id, config_name, harness_name, prompt_id, prompt_title,
                     iteration, is_warmup, status, error_message, started_at, finished_at,
                     metrics_json, telemetry_json, output_dir, workspace_dir, files_created_json,
-                    output_bytes_written, response_preview, recipe_json
+                    output_bytes_written, response_preview, recipe_json, gpu_config_json
              FROM trial_results
              WHERE run_id = ?1
              ORDER BY started_at ASC",
@@ -483,7 +554,7 @@ impl BenchmarkStore {
                 "SELECT id, run_id, engine, model_id, config_name, harness_name, prompt_id, prompt_title,
                         iteration, is_warmup, status, error_message, started_at, finished_at,
                         metrics_json, telemetry_json, output_dir, workspace_dir, files_created_json,
-                        output_bytes_written, response_preview, recipe_json
+                        output_bytes_written, response_preview, recipe_json, gpu_config_json
                  FROM trial_results
                  WHERE id = ?1",
                 params![trial_id],
@@ -532,6 +603,22 @@ impl BenchmarkStore {
              ON CONFLICT(kind, name) DO UPDATE SET payload_json = excluded.payload_json, updated_at = excluded.updated_at",
             params![kind, name, serde_json::to_string(value)?, Utc::now().to_rfc3339()],
         )?;
+        // Backwards-compatible additive migration for existing SQLite databases
+        let has_gpu_col = {
+            let mut stmt = conn.prepare("PRAGMA table_info(trial_results)")?;
+            let cols: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(1))?
+                .filter_map(|r| r.ok())
+                .collect();
+            cols.iter().any(|c| c == "gpu_config_json")
+        };
+        if !has_gpu_col {
+            conn.execute(
+                "ALTER TABLE trial_results ADD COLUMN gpu_config_json TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+            tracing::info!("Migrated SQLite trial_results table with gpu_config_json column");
+        }
         Ok(())
     }
 
@@ -567,6 +654,22 @@ impl BenchmarkStore {
             "DELETE FROM saved_configs WHERE kind = ?1 AND name = ?2",
             params![kind, name],
         )?;
+        // Backwards-compatible additive migration for existing SQLite databases
+        let has_gpu_col = {
+            let mut stmt = conn.prepare("PRAGMA table_info(trial_results)")?;
+            let cols: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(1))?
+                .filter_map(|r| r.ok())
+                .collect();
+            cols.iter().any(|c| c == "gpu_config_json")
+        };
+        if !has_gpu_col {
+            conn.execute(
+                "ALTER TABLE trial_results ADD COLUMN gpu_config_json TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+            tracing::info!("Migrated SQLite trial_results table with gpu_config_json column");
+        }
         Ok(())
     }
 
@@ -596,6 +699,8 @@ impl BenchmarkStore {
             "engine",
             "model_id",
             "config_name",
+            "gpu_profile",
+            "selected_gpus",
             "harness_name",
             "prompt_id",
             "iteration",
@@ -607,6 +712,7 @@ impl BenchmarkStore {
             "e2e_tps",
             "ttft_ms",
             "load_ms",
+            "server_startup_ms",
             "prefill_ms",
             "decode_ms",
             "e2e_ms",
@@ -621,6 +727,8 @@ impl BenchmarkStore {
             "llm_turns",
             "peak_vram_mib",
             "vram_delta_mib",
+            "non_selected_gpu_vram_delta_mib",
+            "non_selected_gpu_util_pct",
             "cpu_mean_pct",
             "energy_joules",
             "tokens_per_joule",
@@ -630,12 +738,30 @@ impl BenchmarkStore {
         ])?;
 
         for t in trials {
+            let gpu_profile = t
+                .gpu_config
+                .as_ref()
+                .map(|c| c.profile_name.clone())
+                .unwrap_or_else(|| "auto".to_string());
+            let selected_gpus = t
+                .gpu_config
+                .as_ref()
+                .map(|c| {
+                    c.gpu_indices
+                        .iter()
+                        .map(|i| i.to_string())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .unwrap_or_default();
             wtr.write_record(&[
                 t.id,
                 t.run_id,
                 t.engine.as_str().to_string(),
                 t.model_id,
                 t.config_name,
+                gpu_profile,
+                selected_gpus,
                 t.harness_name,
                 t.prompt_id,
                 t.iteration.to_string(),
@@ -647,6 +773,7 @@ impl BenchmarkStore {
                 format!("{:.2}", t.metrics.e2e_tps),
                 format!("{:.2}", t.metrics.ttft_ms),
                 format!("{:.2}", t.metrics.load_duration_ms),
+                format!("{:.2}", t.metrics.server_startup_ms),
                 format!("{:.2}", t.metrics.prefill_duration_ms),
                 format!("{:.2}", t.metrics.decode_duration_ms),
                 format!("{:.2}", t.metrics.e2e_duration_ms),
@@ -661,6 +788,14 @@ impl BenchmarkStore {
                 t.metrics.llm_turns.to_string(),
                 format!("{:.1}", t.telemetry.total_vram_peak_mib),
                 format!("{:.1}", t.telemetry.total_vram_delta_mib),
+                t.metrics
+                    .non_selected_gpu_max_vram_delta_mib
+                    .map(|v| format!("{:.1}", v))
+                    .unwrap_or_default(),
+                t.metrics
+                    .non_selected_gpu_max_util_pct
+                    .map(|v| format!("{:.1}", v))
+                    .unwrap_or_default(),
                 format!("{:.1}", t.telemetry.cpu_util_mean_pct),
                 t.telemetry
                     .total_energy_joules
@@ -763,6 +898,7 @@ mod tests {
             output_bytes_written: 128,
             response_preview: "ok".into(),
             recipe_json: "{}".into(),
+            gpu_config: None,
         };
         let samples = vec![TelemetrySample {
             timestamp_ms: 1000,
@@ -773,6 +909,8 @@ mod tests {
             swap_used_mib: 0.0,
             gpus: vec![GpuSnapshot {
                 index: 0,
+                uuid: Some("GPU-test-0".into()),
+                pci_bus_id: Some("0000:01:00.0".into()),
                 name: "RTX 3090".into(),
                 vendor: "NVIDIA".into(),
                 vram_used_mib: 2048.0,
@@ -846,6 +984,118 @@ mod tests {
         store.delete_run("run_test_1").unwrap();
         assert!(store.list_runs(10).unwrap().is_empty());
         assert!(store.get_trials_for_run("run_test_1").unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_gpu_config_persistence_and_legacy_db_migration() {
+        use crate::models::{GpuRunConfig, GpuSelectionMode};
+
+        let tmp = std::env::temp_dir().join(format!("llm_bench_mig_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db_path = tmp.join("legacy.db");
+
+        // Create legacy schema WITHOUT `gpu_config_json`
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE benchmark_runs (
+                    id TEXT PRIMARY KEY, name TEXT NOT NULL, suite_name TEXT NOT NULL,
+                    created_at TEXT NOT NULL, finished_at TEXT, status TEXT NOT NULL,
+                    system_prompt_hash TEXT NOT NULL, output_root_dir TEXT NOT NULL,
+                    environment_json TEXT NOT NULL, notes TEXT NOT NULL DEFAULT ''
+                );
+                CREATE TABLE trial_results (
+                    id TEXT PRIMARY KEY, run_id TEXT NOT NULL, engine TEXT NOT NULL,
+                    model_id TEXT NOT NULL, config_name TEXT NOT NULL, harness_name TEXT NOT NULL,
+                    prompt_id TEXT NOT NULL, prompt_title TEXT NOT NULL, iteration INTEGER NOT NULL,
+                    is_warmup INTEGER NOT NULL, status TEXT NOT NULL, error_message TEXT,
+                    started_at TEXT NOT NULL, finished_at TEXT NOT NULL, metrics_json TEXT NOT NULL,
+                    telemetry_json TEXT NOT NULL, output_dir TEXT NOT NULL, workspace_dir TEXT NOT NULL,
+                    files_created_json TEXT NOT NULL, output_bytes_written INTEGER NOT NULL,
+                    response_preview TEXT NOT NULL, recipe_json TEXT NOT NULL DEFAULT '{}'
+                );",
+            )
+            .unwrap();
+        }
+
+        // Opening via BenchmarkStore must add `gpu_config_json` seamlessly
+        let store = BenchmarkStore::open(&db_path).unwrap();
+        let run = BenchmarkRun {
+            id: "run_mig".into(),
+            name: "Migration Run".into(),
+            suite_name: "S".into(),
+            created_at: Utc::now(),
+            finished_at: None,
+            status: "running".into(),
+            system_prompt_hash: "abc".into(),
+            output_root_dir: tmp.clone(),
+            environment: HardwareEnvironment {
+                os_name: "Linux".into(),
+                os_version: "Test".into(),
+                kernel_version: "6.0".into(),
+                arch: "x86_64".into(),
+                cpu_brand: "Test CPU".into(),
+                cpu_cores_logical: 8,
+                ram_total_mib: 32768.0,
+                gpus: vec![],
+                telemetry_backend: "test".into(),
+            },
+            notes: String::new(),
+        };
+        store.insert_run(&run).unwrap();
+
+        let gcfg = GpuRunConfig {
+            profile_name: "gpu1-rtx3090".into(),
+            mode: GpuSelectionMode::Single,
+            gpu_indices: vec![1],
+            gpu_uuids: vec!["GPU-3090-TEST".into()],
+            ..Default::default()
+        };
+        let trial = TrialResult {
+            id: "trial_mig".into(),
+            run_id: "run_mig".into(),
+            engine: EngineKind::Ollama,
+            model_id: "gemma4:e2b".into(),
+            config_name: "gpu1-rtx3090".into(),
+            harness_name: "direct".into(),
+            prompt_id: "p1".into(),
+            prompt_title: "P1".into(),
+            iteration: 1,
+            is_warmup: false,
+            status: TrialStatus::Succeeded,
+            error_message: None,
+            started_at: Utc::now(),
+            finished_at: Utc::now(),
+            metrics: TrialMetrics {
+                server_startup_ms: 510.0,
+                load_duration_ms: 1200.0,
+                non_selected_gpu_max_vram_delta_mib: Some(0.0),
+                non_selected_gpu_max_util_pct: Some(0.0),
+                ..Default::default()
+            },
+            telemetry: TelemetrySummary::default(),
+            output_dir: tmp.clone(),
+            workspace_dir: tmp.clone(),
+            files_created: Vec::new(),
+            output_bytes_written: 0,
+            response_preview: "ok".into(),
+            recipe_json: "{}".into(),
+            gpu_config: Some(gcfg.clone()),
+        };
+        store.insert_trial(&trial, &[]).unwrap();
+
+        let loaded = store.get_trial_by_id("trial_mig").unwrap().unwrap();
+        assert_eq!(loaded.gpu_config.as_ref().unwrap().profile_name, "gpu1-rtx3090");
+        assert_eq!(loaded.gpu_config.as_ref().unwrap().gpu_indices, vec![1]);
+
+        let csv_path = tmp.join("mig.csv");
+        store.export_run_csv("run_mig", &csv_path).unwrap();
+        let csv_text = std::fs::read_to_string(&csv_path).unwrap();
+        assert!(csv_text.contains("gpu_profile,selected_gpus"));
+        assert!(csv_text.contains("gpu1-rtx3090"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -1,3 +1,4 @@
+use anyhow::{anyhow, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -75,6 +76,526 @@ impl Default for SamplingParams {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum GpuSelectionMode {
+    /// Inherit system default (all visible GPUs without explicit env isolation)
+    #[default]
+    Auto,
+    /// Pin strictly to a single GPU (hides all non-selected GPUs via CUDA/HIP/ROCR/Vulkan env vars)
+    Single,
+    /// Pin to an explicit multi-GPU set with fine-grained split/scheduling parameters
+    Multi,
+    /// Force CPU-only inference (hides all GPUs via empty visible device lists)
+    CpuOnly,
+}
+
+impl GpuSelectionMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Single => "single",
+            Self::Multi => "multi",
+            Self::CpuOnly => "cpu_only",
+        }
+    }
+}
+
+/// First-class GPU isolation & multi-GPU tuning configuration applied to inference engines
+/// (Ollama isolated server, llama.cpp, vLLM) and recorded alongside every trial result.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct GpuRunConfig {
+    /// Human-readable configuration profile label (e.g. "gpu0-rtx-3080-ti", "multi-gpu-layer")
+    #[serde(default)]
+    pub profile_name: String,
+    /// Isolation mode: Auto, Single, Multi, or CpuOnly
+    #[serde(default)]
+    pub mode: GpuSelectionMode,
+    /// Physical NVML / PCI-bus-ordered GPU indices to expose (e.g. [0], [1], [0, 1])
+    #[serde(default)]
+    pub gpu_indices: Vec<u32>,
+    /// Optional explicit NVML GPU UUIDs (immune to CUDA vs NVML device ordering differences)
+    #[serde(default)]
+    pub gpu_uuids: Vec<String>,
+    /// Primary GPU index *within the visible selected subset* (default 0)
+    #[serde(default)]
+    pub main_gpu: Option<u32>,
+    /// Multi-GPU split strategy for llama.cpp: "none", "layer", or "row"
+    #[serde(default)]
+    pub split_mode: Option<String>,
+    /// Relative tensor split weights across selected GPUs (e.g. "0.40,0.60")
+    #[serde(default)]
+    pub tensor_split: Option<String>,
+    /// For Ollama multi-GPU: spread layers across all visible GPUs (`OLLAMA_SCHED_SPREAD=1`)
+    #[serde(default)]
+    pub sched_spread: Option<bool>,
+    /// GPU VRAM overhead reserve in MiB (`OLLAMA_GPU_OVERHEAD`, converted to bytes)
+    #[serde(default)]
+    pub gpu_overhead_mib: Option<u64>,
+    /// Flash Attention toggle (`OLLAMA_FLASH_ATTENTION` / llama.cpp `-fa`)
+    #[serde(default)]
+    pub flash_attention: Option<bool>,
+    /// KV cache quantization type (`f16`, `q8_0`, `q4_0`) for Ollama (`OLLAMA_KV_CACHE_TYPE`) / llama.cpp
+    #[serde(default)]
+    pub kv_cache_type: Option<String>,
+    /// Parallel request slots (`OLLAMA_NUM_PARALLEL`)
+    #[serde(default)]
+    pub num_parallel: Option<u32>,
+    /// Additional engine-level environment variables for fine-grained GPU/runtime tuning
+    #[serde(default)]
+    pub extra_env: BTreeMap<String, String>,
+}
+
+fn short_gpu_slug(name: &str) -> String {
+    let cleaned = name
+        .replace("NVIDIA GeForce ", "")
+        .replace("NVIDIA ", "")
+        .replace("AMD Radeon ", "")
+        .replace("Laptop GPU", "laptop");
+    crate::workspace::slugify(&cleaned, 24)
+}
+
+impl GpuRunConfig {
+    pub fn auto() -> Self {
+        Self {
+            profile_name: "gpu-auto".to_string(),
+            mode: GpuSelectionMode::Auto,
+            ..Default::default()
+        }
+    }
+
+    pub fn cpu_only() -> Self {
+        Self {
+            profile_name: "cpu-only".to_string(),
+            mode: GpuSelectionMode::CpuOnly,
+            split_mode: Some("none".to_string()),
+            sched_spread: Some(false),
+            ..Default::default()
+        }
+    }
+
+    /// Build a single-GPU isolated configuration with default hyperparameters tuned to the GPU's VRAM spec.
+    pub fn single_from_snapshot(gpu: &GpuSnapshot) -> Self {
+        let slug = short_gpu_slug(&gpu.name);
+        let profile_name = if slug.is_empty() {
+            format!("gpu{}", gpu.index)
+        } else {
+            format!("gpu{}-{}", gpu.index, slug)
+        };
+        let is_high_vram = gpu.vram_total_mib >= 20_480.0;
+        let is_laptop = gpu.name.to_ascii_lowercase().contains("laptop");
+        Self {
+            profile_name,
+            mode: GpuSelectionMode::Single,
+            gpu_indices: vec![gpu.index],
+            gpu_uuids: gpu.uuid.iter().cloned().collect(),
+            main_gpu: Some(0), // Inside isolated 1-GPU view, selected GPU is always local device 0
+            split_mode: Some("none".to_string()),
+            tensor_split: None,
+            sched_spread: Some(false),
+            gpu_overhead_mib: Some(if is_laptop { 512 } else { 256 }),
+            flash_attention: Some(true),
+            kv_cache_type: Some(if is_high_vram { "f16" } else { "q8_0" }.to_string()),
+            num_parallel: Some(1),
+            extra_env: BTreeMap::new(),
+        }
+    }
+
+    /// Build a multi-GPU configuration with VRAM-proportional `tensor_split` and largest-VRAM `main_gpu`.
+    pub fn multi_from_snapshots(
+        gpus: &[GpuSnapshot],
+        split_mode: &str,
+        profile_name: impl Into<String>,
+    ) -> Self {
+        let indices: Vec<u32> = gpus.iter().map(|g| g.index).collect();
+        let uuids: Vec<String> = gpus.iter().filter_map(|g| g.uuid.clone()).collect();
+        let total_vram: f64 = gpus.iter().map(|g| g.vram_total_mib.max(1.0)).sum();
+        let tensor_split = if gpus.len() >= 2 && total_vram > 0.0 {
+            let weights: Vec<String> = gpus
+                .iter()
+                .map(|g| format!("{:.2}", g.vram_total_mib.max(1.0) / total_vram))
+                .collect();
+            Some(weights.join(","))
+        } else {
+            None
+        };
+        let main_gpu_pos = gpus
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.vram_total_mib.total_cmp(&b.vram_total_mib))
+            .map(|(pos, _)| pos as u32)
+            .unwrap_or(0);
+
+        Self {
+            profile_name: profile_name.into(),
+            mode: if indices.len() <= 1 {
+                GpuSelectionMode::Single
+            } else {
+                GpuSelectionMode::Multi
+            },
+            gpu_indices: indices,
+            gpu_uuids: if uuids.len() == gpus.len() {
+                uuids
+            } else {
+                Vec::new()
+            },
+            main_gpu: Some(main_gpu_pos),
+            split_mode: Some(split_mode.to_string()),
+            tensor_split,
+            sched_spread: Some(gpus.len() >= 2),
+            gpu_overhead_mib: Some(256),
+            flash_attention: Some(true),
+            kv_cache_type: Some("q8_0".to_string()),
+            num_parallel: Some(1),
+            extra_env: BTreeMap::new(),
+        }
+    }
+
+    /// True if this config requires explicit process-level GPU isolation or engine-level env overrides.
+    pub fn requires_isolated_env(&self) -> bool {
+        self.mode != GpuSelectionMode::Auto
+            || self.sched_spread.is_some()
+            || self.gpu_overhead_mib.is_some()
+            || self.flash_attention.is_some()
+            || self.kv_cache_type.is_some()
+            || self.num_parallel.is_some()
+            || !self.extra_env.is_empty()
+    }
+
+    /// Populate `gpu_uuids` from detected hardware snapshots when only `gpu_indices` were specified.
+    pub fn resolve_uuids(&mut self, detected_gpus: &[GpuSnapshot]) {
+        if self.gpu_indices.is_empty() || self.gpu_uuids.len() == self.gpu_indices.len() {
+            return;
+        }
+        let mut resolved = Vec::with_capacity(self.gpu_indices.len());
+        for &idx in &self.gpu_indices {
+            if let Some(uuid) = detected_gpus
+                .iter()
+                .find(|g| g.index == idx)
+                .and_then(|g| g.uuid.clone())
+            {
+                resolved.push(uuid);
+            } else {
+                return;
+            }
+        }
+        self.gpu_uuids = resolved;
+    }
+
+    /// Return the value for `CUDA_VISIBLE_DEVICES` (prefers NVML UUIDs when available to eliminate
+    /// PCI-bus vs CUDA-fastest-first ordering mismatches).
+    pub fn cuda_visible_devices_value(&self) -> Option<String> {
+        match self.mode {
+            GpuSelectionMode::Auto => None,
+            GpuSelectionMode::CpuOnly => Some(String::new()),
+            GpuSelectionMode::Single | GpuSelectionMode::Multi => {
+                if !self.gpu_uuids.is_empty() && self.gpu_uuids.len() == self.gpu_indices.len() {
+                    Some(self.gpu_uuids.join(","))
+                } else if !self.gpu_indices.is_empty() {
+                    Some(
+                        self.gpu_indices
+                            .iter()
+                            .map(|i| i.to_string())
+                            .collect::<Vec<_>>()
+                            .join(","),
+                    )
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Resolve `main_gpu` to the 0-based local ordinal inside the isolated process's visible GPU set.
+    pub fn local_main_gpu(&self) -> Option<u32> {
+        let mg = self.main_gpu?;
+        if self.gpu_indices.is_empty() {
+            return Some(mg);
+        }
+        if (mg as usize) < self.gpu_indices.len() {
+            Some(mg)
+        } else {
+            self.gpu_indices
+                .iter()
+                .position(|&idx| idx == mg)
+                .map(|p| p as u32)
+                .or(Some(0))
+        }
+    }
+
+    /// Return numeric GPU index CSV for backends that take integer device ordinals (`HIP_VISIBLE_DEVICES`,
+    /// `ROCR_VISIBLE_DEVICES`, `GGML_VK_VISIBLE_DEVICES`).
+    pub fn numeric_visible_devices_value(&self) -> Option<String> {
+        match self.mode {
+            GpuSelectionMode::Auto => None,
+            GpuSelectionMode::CpuOnly => Some(String::new()),
+            GpuSelectionMode::Single | GpuSelectionMode::Multi => {
+                if self.gpu_indices.is_empty() {
+                    None
+                } else {
+                    Some(
+                        self.gpu_indices
+                            .iter()
+                            .map(|i| i.to_string())
+                            .collect::<Vec<_>>()
+                            .join(","),
+                    )
+                }
+            }
+        }
+    }
+
+    /// Compute the full set of process environment variables enforcing GPU visibility isolation
+    /// and runtime GPU hyperparameters for spawned inference servers.
+    pub fn isolation_env(&self, for_ollama: bool) -> Vec<(String, String)> {
+        let mut env = Vec::new();
+        if let Some(cuda_val) = self.cuda_visible_devices_value() {
+            env.push(("CUDA_DEVICE_ORDER".to_string(), "PCI_BUS_ID".to_string()));
+            env.push(("CUDA_VISIBLE_DEVICES".to_string(), cuda_val));
+        }
+        if let Some(num_val) = self.numeric_visible_devices_value() {
+            env.push(("HIP_VISIBLE_DEVICES".to_string(), num_val.clone()));
+            env.push(("ROCR_VISIBLE_DEVICES".to_string(), num_val.clone()));
+            if self.mode == GpuSelectionMode::CpuOnly {
+                env.push(("GGML_VK_VISIBLE_DEVICES".to_string(), String::new()));
+            }
+            if for_ollama {
+                // Prevent Ollama's Vulkan discovery from bypassing CUDA_VISIBLE_DEVICES or using iGPU
+                env.push(("OLLAMA_VULKAN".to_string(), "0".to_string()));
+            }
+        }
+        if for_ollama {
+            if let Some(spread) = self.sched_spread {
+                env.push((
+                    "OLLAMA_SCHED_SPREAD".to_string(),
+                    if spread { "1" } else { "0" }.to_string(),
+                ));
+            }
+            if let Some(overhead_mib) = self.gpu_overhead_mib {
+                env.push((
+                    "OLLAMA_GPU_OVERHEAD".to_string(),
+                    (overhead_mib * 1024 * 1024).to_string(),
+                ));
+            }
+            if let Some(fa) = self.flash_attention {
+                env.push((
+                    "OLLAMA_FLASH_ATTENTION".to_string(),
+                    if fa { "1" } else { "0" }.to_string(),
+                ));
+            }
+            if let Some(kv) = &self.kv_cache_type {
+                if !kv.trim().is_empty() {
+                    env.push(("OLLAMA_KV_CACHE_TYPE".to_string(), kv.trim().to_string()));
+                }
+            }
+            if let Some(np) = self.num_parallel {
+                env.push(("OLLAMA_NUM_PARALLEL".to_string(), np.max(1).to_string()));
+            }
+        }
+        for (k, v) in &self.extra_env {
+            env.push((k.clone(), v.clone()));
+        }
+        env
+    }
+
+    /// Parse a concise GPU configuration spec string into a `GpuRunConfig`.
+    /// Examples:
+    /// - `"auto"`, `"cpu"`, `"all"`
+    /// - `"0"`, `"gpu0"`, `"1"`, `"gpu1"`
+    /// - `"0,1"` (multi-GPU with VRAM-proportional defaults)
+    /// - `"0,1;split=row;tensor_split=0.35,0.65;spread=true;fa=true;kv=q8_0;main_gpu=1;overhead=512;name=dual-row"`
+    pub fn parse_spec(spec: &str, detected_gpus: &[GpuSnapshot]) -> Result<Self> {
+        let trimmed = spec.trim();
+        if trimmed.is_empty() {
+            return Err(anyhow!("Empty GPU config spec"));
+        }
+        let mut parts = trimmed.split(';').map(|s| s.trim()).filter(|s| !s.is_empty());
+        let head = parts.next().unwrap();
+        let head_lower = head.to_ascii_lowercase();
+
+        let mut cfg = match head_lower.as_str() {
+            "auto" => Self::auto(),
+            "cpu" | "cpu_only" | "cpu-only" => Self::cpu_only(),
+            "all" | "multi" => {
+                if detected_gpus.is_empty() {
+                    Self::auto()
+                } else if detected_gpus.len() == 1 {
+                    Self::single_from_snapshot(&detected_gpus[0])
+                } else {
+                    Self::multi_from_snapshots(detected_gpus, "layer", "multi-gpu-layer")
+                }
+            }
+            other => {
+                let mut indices = Vec::new();
+                for tok in other.split(',') {
+                    let clean = tok.trim().strip_prefix("gpu").unwrap_or(tok.trim());
+                    let idx: u32 = clean.parse().map_err(|_| {
+                        anyhow!(
+                            "Invalid GPU index '{}' in spec '{}'. Expected integer index (e.g. 0, 1, 0,1, all, cpu, auto).",
+                            tok,
+                            spec
+                        )
+                    })?;
+                    if !indices.contains(&idx) {
+                        indices.push(idx);
+                    }
+                }
+                if indices.is_empty() {
+                    return Err(anyhow!("No GPU indices specified in '{}'", spec));
+                }
+                if indices.len() == 1 {
+                    let idx = indices[0];
+                    if let Some(snap) = detected_gpus.iter().find(|g| g.index == idx) {
+                        Self::single_from_snapshot(snap)
+                    } else {
+                        Self {
+                            profile_name: format!("gpu{}", idx),
+                            mode: GpuSelectionMode::Single,
+                            gpu_indices: vec![idx],
+                            main_gpu: Some(0),
+                            split_mode: Some("none".into()),
+                            sched_spread: Some(false),
+                            flash_attention: Some(true),
+                            ..Default::default()
+                        }
+                    }
+                } else {
+                    let selected_snaps: Vec<GpuSnapshot> = indices
+                        .iter()
+                        .filter_map(|&idx| detected_gpus.iter().find(|g| g.index == idx).cloned())
+                        .collect();
+                    if selected_snaps.len() == indices.len() {
+                        let label = format!(
+                            "multi-gpu-{}",
+                            indices
+                                .iter()
+                                .map(|i| i.to_string())
+                                .collect::<Vec<_>>()
+                                .join("-")
+                        );
+                        Self::multi_from_snapshots(&selected_snaps, "layer", label)
+                    } else {
+                        Self {
+                            profile_name: format!(
+                                "multi-gpu-{}",
+                                indices
+                                    .iter()
+                                    .map(|i| i.to_string())
+                                    .collect::<Vec<_>>()
+                                    .join("-")
+                            ),
+                            mode: GpuSelectionMode::Multi,
+                            gpu_indices: indices,
+                            main_gpu: Some(0),
+                            split_mode: Some("layer".into()),
+                            sched_spread: Some(true),
+                            flash_attention: Some(true),
+                            ..Default::default()
+                        }
+                    }
+                }
+            }
+        };
+
+        // Apply optional fine-grained `key=value` overrides
+        for kv in parts {
+            let Some((k, v)) = kv.split_once('=') else {
+                return Err(anyhow!(
+                    "Invalid GPU tuning option '{}' in '{}' (expected key=value)",
+                    kv,
+                    spec
+                ));
+            };
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            match key.as_str() {
+                "name" | "profile" => cfg.profile_name = val.to_string(),
+                "split" | "split_mode" => cfg.split_mode = Some(val.to_string()),
+                "tensor_split" | "ts" => cfg.tensor_split = Some(val.to_string()),
+                "main_gpu" | "main" => {
+                    cfg.main_gpu = Some(val.parse().map_err(|_| {
+                        anyhow!("Invalid main_gpu value '{}' in '{}'", val, spec)
+                    })?);
+                }
+                "spread" | "sched_spread" => {
+                    cfg.sched_spread = Some(matches!(
+                        val.to_ascii_lowercase().as_str(),
+                        "1" | "true" | "yes" | "on"
+                    ));
+                }
+                "fa" | "flash_attn" | "flash_attention" => {
+                    cfg.flash_attention = Some(matches!(
+                        val.to_ascii_lowercase().as_str(),
+                        "1" | "true" | "yes" | "on"
+                    ));
+                }
+                "kv" | "kv_cache" | "kv_cache_type" => cfg.kv_cache_type = Some(val.to_string()),
+                "overhead" | "gpu_overhead_mib" => {
+                    cfg.gpu_overhead_mib = Some(val.parse().map_err(|_| {
+                        anyhow!("Invalid overhead MiB value '{}' in '{}'", val, spec)
+                    })?);
+                }
+                "parallel" | "num_parallel" => {
+                    cfg.num_parallel = Some(val.parse().map_err(|_| {
+                        anyhow!("Invalid num_parallel value '{}' in '{}'", val, spec)
+                    })?);
+                }
+                other if other.starts_with("env:") => {
+                    let env_key = k.trim()[4..].to_string();
+                    cfg.extra_env.insert(env_key, val.to_string());
+                }
+                other => {
+                    return Err(anyhow!(
+                        "Unknown GPU config option '{}' in '{}'. Valid keys: name, split, tensor_split, main_gpu, spread, fa, kv, overhead, parallel, env:<KEY>",
+                        other,
+                        spec
+                    ));
+                }
+            }
+        }
+
+        cfg.resolve_uuids(detected_gpus);
+        Ok(cfg)
+    }
+}
+
+/// Generate hardware-aware default GPU configurations from detected GPU specs:
+/// - One isolated Single-GPU profile for each detected GPU (tuned to its VRAM capacity)
+/// - When 2+ GPUs are detected, a VRAM-proportional Multi-GPU balanced profile (`layer` split + spread)
+pub fn default_gpu_configs_for_hardware(gpus: &[GpuSnapshot]) -> Vec<GpuRunConfig> {
+    if gpus.is_empty() {
+        return vec![GpuRunConfig::cpu_only()];
+    }
+    let mut configs: Vec<GpuRunConfig> = gpus
+        .iter()
+        .map(GpuRunConfig::single_from_snapshot)
+        .collect();
+    if gpus.len() >= 2 {
+        configs.push(GpuRunConfig::multi_from_snapshots(
+            gpus,
+            "layer",
+            "multi-gpu-balanced",
+        ));
+    }
+    configs
+}
+
+/// Extended multi-GPU tuning preset matrix (adds row-split and f16-KV variants alongside defaults)
+/// for systematic multi-GPU hyperparameter sweeps.
+pub fn tuning_gpu_configs_for_hardware(gpus: &[GpuSnapshot]) -> Vec<GpuRunConfig> {
+    let mut configs = default_gpu_configs_for_hardware(gpus);
+    if gpus.len() >= 2 {
+        let mut f16_layer =
+            GpuRunConfig::multi_from_snapshots(gpus, "layer", "multi-gpu-layer-f16kv");
+        f16_layer.kv_cache_type = Some("f16".to_string());
+        configs.push(f16_layer);
+
+        let row_split = GpuRunConfig::multi_from_snapshots(gpus, "row", "multi-gpu-row-q8kv");
+        configs.push(row_split);
+    }
+    configs
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OllamaRecipe {
     /// Base URL, defaults to http://127.0.0.1:11434
@@ -85,10 +606,26 @@ pub struct OllamaRecipe {
     pub num_gpu: Option<i32>,
     /// Optional CPU thread count (`num_thread`)
     pub num_thread: Option<u32>,
+    /// Optional Ollama `main_gpu` option override
+    #[serde(default)]
+    pub main_gpu: Option<u32>,
     /// Keep-alive duration during a prompt list (e.g. "5m"); flushed to 0 between models
     pub keep_alive: String,
     /// Explicitly unload model (`keep_alive: 0`) after finishing this model config
     pub flush_after_model: bool,
+    /// Spawn a dedicated ephemeral `ollama serve` on an ephemeral port with explicit GPU isolation env vars.
+    /// Automatically enabled when `gpu_config` specifies Single/Multi/CpuOnly or server-level tuning.
+    #[serde(default)]
+    pub spawn_isolated_server: bool,
+    /// Optional explicit path to `ollama` binary when spawning isolated server
+    #[serde(default)]
+    pub binary_path: Option<PathBuf>,
+    /// Optional `OLLAMA_MODELS` directory override (auto-discovered if None)
+    #[serde(default)]
+    pub models_dir: Option<PathBuf>,
+    /// Optional GPU selection & multi-GPU tuning configuration
+    #[serde(default)]
+    pub gpu_config: Option<GpuRunConfig>,
 }
 
 impl Default for OllamaRecipe {
@@ -98,8 +635,13 @@ impl Default for OllamaRecipe {
             num_ctx: Some(4096),
             num_gpu: None,
             num_thread: None,
+            main_gpu: None,
             keep_alive: "5m".to_string(),
             flush_after_model: true,
+            spawn_isolated_server: false,
+            binary_path: None,
+            models_dir: None,
+            gpu_config: None,
         }
     }
 }
@@ -110,6 +652,9 @@ pub struct LlamaCppRecipe {
     pub binary_path: Option<PathBuf>,
     /// Explicit .gguf path OR `ollama://<model:tag>` resolved from local Ollama blobs
     pub model_source: String,
+    /// Optional multimodal projector `.gguf` path (`--mmproj`)
+    #[serde(default)]
+    pub mmproj_path: Option<PathBuf>,
     /// Number of GPU layers (`-ngl`), e.g. 99 for full offload
     pub n_gpu_layers: i32,
     /// Context size (`--ctx-size`)
@@ -124,6 +669,9 @@ pub struct LlamaCppRecipe {
     pub cache_type_k: Option<String>,
     /// KV cache quantization for V (e.g., "f16", "q8_0", "q4_0")
     pub cache_type_v: Option<String>,
+    /// Primary GPU index (`--main-gpu`) within visible CUDA/Vulkan devices
+    #[serde(default)]
+    pub main_gpu: Option<u32>,
     /// Multi-GPU split mode: "layer", "row", "none"
     pub split_mode: Option<String>,
     /// Multi-GPU tensor split ratio, e.g. "0.4,0.6"
@@ -144,6 +692,9 @@ pub struct LlamaCppRecipe {
     pub extra_args: Vec<String>,
     /// Optional port (0 = auto ephemeral port)
     pub port: u16,
+    /// Optional GPU selection & multi-GPU tuning configuration
+    #[serde(default)]
+    pub gpu_config: Option<GpuRunConfig>,
 }
 
 impl Default for LlamaCppRecipe {
@@ -151,6 +702,7 @@ impl Default for LlamaCppRecipe {
         Self {
             binary_path: None,
             model_source: String::new(),
+            mmproj_path: None,
             n_gpu_layers: 99,
             ctx_size: 4096,
             batch_size: 2048,
@@ -158,6 +710,7 @@ impl Default for LlamaCppRecipe {
             flash_attn: "on".to_string(),
             cache_type_k: Some("f16".to_string()),
             cache_type_v: Some("f16".to_string()),
+            main_gpu: None,
             split_mode: None,
             tensor_split: None,
             threads: None,
@@ -168,6 +721,7 @@ impl Default for LlamaCppRecipe {
             spec_draft_model: None,
             extra_args: Vec::new(),
             port: 0,
+            gpu_config: None,
         }
     }
 }
@@ -186,6 +740,9 @@ pub struct VllmRecipe {
     pub enable_prefix_caching: bool,
     pub extra_args: Vec<String>,
     pub port: u16,
+    /// Optional GPU selection & multi-GPU tuning configuration
+    #[serde(default)]
+    pub gpu_config: Option<GpuRunConfig>,
 }
 
 impl Default for VllmRecipe {
@@ -202,6 +759,7 @@ impl Default for VllmRecipe {
             enable_prefix_caching: false,
             extra_args: Vec::new(),
             port: 0,
+            gpu_config: None,
         }
     }
 }
@@ -244,7 +802,7 @@ impl EngineRecipe {
 pub struct ModelTarget {
     /// Unique identifier for this config entry
     pub id: String,
-    /// Human-readable label for the recipe/config (e.g. "default", "fa-q8kv")
+    /// Human-readable label for the recipe/config (e.g. "default", "fa-q8kv", "gpu1-rtx-3090")
     pub config_name: String,
     /// Model identifier (e.g. "qwen2.5-coder:0.5b-q8" or GGUF filename)
     pub model_id: String,
@@ -252,6 +810,9 @@ pub struct ModelTarget {
     pub recipe: EngineRecipe,
     /// Sampling parameters applied to prompts
     pub sampling: SamplingParams,
+    /// Optional GPU isolation & multi-GPU hyperparameter configuration
+    #[serde(default)]
+    pub gpu_config: Option<GpuRunConfig>,
 }
 
 impl ModelTarget {
@@ -264,6 +825,7 @@ impl ModelTarget {
             model_id,
             recipe: EngineRecipe::Ollama(OllamaRecipe::default()),
             sampling: SamplingParams::default(),
+            gpu_config: None,
         }
     }
 
@@ -274,13 +836,93 @@ impl ModelTarget {
     ) -> Self {
         let model_id = model_id.into();
         let config_name = config_name.into();
+        let gpu_config = recipe.gpu_config.clone();
         Self {
             id: format!("llamacpp:{}:{}", model_id, config_name),
             config_name,
             model_id,
             recipe: EngineRecipe::LlamaCpp(recipe),
             sampling: SamplingParams::default(),
+            gpu_config,
         }
+    }
+
+    /// Attach a `GpuRunConfig`, syncing engine-specific flags (isolated Ollama server, llama.cpp
+    /// split/tensor_split/main_gpu/flash_attn/kv_cache, vLLM tensor_parallel_size) and updating
+    /// `config_name` + `id` so multiple GPU configurations can be benchmarked side by side.
+    pub fn with_gpu_config(mut self, cfg: GpuRunConfig) -> Self {
+        if !cfg.profile_name.trim().is_empty() {
+            if self.config_name.is_empty() || self.config_name == "default" {
+                self.config_name = cfg.profile_name.clone();
+            } else if !self.config_name.contains(&cfg.profile_name) {
+                self.config_name = format!("{}-{}", self.config_name, cfg.profile_name);
+            }
+        }
+        self.id = format!(
+            "{}:{}:{}",
+            self.recipe.kind().as_str(),
+            self.model_id,
+            self.config_name
+        );
+
+        match &mut self.recipe {
+            EngineRecipe::Ollama(r) => {
+                if cfg.requires_isolated_env() {
+                    r.spawn_isolated_server = true;
+                }
+                if cfg.mode == GpuSelectionMode::CpuOnly {
+                    r.num_gpu = Some(0);
+                }
+                if let Some(mg) = cfg.main_gpu {
+                    r.main_gpu = Some(mg);
+                }
+                r.gpu_config = Some(cfg.clone());
+            }
+            EngineRecipe::LlamaCpp(r) => {
+                if cfg.mode == GpuSelectionMode::CpuOnly {
+                    r.n_gpu_layers = 0;
+                }
+                if let Some(mg) = cfg.main_gpu {
+                    r.main_gpu = Some(mg);
+                }
+                if let Some(sm) = &cfg.split_mode {
+                    r.split_mode = Some(sm.clone());
+                }
+                if let Some(ts) = &cfg.tensor_split {
+                    r.tensor_split = Some(ts.clone());
+                }
+                if let Some(fa) = cfg.flash_attention {
+                    r.flash_attn = if fa { "on" } else { "off" }.to_string();
+                }
+                if let Some(kv) = &cfg.kv_cache_type {
+                    r.cache_type_k = Some(kv.clone());
+                    r.cache_type_v = Some(kv.clone());
+                }
+                r.gpu_config = Some(cfg.clone());
+            }
+            EngineRecipe::Vllm(r) => {
+                if cfg.mode == GpuSelectionMode::Multi && cfg.gpu_indices.len() >= 2 {
+                    r.tensor_parallel_size = cfg.gpu_indices.len() as u32;
+                } else if cfg.mode == GpuSelectionMode::Single {
+                    r.tensor_parallel_size = 1;
+                }
+                r.gpu_config = Some(cfg.clone());
+            }
+            EngineRecipe::Mlx(_) => {}
+        }
+
+        self.gpu_config = Some(cfg);
+        self
+    }
+
+    /// Return the effective GPU configuration from either `ModelTarget` or its nested `EngineRecipe`.
+    pub fn effective_gpu_config(&self) -> Option<&GpuRunConfig> {
+        self.gpu_config.as_ref().or(match &self.recipe {
+            EngineRecipe::Ollama(r) => r.gpu_config.as_ref(),
+            EngineRecipe::LlamaCpp(r) => r.gpu_config.as_ref(),
+            EngineRecipe::Vllm(r) => r.gpu_config.as_ref(),
+            EngineRecipe::Mlx(_) => None,
+        })
     }
 }
 
@@ -296,6 +938,9 @@ pub struct PromptItem {
     pub seed_dir: Option<PathBuf>,
     /// Optional per-prompt max_tokens override
     pub max_tokens_override: Option<u32>,
+    /// Optional image file paths for multimodal vision prompts (base64-encoded at request time)
+    #[serde(default)]
+    pub images: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -423,6 +1068,10 @@ pub enum TrialStatus {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GpuSnapshot {
     pub index: u32,
+    #[serde(default)]
+    pub uuid: Option<String>,
+    #[serde(default)]
+    pub pci_bus_id: Option<String>,
     pub name: String,
     pub vendor: String,
     pub vram_used_mib: f64,
@@ -499,6 +1148,8 @@ pub struct HardwareEnvironment {
 pub struct TrialMetrics {
     // Timing (ms)
     pub load_duration_ms: f64,
+    #[serde(default)]
+    pub server_startup_ms: f64,
     pub ttft_ms: f64,
     pub prefill_duration_ms: f64,
     pub decode_duration_ms: f64,
@@ -527,7 +1178,7 @@ pub struct TrialMetrics {
     pub token_count_source: TokenCountSource,
     pub stop_reason: Option<String>,
 
-    // Agentic / proxy / efficiency
+    // Agentic / proxy / efficiency / GPU isolation audit
     pub llm_turns: u32,
     pub tool_calls_count: u32,
     pub kv_cache_hit_ratio: f64,
@@ -535,12 +1186,19 @@ pub struct TrialMetrics {
     pub joules_per_1k_tokens: Option<f64>,
     pub tokens_per_watt: Option<f64>,
     pub tokens_per_gb_vram: Option<f64>,
+    /// Max VRAM delta observed on any non-selected GPU during an isolated run (should be ~0 MiB)
+    #[serde(default)]
+    pub non_selected_gpu_max_vram_delta_mib: Option<f64>,
+    /// Max compute utilization observed on any non-selected GPU during an isolated run
+    #[serde(default)]
+    pub non_selected_gpu_max_util_pct: Option<f32>,
 }
 
 impl Default for TrialMetrics {
     fn default() -> Self {
         Self {
             load_duration_ms: 0.0,
+            server_startup_ms: 0.0,
             ttft_ms: 0.0,
             prefill_duration_ms: 0.0,
             decode_duration_ms: 0.0,
@@ -571,6 +1229,8 @@ impl Default for TrialMetrics {
             joules_per_1k_tokens: None,
             tokens_per_watt: None,
             tokens_per_gb_vram: None,
+            non_selected_gpu_max_vram_delta_mib: None,
+            non_selected_gpu_max_util_pct: None,
         }
     }
 }
@@ -608,6 +1268,8 @@ pub struct TrialResult {
     pub output_bytes_written: u64,
     pub response_preview: String,
     pub recipe_json: String,
+    #[serde(default)]
+    pub gpu_config: Option<GpuRunConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -616,6 +1278,10 @@ pub struct AggregatedMetrics {
     pub model_id: String,
     pub config_name: String,
     pub harness_name: String,
+    #[serde(default)]
+    pub gpu_profile: String,
+    #[serde(default)]
+    pub selected_gpus: Vec<u32>,
     pub trials_attempted: usize,
     pub trials_succeeded: usize,
     pub success_rate_pct: f64,
@@ -633,13 +1299,19 @@ pub struct AggregatedMetrics {
     pub max_decode_tps: f64,
     pub stddev_decode_tps: f64,
 
-    // Latency distributions
+    // Latency & startup distributions
     pub mean_prefill_tps: f64,
     pub mean_ttft_ms: f64,
     pub p50_ttft_ms: f64,
     pub p95_ttft_ms: f64,
     pub mean_itl_p95_ms: f64,
     pub mean_load_duration_ms: f64,
+    /// Cold model-load duration (ms) including warmup cold loads so startup cost is never hidden
+    #[serde(default)]
+    pub cold_load_duration_ms: f64,
+    /// Dedicated inference server boot/startup duration (ms) when spawned per configuration
+    #[serde(default)]
+    pub server_startup_ms: f64,
     pub total_e2e_duration_ms: f64,
 
     // Totals & hardware
@@ -651,6 +1323,10 @@ pub struct AggregatedMetrics {
     pub total_energy_joules: Option<f64>,
     pub agg_tokens_per_joule: Option<f64>,
     pub mean_tokens_per_watt: Option<f64>,
+    #[serde(default)]
+    pub non_selected_gpu_max_vram_delta_mib: Option<f64>,
+    #[serde(default)]
+    pub non_selected_gpu_max_util_pct: Option<f32>,
     pub total_files_created: usize,
 }
 
@@ -776,6 +1452,119 @@ mod tests {
         let tm = TrialMetrics::default();
         assert_eq!(tm.llm_turns, 1);
         assert_eq!(tm.token_count_source, TokenCountSource::EngineExact);
+    }
+
+    #[test]
+    fn test_gpu_run_config_defaults_tuning_parse_and_isolation_env() {
+        let gpus = vec![
+            GpuSnapshot {
+                index: 0,
+                name: "NVIDIA GeForce RTX 3080 Ti Laptop GPU".into(),
+                vendor: "NVIDIA".into(),
+                uuid: Some("GPU-aaaa-0000".into()),
+                pci_bus_id: Some("00000000:01:00.0".into()),
+                vram_used_mib: 500.0,
+                vram_total_mib: 16384.0,
+                gpu_util_pct: 0.0,
+                mem_util_pct: 0.0,
+                power_watts: Some(20.0),
+                temp_celsius: Some(45.0),
+                gpu_clock_mhz: Some(210),
+                mem_clock_mhz: Some(405),
+            },
+            GpuSnapshot {
+                index: 1,
+                name: "NVIDIA GeForce RTX 3090".into(),
+                vendor: "NVIDIA".into(),
+                uuid: Some("GPU-bbbb-1111".into()),
+                pci_bus_id: Some("00000000:59:00.0".into()),
+                vram_used_mib: 100.0,
+                vram_total_mib: 24576.0,
+                gpu_util_pct: 0.0,
+                mem_util_pct: 0.0,
+                power_watts: Some(8.0),
+                temp_celsius: Some(36.0),
+                gpu_clock_mhz: Some(210),
+                mem_clock_mhz: Some(405),
+            },
+        ];
+
+        let defaults = default_gpu_configs_for_hardware(&gpus);
+        assert_eq!(defaults.len(), 3);
+        assert_eq!(defaults[0].mode, GpuSelectionMode::Single);
+        assert_eq!(defaults[0].gpu_indices, vec![0]);
+        assert_eq!(defaults[0].gpu_uuids, vec!["GPU-aaaa-0000".to_string()]);
+        assert_eq!(defaults[0].kv_cache_type.as_deref(), Some("q8_0"));
+        assert_eq!(defaults[0].gpu_overhead_mib, Some(512));
+
+        assert_eq!(defaults[1].mode, GpuSelectionMode::Single);
+        assert_eq!(defaults[1].gpu_indices, vec![1]);
+        assert_eq!(defaults[1].gpu_uuids, vec!["GPU-bbbb-1111".to_string()]);
+        assert_eq!(defaults[1].kv_cache_type.as_deref(), Some("f16"));
+        assert_eq!(defaults[1].gpu_overhead_mib, Some(256));
+
+        assert_eq!(defaults[2].mode, GpuSelectionMode::Multi);
+        assert_eq!(defaults[2].gpu_indices, vec![0, 1]);
+        assert_eq!(defaults[2].tensor_split.as_deref(), Some("0.40,0.60"));
+        assert_eq!(defaults[2].main_gpu, Some(1));
+        assert_eq!(defaults[2].sched_spread, Some(true));
+
+        let tuning = tuning_gpu_configs_for_hardware(&gpus);
+        assert!(tuning.len() >= 5);
+        assert!(tuning.iter().any(|c| c.split_mode.as_deref() == Some("row")));
+
+        // Verify strict single-GPU isolation environment prefers UUID + disables Vulkan
+        let env0: BTreeMap<String, String> = defaults[0].isolation_env(true).into_iter().collect();
+        assert_eq!(env0.get("CUDA_DEVICE_ORDER").map(String::as_str), Some("PCI_BUS_ID"));
+        assert_eq!(env0.get("CUDA_VISIBLE_DEVICES").map(String::as_str), Some("GPU-aaaa-0000"));
+        assert_eq!(env0.get("OLLAMA_VULKAN").map(String::as_str), Some("0"));
+        assert_eq!(env0.get("OLLAMA_SCHED_SPREAD").map(String::as_str), Some("0"));
+        assert_eq!(env0.get("OLLAMA_GPU_OVERHEAD").map(String::as_str), Some("536870912"));
+        assert_eq!(env0.get("OLLAMA_FLASH_ATTENTION").map(String::as_str), Some("1"));
+        assert_eq!(env0.get("OLLAMA_KV_CACHE_TYPE").map(String::as_str), Some("q8_0"));
+
+        // Verify CPU-only hides all GPUs
+        let cpu_env: BTreeMap<String, String> =
+            GpuRunConfig::cpu_only().isolation_env(true).into_iter().collect();
+        assert_eq!(cpu_env.get("CUDA_VISIBLE_DEVICES").map(String::as_str), Some(""));
+        assert_eq!(cpu_env.get("OLLAMA_VULKAN").map(String::as_str), Some("0"));
+
+        // Verify parse_spec & local_main_gpu mapping
+        let parsed = GpuRunConfig::parse_spec(
+            "0,1;split=row;tensor_split=0.35,0.65;spread=true;kv=f16;fa=false;overhead=128;main_gpu=1;name=tuned-row",
+            &gpus,
+        )
+        .unwrap();
+        assert_eq!(parsed.profile_name, "tuned-row");
+        assert_eq!(parsed.mode, GpuSelectionMode::Multi);
+        assert_eq!(parsed.gpu_indices, vec![0, 1]);
+        assert_eq!(parsed.gpu_uuids, vec!["GPU-aaaa-0000", "GPU-bbbb-1111"]);
+        assert_eq!(parsed.split_mode.as_deref(), Some("row"));
+        assert_eq!(parsed.tensor_split.as_deref(), Some("0.35,0.65"));
+        assert_eq!(parsed.sched_spread, Some(true));
+        assert_eq!(parsed.kv_cache_type.as_deref(), Some("f16"));
+        assert_eq!(parsed.flash_attention, Some(false));
+        assert_eq!(parsed.gpu_overhead_mib, Some(128));
+        assert_eq!(parsed.local_main_gpu(), Some(1));
+
+        let single_phys1 = GpuRunConfig::parse_spec("1;main_gpu=1", &gpus).unwrap();
+        assert_eq!(single_phys1.mode, GpuSelectionMode::Single);
+        assert_eq!(single_phys1.gpu_indices, vec![1]);
+        assert_eq!(single_phys1.local_main_gpu(), Some(0));
+
+        assert_eq!(GpuRunConfig::parse_spec("cpu", &gpus).unwrap().mode, GpuSelectionMode::CpuOnly);
+        assert_eq!(GpuRunConfig::parse_spec("auto", &gpus).unwrap().mode, GpuSelectionMode::Auto);
+        assert!(GpuRunConfig::parse_spec("bad_gpu_idx", &gpus).is_err());
+
+        // Verify ModelTarget::with_gpu_config activates isolated server on Ollama
+        let target = ModelTarget::ollama("gemma4:e2b", "base").with_gpu_config(defaults[1].clone());
+        assert!(target.config_name.contains(&defaults[1].profile_name));
+        assert!(target.effective_gpu_config().is_some());
+        if let EngineRecipe::Ollama(r) = &target.recipe {
+            assert!(r.spawn_isolated_server);
+        } else {
+            panic!("Expected Ollama recipe");
+        }
     }
 }
 

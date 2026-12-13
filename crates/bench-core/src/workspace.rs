@@ -24,6 +24,7 @@ const IGNORED_WORKSPACE_DIRS: &[&str] = &[
 
 const IGNORED_WORKSPACE_FILES: &[&str] = &[
     ".opencode.json",
+    "opencode.json",
     "BENCHMARK_PROMPT.md",
     ".aider.chat.history.md",
     ".aider.input.history",
