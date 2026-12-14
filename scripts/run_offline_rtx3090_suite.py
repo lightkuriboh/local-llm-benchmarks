@@ -1577,6 +1577,9 @@ def main() -> int:
                     t0 = time.time()
                     proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
                     wall_s = time.time() - t0
+                    if stop_requested:
+                        log(f"INTERRUPTED {jkey} by signal — leaving unrecorded in checkpoint for clean resume.")
+                        break
 
                     # If llama.cpp failed on first suite with draft/mtp enabled and fallback is allowed, retry once without draft!
                     if (
