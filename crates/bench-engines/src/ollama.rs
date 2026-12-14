@@ -11,19 +11,47 @@ use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::process::{Child, Command};
+
+static EPHEMERAL_OLLAMA_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Build the Modelfile contents used when temporarily importing a local GGUF (and optional mmproj)
+/// into an isolated ephemeral Ollama model store.
+pub fn build_temporary_modelfile(
+    gguf_path: &Path,
+    mmproj_path: Option<&Path>,
+    directives: &[String],
+) -> String {
+    let mut lines = Vec::new();
+    lines.push(format!("FROM {}", gguf_path.display()));
+    if let Some(mm) = mmproj_path {
+        lines.push(format!("FROM {}", mm.display()));
+    }
+    for d in directives {
+        let trimmed = d.trim();
+        if !trimmed.is_empty() {
+            lines.push(trimmed.to_string());
+        }
+    }
+    lines.join("\n") + "\n"
+}
 
 /// Isolated ephemeral `ollama serve` session bound to a dedicated loopback port with strict
 /// GPU visibility & runtime environment controls (`CUDA_VISIBLE_DEVICES`, `OLLAMA_VULKAN=0`,
 /// `OLLAMA_SCHED_SPREAD`, `OLLAMA_FLASH_ATTENTION`, `OLLAMA_KV_CACHE_TYPE`, etc.).
+/// When `recipe.import_gguf_path` is set, also manages an isolated temporary `OLLAMA_MODELS` store
+/// and deletes it on shutdown/drop to reclaim 100% of temporary disk space.
 pub struct OllamaSession {
     child: Option<Child>,
     base_url: String,
     model_name: String,
     server_startup_ms: f64,
     stderr_lines: Arc<Mutex<VecDeque<String>>>,
+    temp_models_dir: Option<PathBuf>,
+    delete_temp_dir: bool,
 }
 
 impl OllamaSession {
@@ -34,6 +62,49 @@ impl OllamaSession {
             )
         })?;
 
+        // If importing a local GGUF, allocate a dedicated writable temporary OLLAMA_MODELS directory
+        // so the system Ollama registry is never mutated and disk space is reclaimed on teardown.
+        let mut temp_models_dir: Option<PathBuf> = None;
+        let delete_temp_dir = recipe.delete_imported_after_run || recipe.import_gguf_path.is_some();
+        if let Some(ref gguf) = recipe.import_gguf_path {
+            if !gguf.is_file() {
+                return Err(anyhow!(
+                    "Ollama import_gguf_path does not exist or is not a file: {}",
+                    gguf.display()
+                ));
+            }
+            if let Some(ref mm) = recipe.import_mmproj_path {
+                if !mm.is_file() {
+                    return Err(anyhow!(
+                        "Ollama import_mmproj_path does not exist or is not a file: {}",
+                        mm.display()
+                    ));
+                }
+            }
+            let base_parent = recipe
+                .models_dir
+                .clone()
+                .unwrap_or_else(std::env::temp_dir);
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let seq = EPHEMERAL_OLLAMA_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = base_parent.join(format!(
+                "llm_bench_ollama_tmp_{}_{}_{}",
+                std::process::id(),
+                ts,
+                seq
+            ));
+            std::fs::create_dir_all(&dir).with_context(|| {
+                format!(
+                    "Failed creating temporary OLLAMA_MODELS dir {}",
+                    dir.display()
+                )
+            })?;
+            temp_models_dir = Some(dir);
+        }
+
         let port = pick_ephemeral_port()?;
         let host_addr = format!("127.0.0.1:{}", port);
         let base_url = format!("http://{}", host_addr);
@@ -42,11 +113,17 @@ impl OllamaSession {
         cmd.arg("serve")
             .env("OLLAMA_HOST", &host_addr)
             .env("NO_PROXY", "127.0.0.1,localhost")
+            .env_remove("HTTP_PROXY")
+            .env_remove("HTTPS_PROXY")
+            .env_remove("http_proxy")
+            .env_remove("https_proxy")
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
-        if let Some(models_dir) = find_ollama_models_dir(recipe.models_dir.as_deref()) {
+        if let Some(ref tmp_dir) = temp_models_dir {
+            cmd.env("OLLAMA_MODELS", tmp_dir);
+        } else if let Some(models_dir) = find_ollama_models_dir(recipe.models_dir.as_deref()) {
             cmd.env("OLLAMA_MODELS", &models_dir);
         }
         if let Some(ctx) = recipe.num_ctx {
@@ -92,6 +169,9 @@ impl OllamaSession {
         let deadline = Instant::now() + Duration::from_secs(45);
         loop {
             if let Some(status) = child.try_wait()? {
+                if let Some(ref d) = temp_models_dir {
+                    let _ = std::fs::remove_dir_all(d);
+                }
                 let tail = format_stderr_tail(&stderr_lines);
                 return Err(anyhow!(
                     "Isolated ollama serve exited prematurely ({}).\nStderr tail:\n{}",
@@ -111,6 +191,9 @@ impl OllamaSession {
             }
             if Instant::now() >= deadline {
                 terminate_child_process_group(&mut child, "ollama-serve").await;
+                if let Some(ref d) = temp_models_dir {
+                    let _ = std::fs::remove_dir_all(d);
+                }
                 let tail = format_stderr_tail(&stderr_lines);
                 return Err(anyhow!(
                     "Timed out waiting for isolated ollama serve at {}.\nStderr tail:\n{}",
@@ -119,6 +202,65 @@ impl OllamaSession {
                 ));
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        // Perform temporary GGUF import against the ephemeral isolated server if requested.
+        if let (Some(ref gguf), Some(ref tmp_dir)) = (&recipe.import_gguf_path, &temp_models_dir) {
+            let modelfile_path = tmp_dir.join("Modelfile");
+            let modelfile_body = build_temporary_modelfile(
+                gguf,
+                recipe.import_mmproj_path.as_deref(),
+                &recipe.import_modelfile_directives,
+            );
+            tokio::fs::write(&modelfile_path, &modelfile_body).await?;
+            tracing::info!(
+                "Temporarily importing local GGUF into isolated Ollama store as '{}' from {}",
+                model_label,
+                gguf.display()
+            );
+            let mut create_cmd = Command::new(&binary);
+            create_cmd
+                .arg("create")
+                .arg(model_label)
+                .arg("-f")
+                .arg(&modelfile_path)
+                .env("OLLAMA_HOST", &host_addr)
+                .env("NO_PROXY", "127.0.0.1,localhost")
+                .env_remove("HTTP_PROXY")
+                .env_remove("HTTPS_PROXY")
+                .env_remove("http_proxy")
+                .env_remove("https_proxy")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let out = create_cmd.output().await.with_context(|| {
+                format!(
+                    "Failed running `ollama create {}` for {}",
+                    model_label,
+                    gguf.display()
+                )
+            })?;
+            if !out.status.success() {
+                terminate_child_process_group(&mut child, "ollama-serve").await;
+                let _ = std::fs::remove_dir_all(tmp_dir);
+                let stderr_s = String::from_utf8_lossy(&out.stderr);
+                let stdout_s = String::from_utf8_lossy(&out.stdout);
+                return Err(anyhow!(
+                    "Temporary Ollama GGUF import failed for '{}' ({}): {}{}",
+                    model_label,
+                    out.status,
+                    stderr_s.trim(),
+                    if stdout_s.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!(" | {}", stdout_s.trim())
+                    }
+                ));
+            }
+            tracing::info!(
+                "Temporary Ollama import of '{}' succeeded in {:.1}s",
+                model_label,
+                t_start.elapsed().as_secs_f64()
+            );
         }
 
         let server_startup_ms = t_start.elapsed().as_secs_f64() * 1000.0;
@@ -134,6 +276,8 @@ impl OllamaSession {
             model_name: model_label.to_string(),
             server_startup_ms,
             stderr_lines,
+            temp_models_dir,
+            delete_temp_dir,
         })
     }
 
@@ -157,6 +301,15 @@ impl OllamaSession {
         if let Some(mut child) = self.child.take() {
             terminate_child_process_group(&mut child, "ollama-serve").await;
         }
+        if self.delete_temp_dir {
+            if let Some(dir) = self.temp_models_dir.take() {
+                tracing::info!(
+                    "Removing temporary imported Ollama store {} to free disk space",
+                    dir.display()
+                );
+                let _ = tokio::fs::remove_dir_all(&dir).await;
+            }
+        }
         Ok(())
     }
 }
@@ -165,6 +318,11 @@ impl Drop for OllamaSession {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
             start_kill_process_group(&mut child);
+        }
+        if self.delete_temp_dir {
+            if let Some(dir) = self.temp_models_dir.take() {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
         }
     }
 }
@@ -547,11 +705,20 @@ where
         "num_predict".to_string(),
         json!(max_tokens_override.unwrap_or(sampling.max_tokens) as i64),
     );
+    if let Some(tk) = sampling.top_k {
+        options.insert("top_k".to_string(), json!(tk));
+    }
+    if let Some(mp) = sampling.min_p {
+        options.insert("min_p".to_string(), json!(mp));
+    }
     if let Some(seed) = sampling.seed {
         options.insert("seed".to_string(), json!(seed));
     }
     if let Some(rp) = sampling.repeat_penalty {
         options.insert("repeat_penalty".to_string(), json!(rp));
+    }
+    if let Some(pp) = sampling.presence_penalty {
+        options.insert("presence_penalty".to_string(), json!(pp));
     }
     if let Some(ctx) = recipe.num_ctx {
         options.insert("num_ctx".to_string(), json!(ctx));
@@ -1102,6 +1269,107 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
             parse_ollama_manifest_layer(&tmp, &mfile, "application/vnd.ollama.image.projector")
                 .unwrap(),
             proj_blob
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_build_temporary_modelfile_with_mmproj_and_directives() {
+        let mf = build_temporary_modelfile(
+            Path::new("/models/qwen4.gguf"),
+            Some(Path::new("/models/mmproj.gguf")),
+            &[
+                "RENDERER qwen4".into(),
+                "  ".into(),
+                "PARAMETER top_k 20".into(),
+            ],
+        );
+        assert_eq!(
+            mf,
+            "FROM /models/qwen4.gguf\nFROM /models/mmproj.gguf\nRENDERER qwen4\nPARAMETER top_k 20\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_ephemeral_ollama_import_and_cleanup_on_teardown() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "llm_bench_ollama_import_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let fake_gguf = tmp.join("demo.gguf");
+        let fake_mmproj = tmp.join("mmproj.gguf");
+        std::fs::write(&fake_gguf, b"GGUF").unwrap();
+        std::fs::write(&fake_mmproj, b"CLIP").unwrap();
+
+        let create_dump = tmp.join("create_args.txt");
+        let store_path_dump = tmp.join("store_path.txt");
+        let mock_bin = tmp.join("mock_ollama_import.sh");
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import sys, os, http.server, socketserver
+if len(sys.argv) >= 2 and sys.argv[1] == "create":
+    with open("{create_dump}", "w") as f:
+        f.write(" ".join(sys.argv[1:]) + "\n")
+        mf_idx = sys.argv.index("-f") + 1
+        f.write(open(sys.argv[mf_idx]).read())
+    sys.exit(0)
+host, port = os.environ["OLLAMA_HOST"].split(":")
+with open("{store_path_dump}", "w") as f:
+    f.write(os.environ.get("OLLAMA_MODELS", ""))
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers()
+        self.wfile.write(b'{{"version":"0.40-mock"}}')
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", 0))
+        _ = self.rfile.read(n)
+        self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers()
+        self.wfile.write(b'{{"message":{{"role":"assistant","content":"imported-ok"}},"done":true,"prompt_eval_count":5,"prompt_eval_duration":1000000,"eval_count":3,"eval_duration":2000000}}\n')
+socketserver.TCPServer.allow_reuse_address = True
+with socketserver.TCPServer((host, int(port)), H) as httpd:
+    httpd.serve_forever()
+"#,
+            create_dump = create_dump.display(),
+            store_path_dump = store_path_dump.display(),
+        );
+        std::fs::write(&mock_bin, script).unwrap();
+        let mut perms = std::fs::metadata(&mock_bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&mock_bin, perms).unwrap();
+
+        let recipe = OllamaRecipe {
+            binary_path: Some(mock_bin),
+            models_dir: Some(tmp.clone()),
+            import_gguf_path: Some(fake_gguf),
+            import_mmproj_path: Some(fake_mmproj),
+            import_modelfile_directives: vec!["PARAMETER top_k 20".into()],
+            delete_imported_after_run: true,
+            ..Default::default()
+        };
+        let mut target = bench_core::ModelTarget::ollama("tmp-imported:latest", "rtx3090");
+        target.recipe = bench_core::EngineRecipe::Ollama(recipe);
+
+        let session = crate::ActiveEngineSession::prepare(&target).await.unwrap();
+        let temp_store = PathBuf::from(std::fs::read_to_string(&store_path_dump).unwrap());
+        assert!(temp_store.is_dir(), "temp OLLAMA_MODELS dir must exist while running");
+
+        let create_log = std::fs::read_to_string(&create_dump).unwrap();
+        assert!(create_log.contains("create tmp-imported:latest"));
+        assert!(create_log.contains("FROM "));
+        assert!(create_log.contains("PARAMETER top_k 20"));
+
+        session.teardown().await.unwrap();
+        assert!(
+            !temp_store.exists(),
+            "temp OLLAMA_MODELS dir must be deleted on teardown to reclaim disk space"
         );
 
         let _ = std::fs::remove_dir_all(&tmp);

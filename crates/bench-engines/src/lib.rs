@@ -146,7 +146,7 @@ pub(crate) async fn terminate_child_process_group(child: &mut Child, label: &str
         unsafe {
             libc::kill(pgid, libc::SIGTERM);
         }
-        if tokio::time::timeout(Duration::from_millis(1500), child.wait())
+        if tokio::time::timeout(Duration::from_millis(5000), child.wait())
             .await
             .is_ok()
         {
@@ -255,6 +255,7 @@ impl ActiveEngineSession {
                     }
                 }
                 let should_spawn = effective.spawn_isolated_server
+                    || effective.import_gguf_path.is_some()
                     || effective
                         .gpu_config
                         .as_ref()
@@ -567,6 +568,8 @@ mod tests {
             }),
             sampling: SamplingParams::default(),
             gpu_config: None,
+            supports_vision: None,
+            notes: None,
         };
         let vsess = ActiveEngineSession::prepare(&t_vllm).await.unwrap();
         assert_eq!(vsess.api_style(), ApiStyle::OpenAiCompatible);
@@ -605,6 +608,8 @@ mod tests {
                 }),
                 sampling: SamplingParams::default(),
                 gpu_config: None,
+                supports_vision: None,
+                notes: None,
             };
             assert!(ActiveEngineSession::prepare(&t_mlx).await.is_err());
         }

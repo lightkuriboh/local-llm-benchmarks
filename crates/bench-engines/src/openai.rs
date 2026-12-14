@@ -89,6 +89,12 @@ where
         "top_p": sampling.top_p,
         "max_tokens": max_tokens_override.unwrap_or(sampling.max_tokens),
     });
+    if let Some(tk) = sampling.top_k {
+        body["top_k"] = json!(tk);
+    }
+    if let Some(mp) = sampling.min_p {
+        body["min_p"] = json!(mp);
+    }
     if let Some(seed) = sampling.seed {
         body["seed"] = json!(seed);
     }
@@ -98,6 +104,9 @@ where
         } else {
             body["repetition_penalty"] = json!(rp);
         }
+    }
+    if let Some(pp) = sampling.presence_penalty {
+        body["presence_penalty"] = json!(pp);
     }
     if is_llamacpp {
         // Ask llama-server to attach its exact server-side timings object to SSE chunks
