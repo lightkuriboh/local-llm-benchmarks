@@ -6,7 +6,7 @@ use bench_core::{
     aggregate_trials, default_data_dir, default_gpu_configs_for_hardware,
     tuning_gpu_configs_for_hardware, BenchmarkPlan, BenchmarkStore, EngineRecipe, GpuRunConfig,
     HarnessConfig, LlamaCppRecipe, ModelTarget, PromptItem, PromptSuite, SamplingParams,
-    DEFAULT_SYSTEM_PROMPT,
+    WorkspaceLayout, DEFAULT_SYSTEM_PROMPT,
 };
 use bench_engines::llamacpp::find_llama_server_binary;
 use bench_engines::ollama::discover_ollama_models;
@@ -99,12 +99,34 @@ struct RunArgs {
     max_tokens: u32,
     #[arg(long, default_value_t = 0.0)]
     temperature: f32,
+    #[arg(long)]
+    top_p: Option<f32>,
+    #[arg(long)]
+    top_k: Option<u32>,
+    #[arg(long)]
+    min_p: Option<f32>,
+    #[arg(long)]
+    repeat_penalty: Option<f32>,
+    #[arg(long)]
+    presence_penalty: Option<f32>,
     #[arg(long, default_value_t = 1)]
     iterations: u32,
     #[arg(long, default_value_t = 0)]
     warmup: u32,
     #[arg(long, default_value_t = 500)]
     cooldown_ms: u64,
+    /// Optional deterministic run directory ID (enables clean `--resume` across restarts)
+    #[arg(long)]
+    run_id: Option<String>,
+    /// Resume an existing run using `<data_dir>/runs/<run_id>/progress.json`
+    #[arg(long, default_value_t = false)]
+    resume: bool,
+    /// When used with `--resume`, also re-run steps that previously failed or timed out
+    #[arg(long, default_value_t = false)]
+    retry_failed: bool,
+    /// Output directory organization: `hierarchical` (default) or `flat`
+    #[arg(long, default_value = "hierarchical")]
+    output_layout: String,
     /// llama.cpp specific flags
     #[arg(long, default_value_t = 99)]
     llama_ngl: i32,
@@ -118,6 +140,12 @@ struct RunArgs {
     llama_ctv: Option<String>,
     #[arg(long)]
     llama_tensor_split: Option<String>,
+    #[arg(long)]
+    llama_mmproj: Option<PathBuf>,
+    #[arg(long)]
+    llama_draft: Option<PathBuf>,
+    #[arg(long = "llama-extra-arg")]
+    llama_extra_args: Vec<String>,
     /// Export results to CSV / JSON after completion
     #[arg(long)]
     export_csv: Option<PathBuf>,
@@ -330,15 +358,27 @@ async fn run_cli_command(
                 num_ctx,
                 max_tokens,
                 temperature,
+                top_p,
+                top_k,
+                min_p,
+                repeat_penalty,
+                presence_penalty,
                 iterations,
                 warmup,
                 cooldown_ms,
+                run_id,
+                resume,
+                retry_failed,
+                output_layout,
                 llama_ngl,
                 llama_ctx,
                 llama_fa,
                 llama_ctk,
                 llama_ctv,
                 llama_tensor_split,
+                llama_mmproj,
+                llama_draft,
+                llama_extra_args,
                 export_csv,
                 export_json,
             } = *args;
@@ -379,8 +419,23 @@ async fn run_cli_command(
 
             let sampling = SamplingParams {
                 temperature,
+                top_p: top_p.unwrap_or(1.0),
+                top_k,
+                min_p,
                 max_tokens,
+                repeat_penalty,
+                presence_penalty,
                 ..Default::default()
+            };
+            let workspace_layout = match output_layout.trim().to_ascii_lowercase().as_str() {
+                "hierarchical" | "tree" => WorkspaceLayout::Hierarchical,
+                "flat" | "legacy" | "legacy_flat" => WorkspaceLayout::LegacyFlat,
+                other => {
+                    return Err(anyhow!(
+                        "Unknown --output-layout '{}'. Expected 'hierarchical' or 'flat'",
+                        other
+                    ));
+                }
             };
 
             // Resolve requested GPU configurations (preset + explicit --gpu-config specs)
@@ -438,10 +493,13 @@ async fn run_cli_command(
                         };
                         let mut recipe = LlamaCppRecipe {
                             model_source,
+                            mmproj_path: llama_mmproj.clone(),
+                            spec_draft_model: llama_draft.clone(),
                             n_gpu_layers: llama_ngl,
                             ctx_size: llama_ctx,
                             flash_attn: llama_fa.clone(),
                             tensor_split: llama_tensor_split.clone(),
+                            extra_args: llama_extra_args.clone(),
                             ..Default::default()
                         };
                         if llama_ctk.is_some() {
@@ -464,6 +522,8 @@ async fn run_cli_command(
                             recipe: EngineRecipe::Vllm(recipe),
                             sampling: sampling.clone(),
                             gpu_config: None,
+                            supports_vision: None,
+                            notes: None,
                         }
                     }
                     "mlx" => {
@@ -478,6 +538,8 @@ async fn run_cli_command(
                             recipe: EngineRecipe::Mlx(recipe),
                             sampling: sampling.clone(),
                             gpu_config: None,
+                            supports_vision: None,
+                            notes: None,
                         }
                     }
                     other => return Err(anyhow!("Unknown engine '{}'", other)),
@@ -534,6 +596,10 @@ async fn run_cli_command(
                 cooldown_ms,
                 telemetry_interval_ms: 250,
                 notes: "CLI execution".into(),
+                run_id_override: run_id,
+                workspace_layout,
+                resume_from_checkpoint: resume,
+                retry_failed_on_resume: retry_failed,
             };
 
             let runner = BenchmarkRunner::new(store.clone(), monitor, data_dir);

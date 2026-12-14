@@ -256,6 +256,8 @@ impl McpBenchmarkBackend for RunnerMcpBackend {
                             recipe: EngineRecipe::Vllm(recipe),
                             sampling: sampling.clone(),
                             gpu_config: None,
+                            supports_vision: None,
+                            notes: None,
                         }
                     }
                     "mlx" => {
@@ -270,6 +272,8 @@ impl McpBenchmarkBackend for RunnerMcpBackend {
                             recipe: EngineRecipe::Mlx(recipe),
                             sampling: sampling.clone(),
                             gpu_config: None,
+                            supports_vision: None,
+                            notes: None,
                         }
                     }
                     other => {
@@ -356,6 +360,10 @@ impl McpBenchmarkBackend for RunnerMcpBackend {
             cooldown_ms: 500,
             telemetry_interval_ms: 250,
             notes: "MCP invocation".into(),
+            run_id_override: None,
+            workspace_layout: bench_core::WorkspaceLayout::Hierarchical,
+            resume_from_checkpoint: false,
+            retry_failed_on_resume: false,
         };
 
         let cancel = Arc::new(AtomicBool::new(false));

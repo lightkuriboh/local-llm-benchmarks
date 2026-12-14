@@ -1,4 +1,6 @@
 /target
 .llm-bench-data/
+benchmark-outputs/
+.local-bench-env
 *.db-shm
 *.db-wal

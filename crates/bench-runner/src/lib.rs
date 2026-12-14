@@ -2,11 +2,12 @@ pub mod mcp_backend;
 
 use anyhow::Result;
 use bench_core::{
-    aggregate_trials, apply_gpu_isolation_audit, compute_trial_metrics, prepare_trial_workspace,
-    render_system_prompt, scan_workspace_manifest, sha256_hex, AggregatedMetrics, BenchmarkPlan,
-    BenchmarkRun, BenchmarkStore, EngineKind, EngineRecipe, GpuSnapshot, HarnessConfig,
-    HarnessKind, McpServerConfig, ModelTarget, PromptItem, RawTurnCapture, TrialResult,
-    TrialStatus,
+    aggregate_trials, apply_gpu_isolation_audit, checkpoint_step_key, compute_trial_metrics,
+    prepare_trial_workspace_with_layout, render_markdown_summary, render_system_prompt,
+    scan_workspace_manifest, sha256_hex, write_reproducibility_manifest, AggregatedMetrics,
+    BenchmarkPlan, BenchmarkRun, BenchmarkStore, EngineKind, EngineRecipe, GpuSnapshot,
+    HarnessConfig, HarnessKind, McpServerConfig, ModelTarget, PromptItem, RawTurnCapture,
+    RunCheckpoint, TrialResult, TrialStatus, WorkspaceLayout,
 };
 use bench_engines::{ActiveEngineSession, ChatMessage};
 use bench_harness::{run_external_harness, HarnessRunContext};
@@ -192,14 +193,30 @@ impl BenchmarkRunner {
             }
         };
 
-        let run_id = format!(
-            "{}_{}",
-            Utc::now().format("%Y%m%d_%H%M%S"),
-            &Uuid::new_v4().to_string()[..6]
-        );
+        let run_id = plan
+            .run_id_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| {
+                format!(
+                    "{}_{}",
+                    Utc::now().format("%Y%m%d_%H%M%S"),
+                    &Uuid::new_v4().to_string()[..6]
+                )
+            });
         let runs_root = self.data_dir.join("runs");
         let run_dir = runs_root.join(&run_id);
         tokio::fs::create_dir_all(&run_dir).await?;
+
+        if let Err(e) = write_reproducibility_manifest(&run_dir, &run_id, plan) {
+            tracing::warn!(
+                run_id = %run_id,
+                "Failed writing reproducibility_manifest.json: {}",
+                e
+            );
+        }
 
         let mon_env = Arc::clone(&self.monitor);
         let env_snap = tokio::task::spawn_blocking(move || mon_env.environment_snapshot()).await?;
@@ -269,6 +286,17 @@ impl BenchmarkRunner {
                     );
                 }
 
+                let summary_md = render_markdown_summary(
+                    &run_id,
+                    &plan.run_name,
+                    &final_status,
+                    &aggregated,
+                    &all_trials,
+                );
+                if let Err(e) = tokio::fs::write(run_dir.join("summary.md"), summary_md).await {
+                    tracing::warn!(run_id = %run_id, "Failed writing summary.md: {}", e);
+                }
+
                 tracing::info!(
                     run_id = %run_id,
                     status = %final_status,
@@ -305,7 +333,7 @@ impl BenchmarkRunner {
         &self,
         run_id: &str,
         runs_root: &Path,
-        _run_dir: &Path,
+        run_dir: &Path,
         detected_gpus: &[GpuSnapshot],
         plan: &BenchmarkPlan,
         cancel: Arc<AtomicBool>,
@@ -323,9 +351,69 @@ impl BenchmarkRunner {
             plan.harnesses.clone()
         };
         let iters = plan.iterations.max(1);
+        let total_measured_steps =
+            plan.targets.len() * harnesses.len() * plan.suite.prompts.len() * (iters as usize);
         let total_steps = plan.targets.len()
             * harnesses.len()
             * (plan.warmup_runs as usize + plan.suite.prompts.len() * (iters as usize));
+
+        let mut checkpoint = if plan.resume_from_checkpoint {
+            match RunCheckpoint::load_if_exists(run_dir)? {
+                Some(mut existing) => {
+                    existing.total_planned_steps = total_measured_steps;
+                    let (ok, fail, to, sk) = existing.counts();
+                    tracing::info!(
+                        run_id = %run_id,
+                        ok,
+                        fail,
+                        timeout = to,
+                        skipped = sk,
+                        "Loaded existing progress checkpoint for resume"
+                    );
+                    emit(RunnerEvent::Status {
+                        message: format!(
+                            "Resuming run '{}' from checkpoint (ok={}, fail={}, timeout={}, skipped={})",
+                            run_id, ok, fail, to, sk
+                        ),
+                    });
+                    existing
+                }
+                None => RunCheckpoint::new(run_id, &plan.run_name, total_measured_steps),
+            }
+        } else {
+            RunCheckpoint::new(run_id, &plan.run_name, total_measured_steps)
+        };
+        let _ = checkpoint.save_atomic(run_dir);
+
+        let mut all_trials: Vec<TrialResult> = if plan.resume_from_checkpoint {
+            let store = self.store.clone();
+            let rid = run_id.to_string();
+            tokio::task::spawn_blocking(move || store.get_trials_for_run(&rid))
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        let persist_progress = |cp: &mut RunCheckpoint, trials: &[TrialResult], trial: &TrialResult| {
+            if let Err(e) = cp.record_trial(run_dir, trial) {
+                tracing::warn!(run_id = %run_id, "Failed updating progress checkpoint: {}", e);
+            }
+            let agg = aggregate_trials(trials);
+            let md = render_markdown_summary(run_id, &plan.run_name, "running", &agg, trials);
+            let _ = std::fs::write(run_dir.join("summary.md"), md);
+            if let Ok(sum_json) = serde_json::to_string_pretty(&json!({
+                "run_id": run_id,
+                "name": plan.run_name,
+                "status": "running",
+                "aggregated": agg,
+                "trial_count": trials.len(),
+            })) {
+                let _ = std::fs::write(run_dir.join("run_summary.json"), sum_json);
+            }
+        };
 
         emit(RunnerEvent::RunStarted {
             run_id: run_id.to_string(),
@@ -333,7 +421,6 @@ impl BenchmarkRunner {
         });
 
         let mut step_index = 0_usize;
-        let mut all_trials = Vec::new();
         let mut was_cancelled = false;
 
         // STRICT SEQUENTIAL LOOP OVER MODEL TARGETS
@@ -341,6 +428,49 @@ impl BenchmarkRunner {
             if cancel.load(Ordering::Relaxed) {
                 was_cancelled = true;
                 break;
+            }
+
+            // If resuming and every measured step for this target is already done, skip loading/importing it!
+            if plan.resume_from_checkpoint {
+                let mut any_remaining = false;
+                'check_rem: for harness in &harnesses {
+                    for prompt in &plan.suite.prompts {
+                        for iter in 1..=iters {
+                            let key = checkpoint_step_key(
+                                raw_target.recipe.kind().as_str(),
+                                &raw_target.model_id,
+                                &raw_target.config_name,
+                                &harness.name,
+                                &prompt.id,
+                                iter,
+                            );
+                            if !checkpoint.should_skip(&key, plan.retry_failed_on_resume) {
+                                any_remaining = true;
+                                break 'check_rem;
+                            }
+                        }
+                    }
+                }
+                if !any_remaining {
+                    step_index += harnesses.len()
+                        * (plan.warmup_runs as usize + plan.suite.prompts.len() * (iters as usize));
+                    tracing::info!(
+                        run_id = %run_id,
+                        engine = %raw_target.recipe.kind(),
+                        model = %raw_target.model_id,
+                        config = %raw_target.config_name,
+                        "Skipping target — all steps already completed in checkpoint"
+                    );
+                    emit(RunnerEvent::Status {
+                        message: format!(
+                            "Skipping {} {} ({}) — already completed in checkpoint",
+                            raw_target.recipe.kind(),
+                            raw_target.model_id,
+                            raw_target.config_name
+                        ),
+                    });
+                    continue;
+                }
             }
 
             // Resolve NVML GPU UUIDs automatically for index-based GPU configs so CUDA device
@@ -416,23 +546,40 @@ impl BenchmarkRunner {
                         for (p_idx, prompt) in plan.suite.prompts.iter().enumerate() {
                             for iter in 1..=iters {
                                 step_index += 1;
+                                let step_key = checkpoint_step_key(
+                                    target.recipe.kind().as_str(),
+                                    &target.model_id,
+                                    &target.config_name,
+                                    &harness.name,
+                                    &prompt.id,
+                                    iter,
+                                );
+                                if plan.resume_from_checkpoint
+                                    && checkpoint
+                                        .should_skip(&step_key, plan.retry_failed_on_resume)
+                                {
+                                    continue;
+                                }
                                 let trial = self
-                                    .record_failed_trial(
+                                    .record_terminal_trial(
                                         run_id,
                                         runs_root,
+                                        plan.workspace_layout,
                                         target,
                                         harness,
                                         p_idx,
                                         prompt,
                                         iter,
                                         false,
+                                        TrialStatus::Failed,
                                         format!("Engine prepare failed: {}", err),
                                     )
                                     .await?;
                                 emit(RunnerEvent::TrialCompleted {
                                     trial: Box::new(trial.clone()),
                                 });
-                                all_trials.push(trial);
+                                all_trials.push(trial.clone());
+                                persist_progress(&mut checkpoint, &all_trials, &trial);
                             }
                         }
                     }
@@ -509,6 +656,7 @@ impl BenchmarkRunner {
                         .execute_single_trial(
                             run_id,
                             runs_root,
+                            plan.workspace_layout,
                             &session,
                             proxy.as_ref(),
                             mcp_pool.as_mut(),
@@ -556,6 +704,47 @@ impl BenchmarkRunner {
                                 break 'prompt_loop;
                             }
                             step_index += 1;
+                            let step_key = checkpoint_step_key(
+                                target.recipe.kind().as_str(),
+                                &target.model_id,
+                                &target.config_name,
+                                &harness.name,
+                                &prompt.id,
+                                iter,
+                            );
+                            if plan.resume_from_checkpoint
+                                && checkpoint.should_skip(&step_key, plan.retry_failed_on_resume)
+                            {
+                                tracing::info!(
+                                    run_id = %run_id,
+                                    step = %step_key,
+                                    "Skipping already-completed step from checkpoint"
+                                );
+                                continue;
+                            }
+                            if !prompt.images.is_empty() && target.supports_vision == Some(false) {
+                                let trial = self
+                                    .record_terminal_trial(
+                                        run_id,
+                                        runs_root,
+                                        plan.workspace_layout,
+                                        target,
+                                        harness,
+                                        p_idx,
+                                        prompt,
+                                        iter,
+                                        false,
+                                        TrialStatus::Skipped,
+                                        "Skipped vision prompt: model is configured text-only (supports_vision=false)".into(),
+                                    )
+                                    .await?;
+                                emit(RunnerEvent::TrialCompleted {
+                                    trial: Box::new(trial.clone()),
+                                });
+                                all_trials.push(trial.clone());
+                                persist_progress(&mut checkpoint, &all_trials, &trial);
+                                continue;
+                            }
                             emit(RunnerEvent::TrialStarted {
                                 step_index,
                                 total_steps,
@@ -570,6 +759,7 @@ impl BenchmarkRunner {
                                 .execute_single_trial(
                                     run_id,
                                     runs_root,
+                                    plan.workspace_layout,
                                     &session,
                                     proxy.as_ref(),
                                     mcp_pool.as_mut(),
@@ -595,7 +785,8 @@ impl BenchmarkRunner {
                                     emit(RunnerEvent::TrialCompleted {
                                         trial: Box::new(trial.clone()),
                                     });
-                                    all_trials.push(trial);
+                                    all_trials.push(trial.clone());
+                                    persist_progress(&mut checkpoint, &all_trials, &trial);
                                     if trial_cancelled {
                                         was_cancelled = true;
                                         break 'prompt_loop;
@@ -665,6 +856,7 @@ impl BenchmarkRunner {
         &self,
         run_id: &str,
         runs_root: &Path,
+        layout: WorkspaceLayout,
         session: &ActiveEngineSession,
         proxy: Option<&TelemetryProxy>,
         mcp_pool: Option<&mut DirectMcpPool>,
@@ -695,7 +887,7 @@ impl BenchmarkRunner {
             let prompt_id_s = prompt.id.clone();
             let seed_owned = prompt.seed_dir.clone();
             tokio::task::spawn_blocking(move || {
-                prepare_trial_workspace(
+                prepare_trial_workspace_with_layout(
                     &runs_root_owned,
                     &run_id_s,
                     &engine_s,
@@ -706,6 +898,7 @@ impl BenchmarkRunner {
                     &prompt_id_s,
                     iteration,
                     seed_owned.as_deref(),
+                    layout,
                 )
             })
             .await??
@@ -1074,17 +1267,19 @@ impl BenchmarkRunner {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn record_failed_trial(
+    async fn record_terminal_trial(
         &self,
         run_id: &str,
         runs_root: &Path,
+        layout: WorkspaceLayout,
         target: &ModelTarget,
         harness: &HarnessConfig,
         prompt_idx: usize,
         prompt: &PromptItem,
         iteration: u32,
         is_warmup: bool,
-        err_msg: String,
+        status: TrialStatus,
+        reason_msg: String,
     ) -> Result<TrialResult> {
         let (output_dir, workspace_dir, _) = {
             let runs_root_owned = runs_root.to_path_buf();
@@ -1095,7 +1290,7 @@ impl BenchmarkRunner {
             let harness_s = harness.name.clone();
             let prompt_id_s = prompt.id.clone();
             tokio::task::spawn_blocking(move || {
-                prepare_trial_workspace(
+                prepare_trial_workspace_with_layout(
                     &runs_root_owned,
                     &run_id_s,
                     &engine_s,
@@ -1106,6 +1301,7 @@ impl BenchmarkRunner {
                     &prompt_id_s,
                     iteration,
                     None,
+                    layout,
                 )
             })
             .await??
@@ -1122,8 +1318,8 @@ impl BenchmarkRunner {
             prompt_title: prompt.title.clone(),
             iteration,
             is_warmup,
-            status: TrialStatus::Failed,
-            error_message: Some(err_msg),
+            status,
+            error_message: Some(reason_msg),
             started_at: now,
             finished_at: now,
             metrics: Default::default(),
@@ -1309,6 +1505,10 @@ for line in sys.stdin:
             cooldown_ms: 10,
             telemetry_interval_ms: 100,
             notes: "unit".into(),
+            run_id_override: None,
+            workspace_layout: WorkspaceLayout::Hierarchical,
+            resume_from_checkpoint: false,
+            retry_failed_on_resume: false,
         };
 
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -1402,13 +1602,93 @@ for line in sys.stdin:
             .is_err());
 
         // Test cancellation path
-        let cancel_runner = BenchmarkRunner::new(store, monitor, tmp.clone());
+        let cancel_runner = BenchmarkRunner::new(store.clone(), monitor.clone(), tmp.clone());
         let cancel_flag = Arc::new(AtomicBool::new(true));
         let cancelled = cancel_runner
             .execute_plan(&plan, cancel_flag, None)
             .await
             .unwrap();
         assert_eq!(cancelled.run.status, "cancelled");
+
+        // Test checkpoint resume + vision skip on text-only model + reproducibility manifest + summary.md
+        let mut text_only_target = ModelTarget::ollama("mock:0.5b", "rtx3090");
+        if let EngineRecipe::Ollama(ref mut r) = text_only_target.recipe {
+            r.base_url = base_url.clone();
+            r.flush_after_model = false;
+        }
+        text_only_target.supports_vision = Some(false);
+
+        let resume_plan = BenchmarkPlan {
+            run_name: "resume-e2e".into(),
+            suite: PromptSuite {
+                id: "s-resume".into(),
+                name: "Resume Suite".into(),
+                description: String::new(),
+                system_prompt_template: DEFAULT_SYSTEM_PROMPT.into(),
+                skill_files: vec![],
+                prompts: vec![
+                    PromptItem {
+                        id: "p_text".into(),
+                        title: "Text Prompt".into(),
+                        category: "text".into(),
+                        prompt: "Hello".into(),
+                        system_prompt_override: None,
+                        seed_dir: None,
+                        max_tokens_override: Some(16),
+                        images: Vec::new(),
+                    },
+                    PromptItem {
+                        id: "p_vision".into(),
+                        title: "Vision Prompt".into(),
+                        category: "vision".into(),
+                        prompt: "Describe photo".into(),
+                        system_prompt_override: None,
+                        seed_dir: None,
+                        max_tokens_override: Some(16),
+                        images: vec![tmp.join("nonexistent.jpg")],
+                    },
+                ],
+            },
+            targets: vec![text_only_target],
+            harnesses: vec![HarnessConfig::direct()],
+            mcp_servers: Vec::new(),
+            iterations: 1,
+            warmup_runs: 0,
+            cooldown_ms: 0,
+            telemetry_interval_ms: 100,
+            notes: "resume-test".into(),
+            run_id_override: Some("fixed_resume_run".into()),
+            workspace_layout: WorkspaceLayout::Hierarchical,
+            resume_from_checkpoint: true,
+            retry_failed_on_resume: false,
+        };
+        let resume_runner = BenchmarkRunner::new(store, monitor, tmp.clone());
+        let first_pass = resume_runner
+            .execute_plan(&resume_plan, Arc::new(AtomicBool::new(false)), None)
+            .await
+            .unwrap();
+        assert_eq!(first_pass.run.id, "fixed_resume_run");
+        assert!(first_pass
+            .trials
+            .iter()
+            .any(|t| t.prompt_id == "p_text" && t.status == TrialStatus::Succeeded));
+        assert!(first_pass
+            .trials
+            .iter()
+            .any(|t| t.prompt_id == "p_vision" && t.status == TrialStatus::Skipped));
+        let run_dir = tmp.join("runs/fixed_resume_run");
+        assert!(run_dir.join("progress.json").is_file());
+        assert!(run_dir.join("progress.jsonl").is_file());
+        assert!(run_dir.join("reproducibility_manifest.json").is_file());
+        assert!(run_dir.join("summary.md").is_file());
+
+        // Second pass with resume_from_checkpoint=true must skip all completed steps and preserve prior trials
+        let second_pass = resume_runner
+            .execute_plan(&resume_plan, Arc::new(AtomicBool::new(false)), None)
+            .await
+            .unwrap();
+        assert_eq!(second_pass.run.status, "completed");
+        assert_eq!(second_pass.trials.len(), 2);
 
         let _ = fs::remove_dir_all(&tmp);
     }

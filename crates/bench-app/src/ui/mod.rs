@@ -521,6 +521,10 @@ impl BenchDesktopApp {
             cooldown_ms: self.cooldown_ms,
             telemetry_interval_ms: self.telemetry_interval_ms,
             notes: "Desktop GUI run".into(),
+            run_id_override: None,
+            workspace_layout: bench_core::WorkspaceLayout::Hierarchical,
+            resume_from_checkpoint: false,
+            retry_failed_on_resume: false,
         };
 
         self.is_running = true;
