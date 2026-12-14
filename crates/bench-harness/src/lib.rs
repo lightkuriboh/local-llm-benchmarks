@@ -66,6 +66,13 @@ pub fn default_harness_presets() -> Vec<HarnessConfig> {
             ],
             env: BTreeMap::from([
                 ("OPENCODE_CONFIG".into(), "{{workspace}}/opencode.json".into()),
+                ("OPENCODE_DISABLE_AUTOUPDATE".into(), "1".into()),
+                ("OPENCODE_DISABLE_MODELS_FETCH".into(), "1".into()),
+                ("OPENCODE_DISABLE_LSP_DOWNLOAD".into(), "1".into()),
+                ("OPENCODE_DISABLE_DEFAULT_PLUGINS".into(), "1".into()),
+                ("OPENCODE_DISABLE_SHARE".into(), "1".into()),
+                ("OPENCODE_DISABLE_CLAUDE_CODE".into(), "1".into()),
+                ("OPENCODE_DISABLE_EXTERNAL_SKILLS".into(), "1".into()),
                 ("OPENAI_API_BASE".into(), "{{proxy_openai_url}}".into()),
                 ("OPENAI_BASE_URL".into(), "{{proxy_openai_url}}".into()),
                 ("OPENAI_API_KEY".into(), "llm-bench-local".into()),
@@ -89,6 +96,13 @@ pub fn default_harness_presets() -> Vec<HarnessConfig> {
             ],
             env: BTreeMap::from([
                 ("OPENCODE_CONFIG".into(), "{{workspace}}/opencode.json".into()),
+                ("OPENCODE_DISABLE_AUTOUPDATE".into(), "1".into()),
+                ("OPENCODE_DISABLE_MODELS_FETCH".into(), "1".into()),
+                ("OPENCODE_DISABLE_LSP_DOWNLOAD".into(), "1".into()),
+                ("OPENCODE_DISABLE_DEFAULT_PLUGINS".into(), "1".into()),
+                ("OPENCODE_DISABLE_SHARE".into(), "1".into()),
+                ("OPENCODE_DISABLE_CLAUDE_CODE".into(), "1".into()),
+                ("OPENCODE_DISABLE_EXTERNAL_SKILLS".into(), "1".into()),
                 ("OPENAI_BASE_URL".into(), "{{proxy_openai_url}}".into()),
                 ("OPENAI_API_KEY".into(), "llm-bench-local".into()),
                 ("OLLAMA_HOST".into(), "{{proxy_ollama_url}}".into()),
@@ -543,7 +557,14 @@ pub async fn run_external_harness(
 
     // Prevent corporate/sandbox HTTP_PROXY from breaking harness -> 127.0.0.1 bench-proxy
     let no_proxy = merged_no_proxy_value();
-    cmd.env("NO_PROXY", &no_proxy).env("no_proxy", &no_proxy);
+    cmd.env("NO_PROXY", &no_proxy)
+        .env("no_proxy", &no_proxy)
+        .env_remove("HTTP_PROXY")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("http_proxy")
+        .env_remove("https_proxy")
+        .env_remove("ALL_PROXY")
+        .env_remove("all_proxy");
 
     for (k, v) in &config.env {
         cmd.env(
@@ -710,7 +731,7 @@ fn write_opencode_isolated_config(config: &HarnessConfig, ctx: &HarnessRunContex
                         "name": &ctx.model_id,
                         "limit": {
                             "context": 32768,
-                            "output": 8192
+                            "output": 16384
                         }
                     }
                 }
@@ -839,7 +860,13 @@ async fn run_zed_acp_stdio(
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .env("NO_PROXY", &no_proxy)
-        .env("no_proxy", &no_proxy);
+        .env("no_proxy", &no_proxy)
+        .env_remove("HTTP_PROXY")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("http_proxy")
+        .env_remove("https_proxy")
+        .env_remove("ALL_PROXY")
+        .env_remove("all_proxy");
     configure_process_group(&mut cmd);
 
     for (k, v) in &config.env {
