@@ -750,6 +750,10 @@ def build_recipe_toml(
             ensure_flag("--presence-penalty", str(spec.presence_penalty))
         if "-np" not in extra_args:
             extra_args.extend(["-np", "1"])
+        # Prevent thinking models from accumulating all prior turns' <think> traces across
+        # multi-step coding agent loops (matches Ollama behavior and avoids 32K context overflow).
+        if "--no-reasoning-preserve" not in extra_args:
+            extra_args.append("--no-reasoning-preserve")
 
         lines.append("[targets.recipe]")
         lines.append('type = "llama_cpp"')
@@ -759,7 +763,8 @@ def build_recipe_toml(
         if draft_abs is not None:
             lines.append(f"spec_draft_model = {toml_escape(str(draft_abs))}")
         lines.append("n_gpu_layers = 99")
-        lines.append(f"ctx_size = {spec.ctx_size}")
+        effective_ctx = max(spec.ctx_size, 49152) if spec.approx_vram_gb <= 12.5 else spec.ctx_size
+        lines.append(f"ctx_size = {effective_ctx}")
         lines.append("batch_size = 2048")
         lines.append("ubatch_size = 512")
         lines.append('flash_attn = "on"')
@@ -782,7 +787,8 @@ def build_recipe_toml(
         lines.append("[targets.recipe]")
         lines.append('type = "ollama"')
         lines.append('base_url = "http://127.0.0.1:11434"')
-        lines.append(f"num_ctx = {spec.ctx_size}")
+        effective_ctx = max(spec.ctx_size, 49152) if spec.approx_vram_gb <= 12.5 else spec.ctx_size
+        lines.append(f"num_ctx = {effective_ctx}")
         lines.append('keep_alive = "5m"')
         lines.append("flush_after_model = true")
         lines.append("spawn_isolated_server = true")
