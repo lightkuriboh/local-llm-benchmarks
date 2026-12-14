@@ -2,5 +2,7 @@
 .llm-bench-data/
 benchmark-outputs/
 .local-bench-env
+__pycache__/
+*.pyc
 *.db-shm
 *.db-wal

@@ -1,0 +1,38 @@
+id = "rtx3090-text-long-v1"
+name = "RTX 3090 Long-Form Text, Systems Coding & Architecture Suite"
+description = "Three substantial one-off prompts (systems Rust, GPU roofline/KV analysis, Python + JSON schema) matching the baseline benchmark for direct cross-run comparability."
+system_prompt_template = """You are a senior systems engineer and technical author. Give thorough, accurate, self-contained answers without unnecessary filler."""
+skill_files = []
+
+[[prompts]]
+id = "rust_ring_buffer"
+title = "Rust Generic RingBuffer + Tests"
+category = "coding"
+max_tokens_override = 2560
+prompt = """Implement a complete, production-quality generic `RingBuffer<T>` in Rust using only the standard library (`Vec<Option<T>>` or `VecDeque`-free circular array). Include:
+1. Methods: `new(capacity: usize)`, `push(&mut self, value: T) -> Option<T>` (returns overwritten oldest item when full), `pop(&mut self) -> Option<T>`, `peek(&self) -> Option<&T>`, `len(&self) -> usize`, `capacity(&self) -> usize`, `is_empty(&self) -> bool`, and `is_full(&self) -> bool`.
+2. An `Iterator` implementation draining items in FIFO order.
+3. Four unit tests covering wrap-around overwrite, empty pop, capacity=1 edge case, and FIFO iteration.
+4. A concise section analyzing time/space complexity and cache locality."""
+
+[[prompts]]
+id = "gpu_kv_cache_essay"
+title = "Roofline & KV Cache Quantization Deep Dive"
+category = "technical_writing"
+max_tokens_override = 2560
+prompt = """Write a thorough ~600-word engineering explanation of why local LLM prefill is typically compute-bound while autoregressive token decode is memory-bandwidth-bound on modern NVIDIA GPUs. Cover:
+1. Arithmetic intensity (FLOPs/byte) contrast between batch prefill and single-token decode.
+2. How KV cache grows with context length, layers, KV heads (GQA), and head dimension — include a worked numerical memory calculation for an 8B model at 8,192 context.
+3. Trade-offs between FP16, Q8_0, and Q4_0 KV cache quantization plus Flash Attention.
+4. Practical multi-GPU splitting trade-offs (layer split vs tensor/row split over PCIe/Thunderbolt vs NVLink)."""
+
+[[prompts]]
+id = "rate_limiter_design"
+title = "Sliding-Window Token Bucket in Python + JSON Schema"
+category = "coding_structured"
+max_tokens_override = 2560
+prompt = """Design and implement a thread-safe per-key Sliding-Window + Token-Bucket hybrid rate limiter in Python 3 (standard library only, using `time.monotonic` and `threading.Lock`).
+Provide:
+1. Clean, well-typed Python implementation with `allow(key: str, cost: float = 1.0) -> tuple[bool, float]` returning `(allowed, retry_after_seconds)` and automatic stale-key eviction.
+2. A brief self-test script demonstrating burst allowance, throttling, and refill recovery.
+3. A valid JSON configuration object specifying three rate-limit tiers (`free`, `pro`, `internal`) with burst capacity, refill rate, window seconds, and eviction TTL."""

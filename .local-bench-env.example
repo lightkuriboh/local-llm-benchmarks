@@ -1,0 +1,6 @@
+# Copy this file to `.local-bench-env` (gitignored) and set your machine-local paths.
+# Never commit `.local-bench-env` to Git.
+GGUF_BASE_DIR=/path/to/your/models/gguf
+VISION_IMAGE_DIR=/path/to/your/test/photos
+BENCH_OUTPUT_DIR=./benchmark-outputs
+GPU_MATCH_NAME=RTX 3090

@@ -1,0 +1,64 @@
+id = "rtx3090-agent-circuit-lab-v1"
+name = "Agentic Project 2 (Hard): Interactive Digital Logic Circuit & 4-Bit ALU Studio"
+description = "Complex multi-file offline digital logic simulator featuring DAG/feedback-safe propagation engine, interactive node-port Bezier wiring, 4 preset circuits (including 2-Bit Adder + 7-Seg Hex LED & SR-Latch), auto Truth Table, Undo/Redo, and automated Node verification tests."
+system_prompt_template = """You are an autonomous software architect and interactive simulation engineer working inside an isolated project directory ({{workspace_dir}}).
+Rules:
+1. Work strictly inside the current directory.
+2. Build a 100% offline, zero-dependency HTML/CSS/JS application + Node.js automated test suite (DO NOT import any CDN libraries or external fonts).
+3. Structure the project cleanly across 6 modular files: `engine.js`, `presets.js`, `app.js`, `style.css`, `index.html`, and `verify.mjs`.
+4. Ensure `engine.js` and `presets.js` work seamlessly in BOTH the browser (`<script type="module">` or dual UMD/ESM) AND Node.js (`node verify.mjs`).
+5. After writing all files, run `node --check engine.js && node --check presets.js && node --check app.js && node verify.mjs` via bash and fix any failing assertion until `node verify.mjs` exits 0 with all tests passing!"""
+skill_files = []
+
+[[prompts]]
+id = "circuit_logic_lab"
+title = "Interactive Digital Logic Circuit & 4-Bit ALU Studio"
+category = "agentic_project_hard"
+max_tokens_override = 8192
+prompt = """Build a complete, 100% offline, zero-dependency **Interactive Digital Logic Circuit & 4-Bit ALU Studio** in the current directory across 6 files (`engine.js`, `presets.js`, `app.js`, `style.css`, `index.html`, `verify.mjs`):
+
+1. **`engine.js`** (pure logic circuit simulation engine — usable in both browser ESM and Node.js ESM):
+   - Export `CircuitEngine` (and helper functions) supporting component types:
+     - Sources: `INPUT` (user toggleable 0/1 with editable label), `CLOCK` (periodic 0/1 oscillator)
+     - Logic Gates: `AND`, `OR`, `NOT`, `NAND`, `NOR`, `XOR`, `XNOR`
+     - Displays: `OUTPUT` (LED indicator with label), `HEX7` (4-bit binary-to-hexadecimal 7-segment display with 4 input pins `B0..B3` rendering `0`–`F`)
+   - Node & Wire data model: unique IDs, `(x, y)` coordinates, named input/output ports, directed wires `(fromNodeId, fromPort, toNodeId, toPort)` enforcing single driver per input port.
+   - **Deterministic Simulation (`step()` / `stabilize(maxIterations = 32)`)**:
+     - Iteratively propagates signals until convergence or `maxIterations` (safely handles feedback loops like cross-coupled SR-Latches without hanging or throwing stack overflows, returning `{ converged, iterations }`).
+   - **Automatic Truth Table Synthesizer (`generateTruthTable()`)**:
+     - For circuits with 1 to 6 `INPUT` nodes, enumerates all $2^N$ binary combinations on a cloned snapshot (never corrupting live interactive state!), stabilizes each, and returns `{ inputs, outputs, rows }` where every row maps input bits -> output bits.
+   - **Undo / Redo History Stack** (`undo()`, `redo()`, `canUndo()`, `canRedo()`) snapshotting circuit mutations + **JSON Serialize / Deserialize** (`toJSON()`, `fromJSON()`).
+
+2. **`presets.js`** (4 cleanly laid-out, non-overlapping built-in digital circuits):
+   - Export `CIRCUIT_PRESETS` containing:
+     1. **`half_adder`**: Inputs `A, B` -> `XOR` -> `SUM`, `AND` -> `CARRY`.
+     2. **`full_adder`**: Inputs `A, B, Cin` -> 2 XORs, 2 ANDs, 1 OR -> `SUM`, `Cout`.
+     3. **`adder_2bit_hex`**: 2-bit Adder (`A0, A1, B0, B1`) using a Half Adder + Full Adder whose 3-bit output (`S0, S1, Cout`) feeds BOTH individual `OUTPUT` LEDs AND a `HEX7` 7-Segment Display showing `0`–`6` in real time!
+     4. **`sr_latch`**: Cross-coupled `NOR` SR-Latch (`S, R` -> `Q, Qbar`) demonstrating stateful memory retention when `S=0, R=0`.
+
+3. **`app.js`** (interactive PCB/EDA Canvas & Inspector Controller):
+   - Full interactive `<canvas>` schematic editor with subtle dot-grid background, pan (middle-drag or Space+drag) & zoom (mouse wheel):
+     - Left **Component Palette**: click a gate/component to spawn it at center (or drag-and-drop onto canvas), drag nodes smoothly with 16px grid snapping,
+     - **Interactive Port Wiring**: click/drag from an output port to an input port with live rubber-band preview curve; render wires as smooth cubic Bezier curves glowing bright emerald `#10b981` when HIGH (`1`) and cool slate `#475569` when LOW (`0`),
+     - Click any `INPUT` switch directly on the canvas to toggle `0`/`1` and immediately watch signal propagation & 7-Segment hex readout update,
+     - Click to select a gate or wire and press `Delete`/`Backspace` (or Delete button) to remove it cleanly,
+     - Render crisp vector logic gate shapes (distinct D-shape AND, curved OR/XOR, inverter bubbles on NOT/NAND/NOR/XNOR, glowing LEDs, and an authentic 7-segment display for `HEX7`!).
+   - Top toolbar: Preset selector dropdown (auto-loads **`2-Bit Adder + Hex Display`** on startup so the canvas looks alive immediately!), `Undo`, `Redo`, `Clock Play/Pause` + Hz selector, `Save` (`localStorage`), `Export JSON`, `Clear`.
+   - Right **Inspector & Live Truth Table Panel**:
+     - Shows circuit stats (Nodes, Wires, Converged status, Iterations),
+     - Live auto-generated **Truth Table** with the currently active input combination highlighted in emerald!
+
+4. **`style.css`** & **`index.html`**:
+   - Clean 3-column dark EDA studio layout (`#0b1120` canvas, `#111827` sidebars, crisp borders, `100vw × 100vh` viewport with zero page overflow), monospace labels, zero external assets, `<script type="module" src="app.js">`.
+
+5. **`verify.mjs`** (zero-dependency Node.js automated test suite):
+   - Imports `CircuitEngine` from `./engine.js` and `CIRCUIT_PRESETS` from `./presets.js`.
+   - Programmatically verifies:
+     - Half Adder truth table (all 4 rows exact),
+     - Full Adder truth table (all 8 rows exact),
+     - 2-Bit Adder truth table (all 16 rows exact: `(a1*2+a0) + (b1*2+b0) == cout*4 + s1*2 + s0`),
+     - SR-Latch state transitions: Set (`S=1,R=0` -> `Q=1`), Hold (`S=0,R=0` -> `Q=1`), Reset (`S=0,R=1` -> `Q=0`), Hold (`S=0,R=0` -> `Q=0`),
+     - Undo/Redo + JSON round-trip persistence.
+   - Prints a clear `PASS` summary and exits `0` (or non-zero on failure).
+
+Create all 6 files carefully, then run `node --check engine.js && node --check presets.js && node --check app.js && node verify.mjs` and confirm all tests pass!"""

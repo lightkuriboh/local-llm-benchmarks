@@ -59,8 +59,40 @@ cargo run --release -- run \
   --model ollama://qwen2.5-coder:0.5b-q8 \
   --llama-ngl 99 --llama-ctx 4096 --llama-fa on --llama-ctk q8_0 --llama-ctv q8_0
 
+# Benchmark with deterministic run ID, crash-safe checkpointing, and hierarchical local outputs
+cargo run --release -- \
+  --data-dir ./benchmark-outputs \
+  run \
+  --name "rtx3090-eval" \
+  --run-id rtx3090-eval \
+  --resume \
+  --output-layout hierarchical \
+  --engine llamacpp \
+  --model ollama://qwen2.5-coder:0.5b-q8 \
+  --gpu-config 1 \
+  --temperature 0.6 --top-p 0.95 --top-k 20 --min-p 0.0
+
+# Offline-safe scheduled multi-model suite (RTX 3090, llama.cpp + Ollama ephemeral import, OpenCode + Zed ACP)
+cp .local-bench-env.example .local-bench-env   # set local GGUF_BASE_DIR & VISION_IMAGE_DIR (gitignored)
+python3 scripts/run_offline_rtx3090_suite.py --run-id rtx3090-full-suite --dry-run
+./scripts/install_offline_schedule.sh rtx3090-full-suite   # arm systemd user timer for 07:30 local time
+
 # Start the built-in MCP stdio JSON-RPC 2.0 server (for Zed, OpenCode, Claude Code, Antigravity)
 cargo run --release -- mcp-serve
+```
+
+## Resumable Output Structure
+
+By default (`--output-layout hierarchical`), `llm-bench` stores outputs in a clean navigable tree under `<data_dir>/runs/<run_id>/` (e.g. gitignored `./benchmark-outputs/runs/<run_id>/`):
+
+```text
+benchmark-outputs/runs/<run_id>/
+  reproducibility_manifest.json   # Full snapshot of prompts, model configs, sampling & GPU recipes
+  progress.json / progress.jsonl  # Atomic crash-safe checkpoint for `--resume` / `--retry-failed`
+  summary.md / run_summary.json   # Incrementally updated Markdown leaderboard & metrics
+  models/<model>/<engine>/<config>/<harness>/<task>/
+    workspace/                    # Generated project files (open index.html directly)
+    prompt.md, response.md, metadata.json, telemetry.json, harness.log
 ```
 
 ## Implementation Status

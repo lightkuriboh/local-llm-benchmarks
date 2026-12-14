@@ -1,0 +1,53 @@
+id = "rtx3090-agent-solar-3d-v1"
+name = "Agentic Project 1 (Medium-Hard): 3D Interactive Solar System Observatory"
+description = "Zero-dependency offline 3D perspective Solar System simulator with orbit camera drag/zoom, depth-sorted Saturn rings & asteroid belt, planet tracking, and rich astronomy comparison drawer."
+system_prompt_template = """You are an autonomous graphics & frontend systems engineer working inside an isolated project directory ({{workspace_dir}}).
+Rules:
+1. Work strictly inside the current directory.
+2. Build a 100% offline, zero-dependency, directly openable HTML/CSS/JS application (DO NOT import Three.js, Google Fonts, or any external CDN URLs — implement all 3D math and rendering cleanly in pure JavaScript).
+3. Structure the code cleanly across 5 modular files: `planets.js`, `renderer3d.js`, `app.js`, `style.css`, and `index.html`.
+4. After writing all files, run `node --check planets.js && node --check renderer3d.js && node --check app.js && ls -lh index.html style.css planets.js renderer3d.js app.js` via bash to verify zero syntax errors before concluding."""
+skill_files = []
+
+[[prompts]]
+id = "solar_system_3d"
+title = "3D Interactive Solar System Observatory"
+category = "agentic_project_medium_hard"
+max_tokens_override = 8192
+prompt = """Build a rich, visually impressive, 100% offline zero-dependency **3D Interactive Solar System Observatory** in the current directory across 5 files (`planets.js`, `renderer3d.js`, `app.js`, `style.css`, `index.html`):
+
+1. **`planets.js`** (rich astronomical dataset):
+   - Export/define the Sun, all 8 planets (Mercury, Venus, Earth, Mars, Jupiter, Saturn, Uranus, Neptune), plus Earth's Moon.
+   - For every body include: `id`, `name`, `type`, `orbitRadius` (visual 3D units), `radius` (visual 3D sphere radius), `orbitSpeed`, `eccentricity`, `inclinationDeg` (realistic 3D orbital plane tilt!), `axialTiltDeg`, `color`, `secondaryColor`, `hasRings` (Saturn multi-band rings + Uranus subtle ring), AND detailed real astronomical info: `diameterKm`, `massEarth`, `distanceAU`, `distanceMKm`, `orbitalPeriod`, `rotationPeriod`, `gravityMs2`, `meanTempC`, `moonsCount`, `atmosphere`, `notableMissions` (array), and `facts` (array of 2 concise scientific facts).
+
+2. **`renderer3d.js`** (pure zero-CDN 3D perspective camera & software/Canvas 3D renderer):
+   - Implement a smooth spherical 3D orbit camera (`yaw`, `pitch` clamped to `[-82°, +82°]`, `distance` zoom clamped smoothly, `targetVec3` for smooth camera focus tracking on any selected planet/Sun/Moon, plus exponential damping for silky mouse movement).
+   - Project 3D world coordinates `(x, y, z)` into 2D screen `(sx, sy, scale, depth)` with proper perspective foreshortening and near-plane clipping.
+   - Render every frame cleanly (`requestAnimationFrame` on HiDPI `devicePixelRatio`-scaled canvas):
+     - Deep-space 3D parallax starfield (350+ stars rotating naturally with the 3D camera),
+     - 3D tilted elliptical orbit paths (projected as 3D polylines in each planet's inclined plane),
+     - 220-particle 3D Asteroid Belt orbiting between Mars and Jupiter,
+     - Painter's-algorithm Z-sorted draw list so planets, Earth's Moon, and asteroids properly occlude in front of and behind the Sun,
+     - Glowing central Sun with layered volumetric corona,
+     - 3D-shaded planets with dynamic directional sunlight (lit hemisphere facing the Sun, dark night side away from the Sun, plus subtle atmospheric rim glow and planetary bands on Jupiter),
+     - Saturn's 3D tilted multi-band translucent rings properly split into back-half (drawn behind Saturn) and front-half (drawn in front of Saturn) so the 3D depth looks authentic at any camera pitch!
+     - Crisp screen-space hit-testing returning the closest clicked celestial body.
+
+3. **`app.js`** (interactive camera controls, time simulation, astronomy inspector & comparison logic):
+   - **Mouse & Touch Controls**:
+     - Left-click & drag: orbit 3D camera (yaw/pitch) with inertia,
+     - Mouse wheel: smooth zoom in/out,
+     - Shift+drag or Right-drag: pan camera offset (unlocking focus target),
+     - Click a planet/Sun/Moon: select it, highlight it with an animated 3D reticle, smoothly focus-track it (optional "Lock Camera" toggle), and populate the rich right-side Astronomy Inspector,
+     - Double-click canvas: smoothly reset camera to angled 3D overview.
+   - **HUD & Features**:
+     - Top-left glassmorphic header with live simulated Calendar Date (advancing based on orbital speed) and current camera focus badge,
+     - Quick-jump planet selector bar (Sun + 8 planets + Moon buttons) to inspect & focus any body instantly,
+     - Bottom floating control dock: Play/Pause, Time-Warp slider (`0.1x`–`10.0x`), Toggles for Orbits, Labels, Asteroid Belt, Camera Lock, plus Camera Preset buttons (`3D Angled`, `Top Ecliptic`, `Edge-On`) and `Reset`,
+     - Right-side collapsible **Astronomy Inspector** displaying all physical/orbital telemetry, atmosphere, notable missions, facts, AND a **Compare With** dropdown that renders side-by-side comparison bars (Diameter, Gravity, Distance from Sun, Moons) against any second body!
+     - Keyboard shortcuts: `Space` (Play/Pause), `R` (Reset Camera), `1`–`8` (focus Mercury–Neptune), `0` (Sun).
+
+4. **`style.css`** & **`index.html`**:
+   - Full-viewport `100vw × 100vh` canvas with zero scrollbars, sleek dark-space glassmorphic floating panels (`backdrop-filter: blur(12px)`), crisp responsive typography (system fonts only, zero external links), smooth hover/active states, and clear hint badge (`Drag to Orbit · Scroll to Zoom · Click Planet to Inspect`).
+
+Write each file carefully step by step, then run `node --check planets.js && node --check renderer3d.js && node --check app.js` to verify zero syntax errors."""

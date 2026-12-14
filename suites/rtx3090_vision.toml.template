@@ -1,0 +1,38 @@
+id = "rtx3090-vision-v1"
+name = "RTX 3090 Multimodal Image Understanding Suite"
+description = "Three high-resolution photographs evaluating visual grounding, detail recall, composition analysis, and structured JSON extraction. Local image paths are populated at runtime from VISION_IMAGE_DIR."
+system_prompt_template = """You are an expert photography analyst and visual assistant. Base every observation strictly on what is visible in the image."""
+skill_files = []
+
+[[prompts]]
+id = "vision_tea_room"
+title = "Indoor Tea Room Portrait Analysis"
+category = "vision"
+max_tokens_override = 2048
+images = ["{{VISION_IMAGE_DIR}}/IMG_9088.jpg"]
+prompt = """Analyze this photograph in detail (~250-350 words):
+1. Describe the main subject (clothing style, colors, posture, expression, seating).
+2. Inventory at least 6 specific objects visible on the wooden table from foreground to background.
+3. Describe the setting, window view, lighting direction, and color temperature/mood.
+4. Provide 2 concise photography/composition observations."""
+
+[[prompts]]
+id = "vision_canal_parasol"
+title = "Water Town Canal & Parasol Scene"
+category = "vision"
+max_tokens_override = 2048
+images = ["{{VISION_IMAGE_DIR}}/IMG_9121.jpg"]
+prompt = """Examine this photograph carefully and provide:
+1. A vivid 2-paragraph description of the scene, architecture, reflections in the water, foliage, and the person's attire, hair ornament, stance, and prop.
+2. An accessibility alt-text caption (1-2 sentences).
+3. Five concise descriptive tags capturing the location style, clothing, and visual elements."""
+
+[[prompts]]
+id = "vision_fan_portrait_json"
+title = "Structured Visual Extraction (Silk Fan Portrait)"
+category = "vision_structured"
+max_tokens_override = 2048
+images = ["{{VISION_IMAGE_DIR}}/IMG_9129.jpg"]
+prompt = """Inspect this portrait and respond in two sections:
+1. A valid JSON block with keys: `subject_attire`, `held_prop`, `prop_artwork_details`, `headpiece_details`, `background_elements` (array of strings), `dominant_colors` (array of strings), and `lighting_quality`.
+2. A concise 120-word paragraph describing the pose, framing beneath the foliage, and overall visual atmosphere."""
