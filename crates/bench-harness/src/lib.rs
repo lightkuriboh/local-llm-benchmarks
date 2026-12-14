@@ -66,6 +66,7 @@ pub fn default_harness_presets() -> Vec<HarnessConfig> {
             ],
             env: BTreeMap::from([
                 ("OPENCODE_CONFIG".into(), "{{workspace}}/opencode.json".into()),
+                ("OPENCODE_DISABLE_AUTOCOMPACT".into(), "1".into()),
                 ("OPENCODE_DISABLE_AUTOUPDATE".into(), "1".into()),
                 ("OPENCODE_DISABLE_MODELS_FETCH".into(), "1".into()),
                 ("OPENCODE_DISABLE_LSP_DOWNLOAD".into(), "1".into()),
@@ -96,6 +97,7 @@ pub fn default_harness_presets() -> Vec<HarnessConfig> {
             ],
             env: BTreeMap::from([
                 ("OPENCODE_CONFIG".into(), "{{workspace}}/opencode.json".into()),
+                ("OPENCODE_DISABLE_AUTOCOMPACT".into(), "1".into()),
                 ("OPENCODE_DISABLE_AUTOUPDATE".into(), "1".into()),
                 ("OPENCODE_DISABLE_MODELS_FETCH".into(), "1".into()),
                 ("OPENCODE_DISABLE_LSP_DOWNLOAD".into(), "1".into()),
@@ -731,7 +733,7 @@ fn write_opencode_isolated_config(config: &HarnessConfig, ctx: &HarnessRunContex
                         "name": &ctx.model_id,
                         "limit": {
                             "context": 32768,
-                            "output": 16384
+                            "output": 8192
                         }
                     }
                 }

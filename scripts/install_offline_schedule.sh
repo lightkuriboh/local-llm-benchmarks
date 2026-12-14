@@ -38,6 +38,7 @@ Type=oneshot
 WorkingDirectory=$REPO_ROOT
 Environment="PATH=$EFFECTIVE_PATH"
 Environment="NO_PROXY=127.0.0.1,localhost"
+Environment="OPENCODE_DISABLE_AUTOCOMPACT=1"
 Environment="OPENCODE_DISABLE_AUTOUPDATE=1"
 Environment="OPENCODE_DISABLE_MODELS_FETCH=1"
 Environment="OPENCODE_DISABLE_LSP_DOWNLOAD=1"
