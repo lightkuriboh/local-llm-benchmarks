@@ -1,4 +1,4 @@
-use crate::models::WorkspaceManifest;
+use crate::models::{WorkspaceLayout, WorkspaceManifest};
 use anyhow::{Context, Result};
 use directories::ProjectDirs;
 use sha2::{Digest, Sha256};
@@ -170,8 +170,8 @@ pub fn render_system_prompt(
     Ok((rendered, hash))
 }
 
-/// Prepare an isolated directory pair `(output_dir, workspace_dir)` for a single trial,
-/// optionally copying a seed workspace template and returning a pre-trial file hash snapshot.
+/// Prepare an isolated directory pair `(output_dir, workspace_dir)` for a single trial
+/// using the default hierarchical layout (`models/<model>/<engine>/<config>/<harness>/<task>/workspace`).
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_trial_workspace(
     runs_root: &Path,
@@ -185,25 +185,79 @@ pub fn prepare_trial_workspace(
     iteration: u32,
     seed_dir: Option<&Path>,
 ) -> Result<(PathBuf, PathBuf, BTreeMap<String, String>)> {
-    let combo_slug = format!(
-        "{}__{}__{}__{}",
-        slugify_unique(engine, 12),
-        slugify_unique(model_id, 28),
-        slugify_unique(config_name, 20),
-        slugify_unique(harness_name, 16),
-    );
-    let prompt_slug = if iteration > 1 {
-        format!(
-            "{:02}_{}_iter{}",
-            prompt_idx + 1,
-            slugify_unique(prompt_id, 28),
-            iteration
-        )
-    } else {
-        format!("{:02}_{}", prompt_idx + 1, slugify_unique(prompt_id, 28))
-    };
+    prepare_trial_workspace_with_layout(
+        runs_root,
+        run_id,
+        engine,
+        model_id,
+        config_name,
+        harness_name,
+        prompt_idx,
+        prompt_id,
+        iteration,
+        seed_dir,
+        WorkspaceLayout::Hierarchical,
+    )
+}
 
-    let output_dir = runs_root.join(run_id).join(combo_slug).join(prompt_slug);
+/// Prepare an isolated directory pair `(output_dir, workspace_dir)` for a single trial
+/// with an explicit `WorkspaceLayout` (`Hierarchical` or `LegacyFlat`), optionally copying a seed
+/// workspace template and returning a pre-trial file hash snapshot.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_trial_workspace_with_layout(
+    runs_root: &Path,
+    run_id: &str,
+    engine: &str,
+    model_id: &str,
+    config_name: &str,
+    harness_name: &str,
+    prompt_idx: usize,
+    prompt_id: &str,
+    iteration: u32,
+    seed_dir: Option<&Path>,
+    layout: WorkspaceLayout,
+) -> Result<(PathBuf, PathBuf, BTreeMap<String, String>)> {
+    let output_dir = match layout {
+        WorkspaceLayout::Hierarchical => {
+            let model_slug = slugify_unique(model_id, 48);
+            let engine_slug = slugify_unique(engine, 16);
+            let cfg_slug = slugify_unique(config_name, 32);
+            let harness_slug = slugify_unique(harness_name, 20);
+            let prompt_slug = if iteration > 1 {
+                format!("{}_iter{}", slugify_unique(prompt_id, 40), iteration)
+            } else {
+                slugify_unique(prompt_id, 40)
+            };
+            runs_root
+                .join(run_id)
+                .join("models")
+                .join(model_slug)
+                .join(engine_slug)
+                .join(cfg_slug)
+                .join(harness_slug)
+                .join(prompt_slug)
+        }
+        WorkspaceLayout::LegacyFlat => {
+            let combo_slug = format!(
+                "{}__{}__{}__{}",
+                slugify_unique(engine, 12),
+                slugify_unique(model_id, 28),
+                slugify_unique(config_name, 20),
+                slugify_unique(harness_name, 16),
+            );
+            let prompt_slug = if iteration > 1 {
+                format!(
+                    "{:02}_{}_iter{}",
+                    prompt_idx + 1,
+                    slugify_unique(prompt_id, 28),
+                    iteration
+                )
+            } else {
+                format!("{:02}_{}", prompt_idx + 1, slugify_unique(prompt_id, 28))
+            };
+            runs_root.join(run_id).join(combo_slug).join(prompt_slug)
+        }
+    };
     let workspace_dir = output_dir.join("workspace");
     fs::create_dir_all(&workspace_dir).with_context(|| {
         format!(
@@ -540,6 +594,49 @@ mod tests {
         assert_eq!(hashes.len(), 1);
         assert!(hashes.contains_key("src/main.rs"));
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_hierarchical_and_legacy_flat_layouts() {
+        let tmp = std::env::temp_dir().join(format!("llm_bench_layout_{}", uuid::Uuid::new_v4()));
+        let (h_out, h_ws, _) = prepare_trial_workspace_with_layout(
+            &tmp,
+            "rtx3090_suite",
+            "llamacpp",
+            "gemma4-uncensored:26b-a4b-q4-mm",
+            "rtx3090",
+            "opencode",
+            0,
+            "solar_system_3d",
+            1,
+            None,
+            WorkspaceLayout::Hierarchical,
+        )
+        .unwrap();
+        let h_rel = h_out.strip_prefix(&tmp).unwrap().to_string_lossy().replace('\\', "/");
+        assert_eq!(
+            h_rel,
+            "rtx3090_suite/models/gemma4-uncensored-26b-a4b-q4-mm/llamacpp/rtx3090/opencode/solar-system-3d"
+        );
+        assert_eq!(h_ws, h_out.join("workspace"));
+
+        let (f_out, _, _) = prepare_trial_workspace_with_layout(
+            &tmp,
+            "rtx3090_suite",
+            "llamacpp",
+            "gemma4-uncensored:26b-a4b-q4-mm",
+            "rtx3090",
+            "opencode",
+            0,
+            "solar_system_3d",
+            1,
+            None,
+            WorkspaceLayout::LegacyFlat,
+        )
+        .unwrap();
+        let f_rel = f_out.strip_prefix(&tmp).unwrap().to_string_lossy().replace('\\', "/");
+        assert!(f_rel.contains("__opencode/01_solar-system-3d"));
         let _ = fs::remove_dir_all(&tmp);
     }
 }

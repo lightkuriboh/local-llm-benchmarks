@@ -176,7 +176,11 @@ impl BenchmarkStore {
         conn.execute(
             "INSERT INTO benchmark_runs
              (id, name, suite_name, created_at, finished_at, status, system_prompt_hash, output_root_dir, environment_json, notes)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(id) DO UPDATE SET
+               status = excluded.status,
+               finished_at = excluded.finished_at,
+               notes = excluded.notes",
             params![
                 run.id,
                 run.name,

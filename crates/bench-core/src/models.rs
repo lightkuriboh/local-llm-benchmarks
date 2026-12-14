@@ -59,9 +59,15 @@ impl std::fmt::Display for EngineKind {
 pub struct SamplingParams {
     pub temperature: f32,
     pub top_p: f32,
+    #[serde(default)]
+    pub top_k: Option<u32>,
+    #[serde(default)]
+    pub min_p: Option<f32>,
     pub max_tokens: u32,
     pub seed: Option<i64>,
     pub repeat_penalty: Option<f32>,
+    #[serde(default)]
+    pub presence_penalty: Option<f32>,
 }
 
 impl Default for SamplingParams {
@@ -69,11 +75,26 @@ impl Default for SamplingParams {
         Self {
             temperature: 0.0,
             top_p: 1.0,
+            top_k: None,
+            min_p: None,
             max_tokens: 512,
             seed: Some(42),
             repeat_penalty: None,
+            presence_penalty: None,
         }
     }
+}
+
+/// Directory organization for trial output artifacts under `<data_dir>/runs/<run_id>/`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceLayout {
+    /// Human-navigable hierarchy:
+    /// `models/<model>/<engine>/<config>/<harness>/<task>/workspace/`
+    #[default]
+    Hierarchical,
+    /// Legacy flat combo folder: `<engine>__<model>__<config>__<harness>/<nn>_<task>/workspace/`
+    LegacyFlat,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -629,6 +650,20 @@ pub struct OllamaRecipe {
     /// Optional `OLLAMA_MODELS` directory override (auto-discovered if None)
     #[serde(default)]
     pub models_dir: Option<PathBuf>,
+    /// Optional local `.gguf` file to temporarily import into an isolated ephemeral Ollama store
+    /// before benchmarking (avoids mutating the system Ollama registry and frees disk space after teardown).
+    #[serde(default)]
+    pub import_gguf_path: Option<PathBuf>,
+    /// Optional local multimodal projector `.gguf` (`mmproj`) to attach when temporarily importing a GGUF.
+    #[serde(default)]
+    pub import_mmproj_path: Option<PathBuf>,
+    /// Extra Modelfile lines (e.g. `RENDERER qwen4`, `PARSER qwen4`, `PARAMETER top_k 20`)
+    /// appended when temporarily importing a local GGUF into Ollama.
+    #[serde(default)]
+    pub import_modelfile_directives: Vec<String>,
+    /// Delete the temporary imported Ollama store directory immediately on teardown (default true when importing).
+    #[serde(default)]
+    pub delete_imported_after_run: bool,
     /// Optional GPU selection & multi-GPU tuning configuration
     #[serde(default)]
     pub gpu_config: Option<GpuRunConfig>,
@@ -647,6 +682,10 @@ impl Default for OllamaRecipe {
             spawn_isolated_server: false,
             binary_path: None,
             models_dir: None,
+            import_gguf_path: None,
+            import_mmproj_path: None,
+            import_modelfile_directives: Vec::new(),
+            delete_imported_after_run: true,
             gpu_config: None,
         }
     }
@@ -819,6 +858,12 @@ pub struct ModelTarget {
     /// Optional GPU isolation & multi-GPU hyperparameter configuration
     #[serde(default)]
     pub gpu_config: Option<GpuRunConfig>,
+    /// Optional capability hint: if `Some(false)`, multimodal prompts with images are cleanly skipped.
+    #[serde(default)]
+    pub supports_vision: Option<bool>,
+    /// Optional provenance / README recommended configuration notes recorded in manifests.
+    #[serde(default)]
+    pub notes: Option<String>,
 }
 
 impl ModelTarget {
@@ -832,6 +877,8 @@ impl ModelTarget {
             recipe: EngineRecipe::Ollama(OllamaRecipe::default()),
             sampling: SamplingParams::default(),
             gpu_config: None,
+            supports_vision: None,
+            notes: None,
         }
     }
 
@@ -850,6 +897,8 @@ impl ModelTarget {
             recipe: EngineRecipe::LlamaCpp(recipe),
             sampling: SamplingParams::default(),
             gpu_config,
+            supports_vision: None,
+            notes: None,
         }
     }
 
@@ -1069,6 +1118,7 @@ pub enum TrialStatus {
     Failed,
     Timeout,
     Cancelled,
+    Skipped,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1362,6 +1412,18 @@ pub struct BenchmarkPlan {
     pub cooldown_ms: u64,
     pub telemetry_interval_ms: u64,
     pub notes: String,
+    /// Optional deterministic run directory ID (required for clean `--resume` across restarts).
+    #[serde(default)]
+    pub run_id_override: Option<String>,
+    /// Output directory layout under `<data_dir>/runs/<run_id>/`.
+    #[serde(default)]
+    pub workspace_layout: WorkspaceLayout,
+    /// When true, load `<run_dir>/progress.json` and skip already-completed steps.
+    #[serde(default)]
+    pub resume_from_checkpoint: bool,
+    /// When resuming from a checkpoint, also re-attempt previously `Failed` or `Timeout` steps.
+    #[serde(default)]
+    pub retry_failed_on_resume: bool,
 }
 
 /// Discovered model metadata returned by engines (e.g. Ollama `/api/tags` or local GGUF scan)
