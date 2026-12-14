@@ -570,7 +570,7 @@ def detect_target_gpu(match_substr: str) -> dict[str, Any] | None:
         out = subprocess.check_output(
             [
                 "nvidia-smi",
-                "--query-gpu=index,name,uuid,memory.total,pci.bus_id",
+                "--query-gpu=index,name,uuid,memory.total,pci.bus_id,power.limit,temperature.gpu",
                 "--format=csv,noheader,nounits",
             ],
             text=True,
@@ -587,6 +587,8 @@ def detect_target_gpu(match_substr: str) -> dict[str, Any] | None:
                 "uuid": parts[2],
                 "vram_mib": int(float(parts[3])),
                 "pci_bus_id": parts[4],
+                "power_limit_w": parts[5] if len(parts) > 5 else "?",
+                "temp_c": parts[6] if len(parts) > 6 else "?",
             }
     return None
 
@@ -1269,8 +1271,8 @@ def main() -> int:
     parser.add_argument("--models", default="", help="Comma-separated subset of model slugs to run")
     parser.add_argument("--engines", default="llamacpp,ollama", help="Comma-separated engines (llamacpp,ollama)")
     parser.add_argument("--suites", default="text,vision,solar3d,circuit", help="Comma-separated suites")
-    parser.add_argument("--project-timeout", type=int, default=420, help="Agentic project harness timeout (s)")
-    parser.add_argument("--cooldown-ms", type=int, default=2500, help="Cooldown ms between targets/sessions")
+    parser.add_argument("--project-timeout", type=int, default=540, help="Agentic project harness timeout (s)")
+    parser.add_argument("--cooldown-ms", type=int, default=5000, help="Cooldown ms between targets/sessions (helps Thunderbolt eGPU stability)")
     parser.add_argument("--fresh", action="store_true", help="Ignore prior master_progress.json")
     parser.add_argument("--retry-failed", action="store_true", help="Retry previously failed jobs on resume")
     parser.add_argument("--dry-run", action="store_true", help="Generate configs & reproducibility docs without running")
@@ -1397,7 +1399,10 @@ def main() -> int:
             (run_dir / "HARDWARE_ALERT.txt").write_text(alert, encoding="utf-8")
             log(alert)
             return 42
-        log(f"Preflight GPU + CUDA check PASSED: GPU {gpu['index']} {gpu['name']} ({cuda_msg})")
+        log(
+            f"Preflight GPU + CUDA check PASSED: GPU {gpu['index']} {gpu['name']} "
+            f"(PL={gpu.get('power_limit_w', '?')}W, Temp={gpu.get('temp_c', '?')}C, {cuda_msg})"
+        )
 
     # Clean any stale temporary Ollama directories left by prior interrupted runs
     if tmp_ollama_root.is_dir():
