@@ -36,6 +36,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from verify_if_eval import ALL_IF_IDS, evaluate_model_if_suite
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SUITES_DIR = REPO_ROOT / "suites"
 LOCAL_ENV_FILE = REPO_ROOT / ".local-bench-env"
@@ -46,6 +48,7 @@ class ModelSpec:
     slug: str
     display_name: str
     source_kind: str  # "ollama_existing" | "local_gguf"
+    tier: str = "tier1_standard"  # "tier1_standard" | "tier2_default" | "tier2_custom"
     ollama_tag: str | None = None
     gguf_rel_path: str | None = None
     mmproj_rel_path: str | None = None
@@ -55,7 +58,7 @@ class ModelSpec:
     approx_vram_gb: float = 0.0
     supports_vision: bool = False
     engines: list[str] = field(default_factory=lambda: ["llamacpp", "ollama"])
-    # Author README / recommended sampling parameters
+    # Author README / recommended sampling parameters (None = engine default)
     temperature: float = 0.6
     top_p: float = 0.95
     top_k: int | None = None
@@ -67,6 +70,8 @@ class ModelSpec:
     kv_cache_type: str = "f16"
     llama_extra_args: list[str] = field(default_factory=list)
     ollama_modelfile_directives: list[str] = field(default_factory=list)
+    # True for Tier 2 default-first baseline passes (avoid injecting custom CLI flags)
+    use_engine_defaults: bool = False
     # Optional fallback extra_args if speculative draft/mtp fails on load
     llama_fallback_no_draft: bool = False
     readme_notes: str = ""
@@ -83,17 +88,25 @@ class IncompatibleModelNote:
 def build_model_catalog() -> tuple[list[ModelSpec], list[IncompatibleModelNote]]:
     """
     Complete catalog of all requested Ollama and local-disk GGUF (>=2B) models,
-    ordered from fastest/most-reliable to largest/most-exotic so actionable results
-    accumulate rapidly while remaining 100% resumable.
+    strictly ordered as requested:
+      1. Tier 1 (`tier1_standard`): Standard Ollama/llama.cpp compatible models WITHOUT
+         special subfolder instructions, ordered SMALL -> BIG.
+      2. Tier 2a (`tier2_default`): Models WITH special subfolder instructions run with
+         DEFAULT llama.cpp & Ollama settings FIRST (failing is expected/recorded cleanly),
+         ordered SMALL -> BIG.
+      3. Tier 2b (`tier2_custom`): Custom author-README recipes for the Tier 2 models
+         (never running Strata or any auto-downloading script; HF_HUB_OFFLINE=1 enforced),
+         ordered SMALL -> BIG.
     """
     models: list[ModelSpec] = [
         # =========================================================================
-        # GROUP 1: Existing Ollama Models (6 models)
+        # TIER 1: Standard Compatible Models (No Special Subfolder README), SMALL -> BIG
         # =========================================================================
         ModelSpec(
             slug="phi4-mini-q4",
             display_name="phi4:mini-q4",
             source_kind="ollama_existing",
+            tier="tier1_standard",
             ollama_tag="phi4:mini-q4",
             architecture="phi3",
             quantization="Q4_K_M",
@@ -104,103 +117,13 @@ def build_model_catalog() -> tuple[list[ModelSpec], list[IncompatibleModelNote]]
             top_p=0.95,
             ctx_size=32768,
             kv_cache_type="f16",
-            readme_notes="3.8B dense baseline; low temperature recommended for deterministic coding/reasoning.",
+            readme_notes="Tier 1 (2.5 GB): 3.8B dense baseline; standard Ollama/llama.cpp compatible.",
         ),
-        ModelSpec(
-            slug="qwen3.5-mythos-distilled-9b-q8",
-            display_name="qwen3.5-mythos-distilled:9b-q8",
-            source_kind="ollama_existing",
-            ollama_tag="qwen3.5-mythos-distilled:9b-q8",
-            architecture="qwen35",
-            quantization="Q8_0",
-            approx_vram_gb=9.5,
-            supports_vision=False,
-            engines=["llamacpp", "ollama"],
-            temperature=0.6,
-            top_p=0.95,
-            top_k=20,
-            ctx_size=32768,
-            kv_cache_type="f16",
-            readme_notes="9.0B Qwen3.5 thinking model at Q8_0; standard Qwen3.5 reasoning sampling (temp=0.6, top_p=0.95, top_k=20).",
-        ),
-        ModelSpec(
-            slug="qwen3-coder-30b-a3b-q2",
-            display_name="qwen3-coder:30b-a3b-q2",
-            source_kind="ollama_existing",
-            ollama_tag="qwen3-coder:30b-a3b-q2",
-            architecture="qwen3moe",
-            quantization="IQ2_M",
-            approx_vram_gb=10.5,
-            supports_vision=False,
-            engines=["llamacpp", "ollama"],
-            temperature=0.7,
-            top_p=0.80,
-            top_k=20,
-            repeat_penalty=1.05,
-            ctx_size=32768,
-            kv_cache_type="f16",
-            readme_notes="30.5B-A3B MoE coding specialist; Qwen3-Coder recommended sampling (temp=0.7, top_p=0.80, top_k=20, repeat_penalty=1.05).",
-        ),
-        ModelSpec(
-            slug="gemma4-uncensored-26b-a4b-q4-mm",
-            display_name="gemma4-uncensored:26b-a4b-q4-mm",
-            source_kind="ollama_existing",
-            ollama_tag="gemma4-uncensored:26b-a4b-q4-mm",
-            architecture="gemma4",
-            quantization="Q4_K_M",
-            approx_vram_gb=17.0,
-            supports_vision=True,
-            engines=["llamacpp", "ollama"],
-            temperature=1.0,
-            top_p=0.95,
-            top_k=64,
-            ctx_size=24576,
-            kv_cache_type="f16",
-            llama_extra_args=["--no-mmproj-offload"],
-            readme_notes="25.2B-A4B Gemma4 MoE multimodal + thinking; f16 KV avoids ~20% q8_0 KV decode penalty on RTX 3090; CPU mmproj keeps 24K ctx safely under 24 GiB.",
-        ),
-        ModelSpec(
-            slug="qwen3.8-uncensored-27b-q2-mm-mtp",
-            display_name="qwen3.8-uncensored:27b-q2-mm-mtp",
-            source_kind="ollama_existing",
-            ollama_tag="qwen3.8-uncensored:27b-q2-mm-mtp",
-            architecture="qwen35",
-            quantization="IQ2_M",
-            approx_vram_gb=12.0,
-            supports_vision=True,
-            engines=["llamacpp", "ollama"],
-            temperature=0.6,
-            top_p=0.95,
-            top_k=20,
-            ctx_size=32768,
-            kv_cache_type="f16",
-            llama_extra_args=["--spec-type", "draft-mtp", "--spec-draft-n-max", "4"],
-            llama_fallback_no_draft=True,
-            readme_notes="26.9B Qwen3.8 dense IQ2_M multimodal + built-in MTP speculative head.",
-        ),
-        ModelSpec(
-            slug="muse-glimmer-uncensored-30b-q4-mm",
-            display_name="muse-glimmer-uncensored:30b-q4-mm",
-            source_kind="ollama_existing",
-            ollama_tag="muse-glimmer-uncensored:30b-q4-mm",
-            architecture="muse-glimmer",
-            quantization="Q4_K_M",
-            approx_vram_gb=19.8,
-            supports_vision=True,
-            engines=["ollama"],  # Stock llama.cpp b13026 throws std::runtime_error on arch=muse-glimmer
-            temperature=0.7,
-            top_p=0.95,
-            ctx_size=16384,
-            kv_cache_type="q8_0",
-            readme_notes="27.9B + 1.9B CLIP projector (~19.4 GB); Ollama-only (stock llama.cpp b13026 lacks muse-glimmer arch). Uses q8_0 KV + 16K ctx to fit 24 GiB VRAM cleanly.",
-        ),
-        # =========================================================================
-        # GROUP 2: Local Disk GGUF Models (>= 2B; ephemeral Ollama import + cleanup)
-        # =========================================================================
         ModelSpec(
             slug="lfm2.5-2.6b-q8",
             display_name="LFM2.5-2.6B-Uncensored (Q8_0)",
             source_kind="local_gguf",
+            tier="tier1_standard",
             gguf_rel_path="uncensored/LMF2.5/LFM2.5-2.6B-UNCENSORED-ABLITERATED-PHILADELPHIA-CLASS.Q8_0.gguf",
             architecture="lfm2",
             quantization="Q8_0",
@@ -213,12 +136,13 @@ def build_model_catalog() -> tuple[list[ModelSpec], list[IncompatibleModelNote]]
             ctx_size=32768,
             kv_cache_type="f16",
             ollama_modelfile_directives=["PARAMETER temperature 0.3", "PARAMETER top_k 50"],
-            readme_notes="LFM2.5 2.6B Q8_0 (embedded GGUF default top_k=50). 350M & 1.2B siblings excluded by >=2B filter.",
+            readme_notes="Tier 1 (2.9 GB): LFM2.5 2.6B Q8_0 (embedded GGUF default top_k=50); 350M & 1.2B excluded by >=2B filter.",
         ),
         ModelSpec(
             slug="lfm2.5-8b-a1b-q4",
             display_name="LFM2.5-8B-A1B-Uncensored (Q4_K_M)",
             source_kind="local_gguf",
+            tier="tier1_standard",
             gguf_rel_path="uncensored/LMF2.5/LFM2.5-8B-A1B-Uncensored-Gaston-Q4_K_M.gguf",
             architecture="lfm2moe",
             quantization="Q4_K_M",
@@ -231,12 +155,13 @@ def build_model_catalog() -> tuple[list[ModelSpec], list[IncompatibleModelNote]]
             ctx_size=32768,
             kv_cache_type="f16",
             ollama_modelfile_directives=["PARAMETER temperature 0.3", "PARAMETER top_k 50"],
-            readme_notes="LFM2.5 8B-A1B MoE Q4_K_M; Liquid hybrid conv/attention architecture.",
+            readme_notes="Tier 1 (5.0 GB): LFM2.5 8B-A1B MoE Q4_K_M; standard Liquid hybrid conv/attention.",
         ),
         ModelSpec(
             slug="lfm2-12b-a1b-q4",
             display_name="LFM2-12B-A1B-SpeedDemon (Q4_K_M)",
             source_kind="local_gguf",
+            tier="tier1_standard",
             gguf_rel_path="uncensored/LMF2-12b-a1b/LFM2-12B-A1B-SpeedDemon-The-Deckard-II-HERETIC-Uncensored.i1-Q4_K_M.gguf",
             architecture="lfm2moe",
             quantization="i1-Q4_K_M",
@@ -249,12 +174,171 @@ def build_model_catalog() -> tuple[list[ModelSpec], list[IncompatibleModelNote]]
             ctx_size=32768,
             kv_cache_type="f16",
             ollama_modelfile_directives=["PARAMETER temperature 0.3", "PARAMETER top_k 50"],
-            readme_notes="LFM2 12B-A1B MoE (selected highest-quality i1-Q4_K_M quant from folder; fits easily in 24 GiB).",
+            readme_notes="Tier 1 (6.6 GB): LFM2 12B-A1B MoE i1-Q4_K_M; standard Ollama/llama.cpp compatible.",
         ),
         ModelSpec(
-            slug="qwythos-9b-v2-mtp-q8",
-            display_name="empero-ai/Qwythos-9B-v2 (MTP-Q8_0)",
+            slug="qwen3.5-mythos-distilled-9b-q8",
+            display_name="qwen3.5-mythos-distilled:9b-q8",
+            source_kind="ollama_existing",
+            tier="tier1_standard",
+            ollama_tag="qwen3.5-mythos-distilled:9b-q8",
+            architecture="qwen35",
+            quantization="Q8_0",
+            approx_vram_gb=9.5,
+            supports_vision=False,
+            engines=["llamacpp", "ollama"],
+            temperature=0.6,
+            top_p=0.95,
+            top_k=20,
+            ctx_size=32768,
+            kv_cache_type="f16",
+            readme_notes="Tier 1 (9.5 GB): 9.0B Qwen3.5 thinking model at Q8_0; standard Qwen3.5 sampling.",
+        ),
+        ModelSpec(
+            slug="qwen3-coder-30b-a3b-q2",
+            display_name="qwen3-coder:30b-a3b-q2",
+            source_kind="ollama_existing",
+            tier="tier1_standard",
+            ollama_tag="qwen3-coder:30b-a3b-q2",
+            architecture="qwen3moe",
+            quantization="IQ2_M",
+            approx_vram_gb=10.5,
+            supports_vision=False,
+            engines=["llamacpp", "ollama"],
+            temperature=0.7,
+            top_p=0.80,
+            top_k=20,
+            repeat_penalty=1.05,
+            ctx_size=32768,
+            kv_cache_type="f16",
+            readme_notes="Tier 1 (10.5 GB): 30.5B-A3B MoE coding specialist; standard Qwen3-Coder sampling.",
+        ),
+        ModelSpec(
+            slug="qwen3.8-uncensored-27b-q2-mm-mtp",
+            display_name="qwen3.8-uncensored:27b-q2-mm-mtp",
+            source_kind="ollama_existing",
+            tier="tier1_standard",
+            ollama_tag="qwen3.8-uncensored:27b-q2-mm-mtp",
+            architecture="qwen35",
+            quantization="IQ2_M",
+            approx_vram_gb=12.0,
+            supports_vision=True,
+            engines=["llamacpp", "ollama"],
+            temperature=0.6,
+            top_p=0.95,
+            top_k=20,
+            ctx_size=32768,
+            kv_cache_type="f16",
+            readme_notes="Tier 1 (12.0 GB): 26.9B Qwen3.8 dense IQ2_M multimodal; run with standard engine flags first.",
+        ),
+        ModelSpec(
+            slug="gemma4-uncensored-26b-a4b-q4-mm",
+            display_name="gemma4-uncensored:26b-a4b-q4-mm",
+            source_kind="ollama_existing",
+            tier="tier1_standard",
+            ollama_tag="gemma4-uncensored:26b-a4b-q4-mm",
+            architecture="gemma4",
+            quantization="Q4_K_M",
+            approx_vram_gb=17.0,
+            supports_vision=True,
+            engines=["llamacpp", "ollama"],
+            temperature=1.0,
+            top_p=0.95,
+            top_k=64,
+            ctx_size=24576,
+            kv_cache_type="f16",
+            llama_extra_args=["--no-mmproj-offload"],
+            readme_notes="Tier 1 (17.0 GB): 25.2B-A4B Gemma4 MoE multimodal + thinking; CPU mmproj keeps 24K f16 KV under 24 GiB.",
+        ),
+        ModelSpec(
+            slug="qwen3.6-35b-a3b-iq4xs",
+            display_name="Qwen3.6-35B-A3B-Uncensored (IQ4_XS)",
             source_kind="local_gguf",
+            tier="tier1_standard",
+            gguf_rel_path="uncensored/qwen3.6-35b-a3b-uncensored/Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive-IQ4_XS.gguf",
+            mmproj_rel_path="uncensored/qwen3.6-35b-a3b-uncensored/mmproj-Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive-f16.gguf",
+            architecture="qwen35moe",
+            quantization="IQ4_XS",
+            approx_vram_gb=18.5,
+            supports_vision=True,
+            engines=["llamacpp", "ollama"],
+            temperature=1.0,
+            top_p=0.95,
+            top_k=20,
+            ctx_size=24576,
+            kv_cache_type="q8_0",
+            llama_extra_args=["--no-mmproj-offload", "-np", "1"],
+            ollama_modelfile_directives=[
+                "PARAMETER temperature 1.0",
+                "PARAMETER top_p 0.95",
+                "PARAMETER top_k 20",
+            ],
+            readme_notes="Tier 1 (18.5 GB): 35B-A3B Qwen3.5 MoE IQ4_XS + f16 mmproj; standard compatible on both engines.",
+        ),
+        ModelSpec(
+            slug="muse-glimmer-uncensored-30b-q4-mm",
+            display_name="muse-glimmer-uncensored:30b-q4-mm",
+            source_kind="ollama_existing",
+            tier="tier1_standard",
+            ollama_tag="muse-glimmer-uncensored:30b-q4-mm",
+            architecture="muse-glimmer",
+            quantization="Q4_K_M",
+            approx_vram_gb=19.8,
+            supports_vision=True,
+            engines=["ollama", "llamacpp"],  # Run Ollama first; default llamacpp fails fast on unknown arch and is cleanly logged
+            temperature=0.7,
+            top_p=0.95,
+            ctx_size=16384,
+            kv_cache_type="q8_0",
+            readme_notes="Tier 1 (19.8 GB): 27.9B + 1.9B CLIP projector; works on Ollama (default llama.cpp b13026 fails fast on unknown arch 'muse-glimmer').",
+        ),
+        # =========================================================================
+        # TIER 2A: Subfolder-README Models — DEFAULT llama.cpp / Ollama FIRST, SMALL -> BIG
+        # (Failing on default engine settings is expected & recorded cleanly via fail-fast)
+        # =========================================================================
+        ModelSpec(
+            slug="gemma4-12b-qat-default",
+            display_name="HauhauCS/Gemma4-12B-QAT [DEFAULT]",
+            source_kind="local_gguf",
+            tier="tier2_default",
+            gguf_rel_path="uncensored/HauhauCS_Gemma4-12B-QAT-Uncensored-HauhauCS-Balanced/Gemma4-12B-QAT-Uncensored-HauhauCS-Balanced-Q4_K_M.gguf",
+            mmproj_rel_path="uncensored/HauhauCS_Gemma4-12B-QAT-Uncensored-HauhauCS-Balanced/mmproj-Gemma4-12B-QAT-Uncensored-HauhauCS-Balanced-BF16.gguf",
+            architecture="gemma4",
+            quantization="Q4_K_M",
+            approx_vram_gb=8.0,
+            supports_vision=True,
+            engines=["llamacpp", "ollama"],
+            temperature=0.6,
+            top_p=0.95,
+            ctx_size=32768,
+            kv_cache_type="f16",
+            use_engine_defaults=True,
+            readme_notes="Tier 2a Default-First (8.0 GB): Stock llama.cpp & Ollama without MTP draft or custom Modelfile renderer/parser.",
+        ),
+        ModelSpec(
+            slug="bonsai-2.5-27b-default",
+            display_name="prism-ml/Ternary-Bonsai-2.5-27B [DEFAULT]",
+            source_kind="local_gguf",
+            tier="tier2_default",
+            gguf_rel_path="prism-ml_Ternary-Bonsai-2.5-27B-GGUF/Ternary-Bonsai-2.5-27B-Q2_0.gguf",
+            mmproj_rel_path="prism-ml_Ternary-Bonsai-2.5-27B-GGUF/Ternary-Bonsai-2.5-27B-mmproj-BF16.gguf",
+            architecture="qwen35 (ternary Hadamard)",
+            quantization="Q2_0",
+            approx_vram_gb=8.8,
+            supports_vision=True,
+            engines=["llamacpp", "ollama"],
+            temperature=0.6,
+            top_p=0.95,
+            ctx_size=32768,
+            kv_cache_type="f16",
+            use_engine_defaults=True,
+            readme_notes="Tier 2a Default-First (8.8 GB): Stock llama.cpp & Ollama defaults (without README min_p=0 override) for direct A/B vs custom.",
+        ),
+        ModelSpec(
+            slug="qwythos-9b-v2-default",
+            display_name="empero-ai/Qwythos-9B-v2 [DEFAULT]",
+            source_kind="local_gguf",
+            tier="tier2_default",
             gguf_rel_path="uncensored/empero-ai_Qwythos-9B-v2-GGUF/Qwythos-9B-v2-MTP-Q8_0.gguf",
             mmproj_rel_path="uncensored/empero-ai_Qwythos-9B-v2-GGUF/mmproj-Qwythos-9B-v2-BF16.gguf",
             architecture="qwen35",
@@ -264,24 +348,76 @@ def build_model_catalog() -> tuple[list[ModelSpec], list[IncompatibleModelNote]]
             engines=["llamacpp", "ollama"],
             temperature=0.6,
             top_p=0.95,
-            top_k=20,
-            repeat_penalty=1.05,
             ctx_size=32768,
             kv_cache_type="f16",
-            llama_extra_args=["--spec-type", "draft-mtp", "--spec-draft-n-max", "6"],
-            llama_fallback_no_draft=True,
-            ollama_modelfile_directives=[
-                "PARAMETER temperature 0.6",
-                "PARAMETER top_p 0.95",
-                "PARAMETER top_k 20",
-                "PARAMETER repeat_penalty 1.05",
-            ],
-            readme_notes="Author README: temp=0.6, top_p=0.95, top_k=20, repeat_penalty=1.05, --spec-type draft-mtp --spec-draft-n-max 6; Qwen3.5 vision tower (mmproj BF16).",
+            use_engine_defaults=True,
+            readme_notes="Tier 2a Default-First (10.5 GB): Stock llama.cpp & Ollama defaults without --spec-type draft-mtp or custom repeat_penalty.",
         ),
         ModelSpec(
-            slug="gemma4-12b-qat-mtp-q4",
-            display_name="HauhauCS/Gemma4-12B-QAT-Balanced (Q4_K_M+MTP)",
+            slug="inkling-2-mini-default",
+            display_name="AtomicChat/Inkling-2-Mini [DEFAULT]",
             source_kind="local_gguf",
+            tier="tier2_default",
+            gguf_rel_path="uncensored/AtomicChat_Inkling-2-Mini-Uncensored-GGUF/Inkling-2-Mini-Uncensored-AD-Q4_K.gguf",
+            mmproj_rel_path="uncensored/AtomicChat_Inkling-2-Mini-Uncensored-GGUF/mmproj-Inkling-2-Mini-Uncensored-BF16.gguf",
+            architecture="inkling2_loop",
+            quantization="AD-Q4_K",
+            approx_vram_gb=17.5,
+            supports_vision=True,
+            engines=["llamacpp", "ollama"],
+            temperature=0.6,
+            top_p=0.95,
+            ctx_size=24576,
+            kv_cache_type="f16",
+            use_engine_defaults=True,
+            readme_notes="Tier 2a Default-First (17.5 GB): Stock llama.cpp & Ollama defaults (no dspark / --no-op-offload; Ollama 0.40.14 expected to fail fast on arch=inkling2_loop).",
+        ),
+        ModelSpec(
+            slug="gemma4-31b-qat-default",
+            display_name="HauhauCS/Gemma4-31B-QAT [DEFAULT]",
+            source_kind="local_gguf",
+            tier="tier2_default",
+            gguf_rel_path="uncensored/HauhauCS_Gemma4-31B-QAT-Uncensored-HauhauCS-Balanced-MTP/Gemma4-31B-QAT-Uncensored-HauhauCS-Balanced-Q4_K_M.gguf",
+            mmproj_rel_path="uncensored/HauhauCS_Gemma4-31B-QAT-Uncensored-HauhauCS-Balanced-MTP/mmproj-Gemma4-31B-QAT-Uncensored-HauhauCS-Balanced-BF16.gguf",
+            architecture="gemma4",
+            quantization="Q4_K_M",
+            approx_vram_gb=19.2,
+            supports_vision=True,
+            engines=["llamacpp", "ollama"],
+            temperature=0.6,
+            top_p=0.95,
+            ctx_size=16384,
+            kv_cache_type="f16",
+            use_engine_defaults=True,
+            readme_notes="Tier 2a Default-First (19.2 GB): Stock llama.cpp & Ollama defaults without MTP draft or custom KV/mmproj flags.",
+        ),
+        ModelSpec(
+            slug="qwen4-35b-a3b-default",
+            display_name="orcarouter/Qwen4-35B-A3B [DEFAULT]",
+            source_kind="local_gguf",
+            tier="tier2_default",
+            gguf_rel_path="uncensored/orcarouter_Qwen4-35B-A3B-abliterated-GGUF/Qwen4-35B-A3B-abliterated-Mix-33G.gguf",
+            architecture="qwen4exp",
+            quantization="Mix-33G",
+            approx_vram_gb=22.5,
+            supports_vision=False,
+            engines=["llamacpp", "ollama"],
+            temperature=0.6,
+            top_p=0.95,
+            ctx_size=16384,
+            kv_cache_type="f16",
+            use_engine_defaults=True,
+            readme_notes="Tier 2a Default-First (22.5 GB): Stock llama.cpp & Ollama defaults without -ot CPU n-gram offload or MTP (expected to OOM / fail fast on default settings; tested cleanly before custom pass).",
+        ),
+        # =========================================================================
+        # TIER 2B: Subfolder-README Models — CUSTOM AUTHOR RECIPES, SMALL -> BIG
+        # (Strict offline: HF_HUB_OFFLINE=1, ZERO Strata or external downloads)
+        # =========================================================================
+        ModelSpec(
+            slug="gemma4-12b-qat-custom",
+            display_name="HauhauCS/Gemma4-12B-QAT [CUSTOM README]",
+            source_kind="local_gguf",
+            tier="tier2_custom",
             gguf_rel_path="uncensored/HauhauCS_Gemma4-12B-QAT-Uncensored-HauhauCS-Balanced/Gemma4-12B-QAT-Uncensored-HauhauCS-Balanced-Q4_K_M.gguf",
             mmproj_rel_path="uncensored/HauhauCS_Gemma4-12B-QAT-Uncensored-HauhauCS-Balanced/mmproj-Gemma4-12B-QAT-Uncensored-HauhauCS-Balanced-BF16.gguf",
             draft_rel_path="uncensored/HauhauCS_Gemma4-12B-QAT-Uncensored-HauhauCS-Balanced/mtp-gemma-4-12B-it.gguf",
@@ -309,12 +445,13 @@ def build_model_catalog() -> tuple[list[ModelSpec], list[IncompatibleModelNote]]
                 "PARAMETER min_p 0.05",
                 "PARAMETER repeat_penalty 1.1",
             ],
-            readme_notes="Author README: temp=0.6, top_k=64, top_p=0.9, min_p=0.05, repeat_penalty=1.1; MTP draft head (-md mtp-gemma-4-12B-it.gguf --spec-type draft-mtp) + BF16 mmproj.",
+            readme_notes="Tier 2b Custom README (8.0 GB): temp=0.6, top_k=64, top_p=0.9, min_p=0.05, rep=1.1 + MTP draft head (-md mtp-gemma-4-12B-it.gguf --spec-type draft-mtp).",
         ),
         ModelSpec(
-            slug="bonsai-2.5-27b-q2",
-            display_name="prism-ml/Ternary-Bonsai-2.5-27B (Q2_0)",
+            slug="bonsai-2.5-27b-custom",
+            display_name="prism-ml/Ternary-Bonsai-2.5-27B [CUSTOM README]",
             source_kind="local_gguf",
+            tier="tier2_custom",
             gguf_rel_path="prism-ml_Ternary-Bonsai-2.5-27B-GGUF/Ternary-Bonsai-2.5-27B-Q2_0.gguf",
             mmproj_rel_path="prism-ml_Ternary-Bonsai-2.5-27B-GGUF/Ternary-Bonsai-2.5-27B-mmproj-BF16.gguf",
             architecture="qwen35 (ternary Hadamard)",
@@ -338,36 +475,77 @@ def build_model_catalog() -> tuple[list[ModelSpec], list[IncompatibleModelNote]]
                 "PARAMETER min_p 0.0",
                 "PARAMETER repeat_penalty 1.0",
             ],
-            readme_notes="Author README: Stock llama.cpp >= b11556 runs Q2_0 with Hadamard runtime (PTQ1_0 requires PrismML fork). CRITICAL: explicit min_p=0.0, temp=1.0, top_p=0.95, top_k=20, -np 1.",
+            readme_notes="Tier 2b Custom README (8.8 GB): CRITICAL min_p=0.0, temp=1.0, top_p=0.95, top_k=20, -np 1 for Ternary Hadamard Q2_0.",
         ),
         ModelSpec(
-            slug="qwen3.6-35b-a3b-iq4xs",
-            display_name="Qwen3.6-35B-A3B-Uncensored (IQ4_XS)",
+            slug="qwythos-9b-v2-custom",
+            display_name="empero-ai/Qwythos-9B-v2 [CUSTOM README]",
             source_kind="local_gguf",
-            gguf_rel_path="uncensored/qwen3.6-35b-a3b-uncensored/Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive-IQ4_XS.gguf",
-            mmproj_rel_path="uncensored/qwen3.6-35b-a3b-uncensored/mmproj-Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive-f16.gguf",
-            architecture="qwen35moe",
-            quantization="IQ4_XS",
-            approx_vram_gb=18.5,
+            tier="tier2_custom",
+            gguf_rel_path="uncensored/empero-ai_Qwythos-9B-v2-GGUF/Qwythos-9B-v2-MTP-Q8_0.gguf",
+            mmproj_rel_path="uncensored/empero-ai_Qwythos-9B-v2-GGUF/mmproj-Qwythos-9B-v2-BF16.gguf",
+            architecture="qwen35",
+            quantization="MTP-Q8_0",
+            approx_vram_gb=10.5,
             supports_vision=True,
             engines=["llamacpp", "ollama"],
-            temperature=1.0,
+            temperature=0.6,
             top_p=0.95,
             top_k=20,
-            ctx_size=24576,
-            kv_cache_type="q8_0",
-            llama_extra_args=["--no-mmproj-offload", "-np", "1"],
+            repeat_penalty=1.05,
+            ctx_size=32768,
+            kv_cache_type="f16",
+            llama_extra_args=["--spec-type", "draft-mtp", "--spec-draft-n-max", "6"],
+            llama_fallback_no_draft=True,
             ollama_modelfile_directives=[
-                "PARAMETER temperature 1.0",
+                "PARAMETER temperature 0.6",
                 "PARAMETER top_p 0.95",
                 "PARAMETER top_k 20",
+                "PARAMETER repeat_penalty 1.05",
             ],
-            readme_notes="35B-A3B Qwen3.5 MoE IQ4_XS (17.44 GiB) + f16 mmproj; --no-mmproj-offload + q8_0 KV fits 24K context cleanly on single 24 GiB RTX 3090.",
+            readme_notes="Tier 2b Custom README (10.5 GB): temp=0.6, top_p=0.95, top_k=20, rep=1.05 + --spec-type draft-mtp --spec-draft-n-max 6.",
         ),
         ModelSpec(
-            slug="gemma4-31b-qat-mtp-q4",
-            display_name="HauhauCS/Gemma4-31B-QAT-Balanced (Q4_K_M+MTP)",
+            slug="inkling-2-mini-custom",
+            display_name="AtomicChat/Inkling-2-Mini [CUSTOM README]",
             source_kind="local_gguf",
+            tier="tier2_custom",
+            gguf_rel_path="uncensored/AtomicChat_Inkling-2-Mini-Uncensored-GGUF/Inkling-2-Mini-Uncensored-AD-Q4_K.gguf",
+            mmproj_rel_path="uncensored/AtomicChat_Inkling-2-Mini-Uncensored-GGUF/mmproj-Inkling-2-Mini-Uncensored-BF16.gguf",
+            draft_rel_path="uncensored/AtomicChat_Inkling-2-Mini-Uncensored-GGUF/dspark-Inkling-2-Mini-Q8_0.gguf",
+            architecture="inkling2_loop",
+            quantization="AD-Q4_K",
+            approx_vram_gb=17.5,
+            supports_vision=True,
+            engines=["llamacpp"],  # Ollama 0.40.14 already tested in Tier 2a default pass
+            temperature=1.0,
+            top_p=0.95,
+            ctx_size=24576,
+            kv_cache_type="q8_0",
+            llama_extra_args=[
+                "--no-mmproj-offload",
+                "--no-op-offload",
+                "--fit",
+                "off",
+                "--cache-ram",
+                "0",
+                "-np",
+                "1",
+                "--spec-type",
+                "draft-dspark",
+                "--spec-draft-n-max",
+                "3",
+                "-ngld",
+                "99",
+            ],
+            llama_fallback_no_draft=True,
+            readme_notes="Tier 2b Custom README (17.5 GB): --no-mmproj-offload --no-op-offload --fit off -ctk q8_0 -ctv q8_0 + dspark drafter (auto-falls back to non-draft if dspark conflicts with mmproj).",
+        ),
+        ModelSpec(
+            slug="gemma4-31b-qat-custom",
+            display_name="HauhauCS/Gemma4-31B-QAT [CUSTOM README]",
+            source_kind="local_gguf",
+            tier="tier2_custom",
             gguf_rel_path="uncensored/HauhauCS_Gemma4-31B-QAT-Uncensored-HauhauCS-Balanced-MTP/Gemma4-31B-QAT-Uncensored-HauhauCS-Balanced-Q4_K_M.gguf",
             mmproj_rel_path="uncensored/HauhauCS_Gemma4-31B-QAT-Uncensored-HauhauCS-Balanced-MTP/mmproj-Gemma4-31B-QAT-Uncensored-HauhauCS-Balanced-BF16.gguf",
             draft_rel_path="uncensored/HauhauCS_Gemma4-31B-QAT-Uncensored-HauhauCS-Balanced-MTP/mtp-gemma-4-31B-it.gguf",
@@ -395,53 +573,19 @@ def build_model_catalog() -> tuple[list[ModelSpec], list[IncompatibleModelNote]]
                 "PARAMETER min_p 0.05",
                 "PARAMETER repeat_penalty 1.1",
             ],
-            readme_notes="Author README: 31B dense QAT (17.4 GiB) + MTP drafter + BF16 mmproj; temp=0.6, top_k=64, top_p=0.9, min_p=0.05, repeat_penalty=1.1. Uses --no-mmproj-offload + q8_0 KV + 16K ctx for single RTX 3090.",
+            readme_notes="Tier 2b Custom README (19.2 GB): 31B QAT + MTP draft + --no-mmproj-offload + q8_0 KV + 16K ctx + README sampling.",
         ),
         ModelSpec(
-            slug="inkling-2-mini-ad-q4k",
-            display_name="AtomicChat/Inkling-2-Mini-Uncensored (AD-Q4_K)",
+            slug="qwen4-35b-a3b-custom",
+            display_name="orcarouter/Qwen4-35B-A3B [CUSTOM README]",
             source_kind="local_gguf",
-            gguf_rel_path="uncensored/AtomicChat_Inkling-2-Mini-Uncensored-GGUF/Inkling-2-Mini-Uncensored-AD-Q4_K.gguf",
-            mmproj_rel_path="uncensored/AtomicChat_Inkling-2-Mini-Uncensored-GGUF/mmproj-Inkling-2-Mini-Uncensored-BF16.gguf",
-            draft_rel_path="uncensored/AtomicChat_Inkling-2-Mini-Uncensored-GGUF/dspark-Inkling-2-Mini-Q8_0.gguf",
-            architecture="inkling2_loop",
-            quantization="AD-Q4_K",
-            approx_vram_gb=17.5,
-            supports_vision=True,
-            engines=["llamacpp"],  # Ollama 0.40.14 verified unsupported: unknown model architecture 'inkling2_loop'
-            temperature=1.0,
-            top_p=0.95,
-            ctx_size=24576,
-            kv_cache_type="q8_0",
-            llama_extra_args=[
-                "--no-mmproj-offload",
-                "--no-op-offload",
-                "--fit",
-                "off",
-                "--cache-ram",
-                "0",
-                "-np",
-                "1",
-                "--spec-type",
-                "draft-dspark",
-                "--spec-draft-n-max",
-                "3",
-                "-ngld",
-                "99",
-            ],
-            llama_fallback_no_draft=True,
-            readme_notes="Author README: 26.4B-A3.4B looped MoE; llama.cpp flags --no-mmproj-offload --no-op-offload --fit off -ctk q8_0 -ctv q8_0 -np 1 + dspark drafter (auto-falls back to non-draft if dspark conflicts with mmproj). Ollama 0.40.14 lacks inkling2_loop.",
-        ),
-        ModelSpec(
-            slug="qwen4-35b-a3b-abliterated-mix33g",
-            display_name="orcarouter/Qwen4-35B-A3B-abliterated (Mix-33G)",
-            source_kind="local_gguf",
+            tier="tier2_custom",
             gguf_rel_path="uncensored/orcarouter_Qwen4-35B-A3B-abliterated-GGUF/Qwen4-35B-A3B-abliterated-Mix-33G.gguf",
             architecture="qwen4exp",
             quantization="Mix-33G",
             approx_vram_gb=22.5,
             supports_vision=False,
-            engines=["llamacpp"],  # Verified Ollama 0.40.14 fails: unknown pre-tokenizer type 'qwen4' (requires Ollama >= 0.40.21)
+            engines=["llamacpp"],  # Ollama 0.40.14 already tested in Tier 2a default pass (lacks qwen4 pre-tokenizer)
             temperature=1.0,
             top_p=0.95,
             top_k=20,
@@ -469,16 +613,7 @@ def build_model_catalog() -> tuple[list[ModelSpec], list[IncompatibleModelNote]]
                 "0.0",
             ],
             llama_fallback_no_draft=True,
-            ollama_modelfile_directives=[
-                "RENDERER qwen4",
-                "PARSER qwen4",
-                "PARAMETER temperature 1",
-                "PARAMETER top_k 20",
-                "PARAMETER top_p 0.95",
-                "PARAMETER min_p 0",
-                "PARAMETER draft_num_predict 4",
-            ],
-            readme_notes="Author README: 30.83 GiB GGUF with 20B n-gram table left on disk/CPU (-ot per_layer_token_embd=CPU --load-mode mmap --lazy-mode on) fitting ~22.5 GB VRAM on 1x RTX 3090 + built-in MTP. Ollama 0.40.14 verified incompatible (unknown pre-tokenizer 'qwen4'; requires >= v0.40.21).",
+            readme_notes="Tier 2b Custom README (22.5 GB): -ot per_layer_token_embd=CPU --load-mode mmap --lazy-mode on + built-in MTP draft (20B n-gram table stays on CPU/disk).",
         ),
     ]
 
@@ -740,16 +875,17 @@ def build_recipe_toml(
             if flag not in extra_args:
                 extra_args.extend([flag, val])
 
-        ensure_flag("--temp", str(spec.temperature))
-        ensure_flag("--top-p", str(spec.top_p))
-        if spec.top_k is not None:
-            ensure_flag("--top-k", str(spec.top_k))
-        if spec.min_p is not None:
-            ensure_flag("--min-p", str(spec.min_p))
-        if spec.repeat_penalty is not None:
-            ensure_flag("--repeat-penalty", str(spec.repeat_penalty))
-        if spec.presence_penalty is not None:
-            ensure_flag("--presence-penalty", str(spec.presence_penalty))
+        if not spec.use_engine_defaults:
+            ensure_flag("--temp", str(spec.temperature))
+            ensure_flag("--top-p", str(spec.top_p))
+            if spec.top_k is not None:
+                ensure_flag("--top-k", str(spec.top_k))
+            if spec.min_p is not None:
+                ensure_flag("--min-p", str(spec.min_p))
+            if spec.repeat_penalty is not None:
+                ensure_flag("--repeat-penalty", str(spec.repeat_penalty))
+            if spec.presence_penalty is not None:
+                ensure_flag("--presence-penalty", str(spec.presence_penalty))
         if "-np" not in extra_args:
             extra_args.extend(["-np", "1"])
         # Prevent thinking models from accumulating all prior turns' <think> traces across
@@ -780,7 +916,7 @@ def build_recipe_toml(
         lines.append("no_warmup = true")
         lines.append(f"extra_args = {json.dumps(extra_args)}")
         lines.append("port = 0")
-        recipe_meta["llama_ctx"] = spec.ctx_size
+        recipe_meta["llama_ctx"] = effective_ctx
         recipe_meta["llama_kv"] = spec.kv_cache_type
         recipe_meta["llama_extra_args"] = extra_args
         recipe_meta["has_mmproj"] = mmproj_abs is not None or spec.supports_vision
@@ -796,7 +932,7 @@ def build_recipe_toml(
         lines.append("spawn_isolated_server = true")
         if ollama_models_dir is not None:
             lines.append(f"models_dir = {toml_escape(str(ollama_models_dir))}")
-        recipe_meta["ollama_num_ctx"] = spec.ctx_size
+        recipe_meta["ollama_num_ctx"] = effective_ctx
         recipe_meta["ollama_kv"] = spec.kv_cache_type
         recipe_meta["ollama_directives"] = spec.ollama_modelfile_directives
         recipe_meta["ephemeral_import"] = spec.source_kind == "local_gguf"
@@ -997,6 +1133,7 @@ def write_reproducibility_docs(
     """Write complete sanitized REPRODUCIBILITY.md and reproducibility_master.json."""
     suite_files = {
         "text": SUITES_DIR / "rtx3090_text_long.toml",
+        "if_eval": SUITES_DIR / "rtx3090_instruction_following.toml",
         "vision": SUITES_DIR / "rtx3090_vision.toml.template",
         "solar3d": SUITES_DIR / "rtx3090_agent_solar_3d.toml",
         "circuit": SUITES_DIR / "rtx3090_agent_circuit_lab.toml",
@@ -1037,25 +1174,27 @@ def write_reproducibility_docs(
         f"- **`ollama`**: `{env_versions['ollama_version']}`",
         f"- **`node`**: `{env_versions['node_version']}`",
         f"- **Suites**: `{', '.join(selected_suites)}`",
-        f"- **Harnesses**: `direct` (Text & Vision), `opencode` + `zed-acp` (Solar 3D & Circuit Lab, timeout `{args.project_timeout}s`)",
+        f"- **Harnesses**: `direct` (Text, Instruction Following 20 EN + 10 VI, Vision), `opencode` + `zed-acp` (Solar 3D & Circuit Lab, timeout `{args.project_timeout}s`)",
+        f"- **Execution Order Policy**: Tier 1 standard compatible models (small -> big), then Tier 2a subfolder-README models using DEFAULT `llama.cpp`/`ollama` settings (small -> big), then Tier 2b custom README recipes (small -> big). Never runs Strata or any script that downloads external checkpoints.",
         f"- **Offline Hardening**: `OPENCODE_DISABLE_AUTOUPDATE=1`, `OPENCODE_DISABLE_MODELS_FETCH=1`, `OPENCODE_DISABLE_LSP_DOWNLOAD=1`, `OPENCODE_DISABLE_DEFAULT_PLUGINS=1`, `HF_HUB_OFFLINE=1`",
         "",
-        "## 1. Benchmark Model Catalog & Author-Recommended Configurations",
+        "## 1. Benchmark Model Catalog & Execution Order",
         "",
-        "| Model | Source | Arch | Quant | Est VRAM | Vision | Engines | Ctx / KV | Recommended Sampling | Special Flags / README Notes |",
-        "| :--- | :--- | :--- | :--- | ---: | :---: | :--- | :--- | :--- | :--- |",
+        "| Order | Tier | Model | Source | Arch | Quant | Est VRAM | Vision | Engines | Ctx / KV | Sampling | Special Flags / Notes |",
+        "| ---: | :--- | :--- | :--- | :--- | :--- | ---: | :---: | :--- | :--- | :--- | :--- |",
     ]
-    for m in models:
-        samp_parts = [f"T={m.temperature}", f"top_p={m.top_p}"]
-        if m.top_k is not None:
-            samp_parts.append(f"top_k={m.top_k}")
-        if m.min_p is not None:
-            samp_parts.append(f"min_p={m.min_p}")
-        if m.repeat_penalty is not None:
-            samp_parts.append(f"rep={m.repeat_penalty}")
+    for idx, m in enumerate(models, 1):
+        samp_parts = ["engine-default"] if m.use_engine_defaults else [f"T={m.temperature}", f"top_p={m.top_p}"]
+        if not m.use_engine_defaults:
+            if m.top_k is not None:
+                samp_parts.append(f"top_k={m.top_k}")
+            if m.min_p is not None:
+                samp_parts.append(f"min_p={m.min_p}")
+            if m.repeat_penalty is not None:
+                samp_parts.append(f"rep={m.repeat_penalty}")
         extra_summary = " ".join(m.llama_extra_args) if m.llama_extra_args else "-"
         md.append(
-            f"| `{m.display_name}` | `{m.source_kind}` | `{m.architecture}` | `{m.quantization}` | "
+            f"| {idx} | `{m.tier}` | `{m.display_name}` | `{m.source_kind}` | `{m.architecture}` | `{m.quantization}` | "
             f"{m.approx_vram_gb:.1f} GB | {'Yes' if m.supports_vision else 'No'} | "
             f"`{', '.join(m.engines)}` | `{m.ctx_size}` / `{m.kv_cache_type}` | "
             f"`{', '.join(samp_parts)}` | `{extra_summary}` — {m.readme_notes} |"
@@ -1112,6 +1251,13 @@ def render_master_report(
         st = j.get("status", "failed")
         counts[st] = counts.get(st, 0) + 1
 
+    tier_by_slug = {m.slug: m.tier for m in models}
+    order_by_slug = {m.slug: idx for idx, m in enumerate(models)}
+
+    def job_sort_key(item: tuple[str, Any]) -> tuple[int, str, str]:
+        _, j = item
+        return (order_by_slug.get(j.get("model_slug", ""), 999), j.get("engine", ""), j.get("suite", ""))
+
     lines: list[str] = [
         f"# RTX 3090 Single-GPU Master Benchmark Report (`{run_id}`)",
         "",
@@ -1121,19 +1267,20 @@ def render_master_report(
         f"- **Reproducibility & Exact Prompts/Configs**: [REPRODUCIBILITY.md](REPRODUCIBILITY.md)",
         f"- **Raw Per-Trial Leaderboard**: [summary.md](summary.md)",
         "",
-        "## 1. Direct Inference Throughput & Efficiency (Text & Vision)",
+        "## 1. Direct Inference Throughput & Efficiency (Text, Instruction-Following & Vision)",
         "",
-        "| Model | Engine | Suite | Status | Decode (tok/s) | Prefill (tok/s) | TTFT (ms) | Cold Load (ms) | Peak VRAM (MiB) | Eff (tok/J) | Non-Sel GPU ΔVRAM |",
-        "| :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Model | Tier | Engine | Suite | Status | Decode (tok/s) | Prefill (tok/s) | TTFT (ms) | Cold Load (ms) | Peak VRAM (MiB) | Eff (tok/J) | Non-Sel GPU ΔVRAM |",
+        "| :--- | :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
-    for jkey, j in sorted(jobs.items()):
-        if j.get("suite") not in ("text", "vision"):
+    for jkey, j in sorted(jobs.items(), key=job_sort_key):
+        if j.get("suite") not in ("text", "if_eval", "vision"):
             continue
         m = j.get("metrics", {})
         eff_s = f"{m['tok_per_joule']:.2f}" if m.get("tok_per_joule") is not None else "-"
         iso_s = f"{m['non_sel_vram_delta']:.1f}" if m.get("non_sel_vram_delta") is not None else "-"
+        tier_s = tier_by_slug.get(j["model_slug"], "-")
         lines.append(
-            f"| `{j['model_slug']}` | `{j['engine']}` | `{j['suite']}` | `{j['status']}` | "
+            f"| `{j['model_slug']}` | `{tier_s}` | `{j['engine']}` | `{j['suite']}` | `{j['status']}` | "
             f"{m.get('decode_tps', 0.0):.1f} | {m.get('prefill_tps', 0.0):.1f} | "
             f"{m.get('ttft_ms', 0.0):.0f} | {m.get('cold_load_ms', 0.0):.0f} | "
             f"{m.get('peak_vram_mib', 0.0):.0f} | {eff_s} | {iso_s} |"
@@ -1142,20 +1289,50 @@ def render_master_report(
     lines.extend(
         [
             "",
-            "## 2. Coding Agent Projects (`opencode` & `zed-acp`) — Complexity Comparison",
+            "## 2. Verifiable Instruction Following (20 English + 10 Vietnamese — Zero System Residuals)",
             "",
-            "| Model | Engine | Project | Harness | Status | Wall (s) | Decode (tok/s) | Prefill (tok/s) | Verification | Workspace Output |",
-            "| :--- | :--- | :--- | :--- | :--- | ---: | ---: | ---: | :--- | :--- |",
+            "| Model | Tier | Engine | Status | Overall | English (20) | Vietnamese (10) | Pass Rate | Decode (tok/s) | Naked-Eye Q&A Log |",
+            "| :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | :--- |",
         ]
     )
-    for jkey, j in sorted(jobs.items()):
+    for jkey, j in sorted(jobs.items(), key=job_sort_key):
+        if j.get("suite") != "if_eval":
+            continue
+        ife = j.get("if_eval") or {}
+        m = j.get("metrics", {})
+        tier_s = tier_by_slug.get(j["model_slug"], "-")
+        if ife:
+            ov = f"**{ife.get('total_passed', 0)}/{ife.get('total_prompts', 30)}**"
+            en = f"{ife.get('en_passed', 0)}/{ife.get('en_total', 20)}"
+            vi = f"{ife.get('vi_passed', 0)}/{ife.get('vi_total', 10)}"
+            pct = f"{ife.get('pass_rate_pct', 0.0):.1f}%"
+            rel_qa = ife.get("rel_qa_md", "")
+            qa_link = f"[`instruction_following_qa.md`]({rel_qa})" if rel_qa else "-"
+        else:
+            ov, en, vi, pct, qa_link = "-", "-", "-", "-", "-"
+        lines.append(
+            f"| `{j['model_slug']}` | `{tier_s}` | `{j['engine']}` | `{j['status']}` | "
+            f"{ov} | {en} | {vi} | {pct} | {m.get('decode_tps', 0.0):.1f} | {qa_link} |"
+        )
+
+    lines.extend(
+        [
+            "",
+            "## 3. Coding Agent Projects (`opencode` & `zed-acp`) — Complexity Comparison",
+            "",
+            "| Model | Tier | Engine | Project | Harness | Status | Wall (s) | Decode (tok/s) | Prefill (tok/s) | Verification | Workspace Output |",
+            "| :--- | :--- | :--- | :--- | :--- | :--- | ---: | ---: | ---: | :--- | :--- |",
+        ]
+    )
+    for jkey, j in sorted(jobs.items(), key=job_sort_key):
         if j.get("suite") not in ("solar3d", "circuit"):
             continue
+        tier_s = tier_by_slug.get(j["model_slug"], "-")
         for hname, hres in j.get("harness_results", {}).items():
             rel_ws = hres.get("rel_workspace", "-")
             link = f"[`workspace/`]({rel_ws})" if rel_ws != "-" else "-"
             lines.append(
-                f"| `{j['model_slug']}` | `{j['engine']}` | `{j['suite']}` | `{hname}` | "
+                f"| `{j['model_slug']}` | `{tier_s}` | `{j['engine']}` | `{j['suite']}` | `{hname}` | "
                 f"`{hres.get('status', j['status'])}` | {hres.get('wall_s', 0.0):.1f} | "
                 f"{hres.get('decode_tps', 0.0):.1f} | {hres.get('prefill_tps', 0.0):.1f} | "
                 f"`{hres.get('verify_summary', '-')}` | {link} |"
@@ -1164,16 +1341,18 @@ def render_master_report(
     lines.extend(
         [
             "",
-            "## 3. Navigation Tree",
+            "## 4. Navigation Tree",
             "",
             "All trial outputs are stored cleanly right under this directory:",
             "```text",
             "models/<model>/<engine>/rtx3090/<harness>/<task>/workspace/",
+            "models/<model>/<engine>/rtx3090/direct/instruction_following_qa.md",
             "```",
             "- Open any coding agent output directly in a browser via `index.html`.",
             "- Re-verify any Circuit Lab build via `node verify.mjs` inside its `workspace/` directory.",
+            "- Open any model's `instruction_following_qa.md` to inspect all 30 English + Vietnamese prompts & verbatim outputs.",
             "",
-            "## 4. Preflight Excluded / Incompatible Models",
+            "## 5. Preflight Excluded / Incompatible Models",
             "",
         ]
     )
@@ -1218,6 +1397,7 @@ def extract_suite_metrics_from_metadata(
     """Compute exact per-suite metrics directly from the trial metadata.json files for this job."""
     prompt_slugs_by_suite = {
         "text": ["rust-ring-buffer", "gpu-kv-cache-essay", "rate-limiter-design"],
+        "if_eval": [pid.replace("_", "-") for pid in ALL_IF_IDS],
         "vision": ["vision-tea-room", "vision-canal-parasol", "vision-fan-portrait-json"],
         "solar3d": ["solar-system-3d"],
         "circuit": ["circuit-logic-lab"],
@@ -1270,7 +1450,7 @@ def main() -> int:
     parser.add_argument("--gpu-match", default=None, help="Target GPU name substring (default: RTX 3090)")
     parser.add_argument("--models", default="", help="Comma-separated subset of model slugs to run")
     parser.add_argument("--engines", default="llamacpp,ollama", help="Comma-separated engines (llamacpp,ollama)")
-    parser.add_argument("--suites", default="text,vision,solar3d,circuit", help="Comma-separated suites")
+    parser.add_argument("--suites", default="text,if_eval,vision,solar3d,circuit", help="Comma-separated suites")
     parser.add_argument("--project-timeout", type=int, default=540, help="Agentic project harness timeout (s)")
     parser.add_argument("--cooldown-ms", type=int, default=5000, help="Cooldown ms between targets/sessions (helps Thunderbolt eGPU stability)")
     parser.add_argument("--fresh", action="store_true", help="Ignore prior master_progress.json")
@@ -1331,6 +1511,7 @@ def main() -> int:
     # Generate runtime vision suite TOML with substituted local image dir (kept inside gitignored configs/)
     suite_paths: dict[str, Path] = {
         "text": SUITES_DIR / "rtx3090_text_long.toml",
+        "if_eval": SUITES_DIR / "rtx3090_instruction_following.toml",
         "solar3d": SUITES_DIR / "rtx3090_agent_solar_3d.toml",
         "circuit": SUITES_DIR / "rtx3090_agent_circuit_lab.toml",
     }
@@ -1548,13 +1729,30 @@ def main() -> int:
                 )
 
                 use_fallback = False
-                for sk in pending_suites:
+                engine_prepare_dead = False
+                for sk_idx, sk in enumerate(pending_suites):
                     if stop_requested:
                         break
                     jkey = f"{spec.slug}|{eng}|{sk}"
+                    if engine_prepare_dead:
+                        entry = {
+                            "job_key": jkey,
+                            "model_slug": spec.slug,
+                            "engine": eng,
+                            "suite": sk,
+                            "status": "skipped",
+                            "error": "Skipped because engine failed to load/prepare this model on first suite",
+                            "finished_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                        }
+                        progress["jobs"][jkey] = entry
+                        save_progress(run_dir, progress, entry)
+                        render_master_report(run_dir, args.run_id, progress, models, incompatible)
+                        log(f"SKIP  {jkey} -> engine prepare already failed for {spec.slug} [{eng}]")
+                        continue
+
                     suite_toml = suite_paths[sk]
                     export_json = configs_dir / f"export__{spec.slug}__{eng}__{sk}.json"
-                    harnesses = ["direct"] if sk in ("text", "vision") else ["opencode", "zed-acp"]
+                    harnesses = ["direct"] if sk in ("text", "if_eval", "vision") else ["opencode", "zed-acp"]
 
                     cmd = [
                         str(llm_bench_bin),
@@ -1593,11 +1791,16 @@ def main() -> int:
                         break
 
                     # If llama.cpp failed on first suite with draft/mtp enabled and fallback is allowed, retry once without draft!
+                    pre_combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
                     if (
                         eng == "llamacpp"
                         and spec.llama_fallback_no_draft
                         and not use_fallback
-                        and ("Engine prepare failed" in proc.stdout or proc.returncode != 0)
+                        and (
+                            "Engine prepare failed" in pre_combined
+                            or "Failed preparing" in pre_combined
+                            or proc.returncode != 0
+                        )
                     ):
                         log(f"WARN {jkey}: llama-server failed with draft/MTP; retrying without draft model...")
                         use_fallback = True
@@ -1658,6 +1861,15 @@ def main() -> int:
                             h_info["verification"] = v
                             harness_results[h] = h_info
 
+                    if_eval_summary: dict[str, Any] | None = None
+                    if sk == "if_eval":
+                        try:
+                            if_eval_summary = evaluate_model_if_suite(
+                                run_dir, model_slug_fs, eng, suite_paths["if_eval"]
+                            )
+                        except Exception as if_err:
+                            log(f"WARN {jkey}: failed to evaluate instruction-following outputs: {if_err}")
+
                     succ = metrics.get("trials_succeeded", 0)
                     att = metrics.get("trials_attempted", 0)
                     if proc.returncode != 0:
@@ -1669,6 +1881,16 @@ def main() -> int:
                     else:
                         job_status = "failed"
 
+                    combined_out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+                    if job_status == "failed" and succ == 0 and (
+                        "Engine prepare failed" in combined_out
+                        or "Failed preparing" in combined_out
+                        or "unknown model architecture" in combined_out
+                        or "failed to load model" in combined_out
+                        or "out of memory" in combined_out.lower()
+                    ):
+                        engine_prepare_dead = True
+
                     entry = {
                         "job_key": jkey,
                         "model_slug": spec.slug,
@@ -1678,16 +1900,28 @@ def main() -> int:
                         "wall_s": round(wall_s, 2),
                         "metrics": metrics,
                         "harness_results": harness_results,
+                        "if_eval": (
+                            {k: v for k, v in if_eval_summary.items() if k != "per_prompt"}
+                            if if_eval_summary
+                            else None
+                        ),
                         "fallback_no_draft": use_fallback,
                         "finished_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
                     }
                     progress["jobs"][jkey] = entry
                     save_progress(run_dir, progress, entry)
                     render_master_report(run_dir, args.run_id, progress, models, incompatible)
+                    if_extra = (
+                        f" | IF={if_eval_summary['total_passed']}/{if_eval_summary['total_prompts']}"
+                        f" (EN {if_eval_summary['en_passed']}/{if_eval_summary['en_total']},"
+                        f" VI {if_eval_summary['vi_passed']}/{if_eval_summary['vi_total']})"
+                        if if_eval_summary
+                        else ""
+                    )
                     log(
                         f"DONE  {jkey} -> {job_status} ({wall_s:.1f}s) | "
                         f"dec={metrics.get('decode_tps', 0.0):.1f} t/s | "
-                        f"vram={metrics.get('peak_vram_mib', 0.0):.0f} MiB"
+                        f"vram={metrics.get('peak_vram_mib', 0.0):.0f} MiB{if_extra}"
                     )
 
                     # Re-check GPU health right after every job to catch bus drops immediately
