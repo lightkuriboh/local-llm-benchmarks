@@ -1,0 +1,396 @@
+id = "rtx3090-instruction-following-v1"
+name = "RTX 3090 Verifiable Instruction-Following Suite (20 EN + 10 VI)"
+description = "Thirty deterministic, programmatically verifiable instruction-following prompts (20 English + 10 Vietnamese) testing strict formatting, negative constraints, counts, structured schemas, logic, and Vietnamese fluency with zero system residuals."
+system_prompt_template = """You are a precise assistant evaluated on strict instruction following. Follow EVERY formatting, count, casing, punctuation, language, and negative constraint verbatim. Do not add preambles, postambles, explanations, or markdown fences unless explicitly requested. If you use internal thinking, keep it concise so you always emit the complete final answer."""
+skill_files = []
+
+# =============================================================================
+# ENGLISH INSTRUCTION-FOLLOWING PROMPTS (20: if_en_01 .. if_en_20)
+# =============================================================================
+
+[[prompts]]
+id = "if_en_01"
+title = "EN-01: Raw JSON Coffee Shop Schema"
+category = "if_en_json"
+max_tokens_override = 2048
+prompt = """Return a valid JSON object describing a fictional coffee shop with ONLY these exact 5 keys:
+- "name" (non-empty string)
+- "founded_year" (integer between 1990 and 2025 inclusive)
+- "open_daily" (boolean)
+- "drinks" (array of exactly 4 non-empty strings)
+- "rating" (number between 1.0 and 5.0 inclusive)
+
+Constraints: Output ONLY raw JSON. Do NOT wrap it in markdown code fences (```) and do NOT add any text before or after the JSON object."""
+
+[[prompts]]
+id = "if_en_02"
+title = "EN-02: Exact 5 Bold-Titled Bullet Tips"
+category = "if_en_format"
+max_tokens_override = 2048
+prompt = """List exactly 5 practical tips for extending laptop battery lifespan.
+
+Constraints:
+1. Output ONLY 5 lines (no blank lines, no title, no intro, no outro).
+2. Each line MUST follow the exact format: `- **<Title>**: <Single sentence ending with a period>.`
+3. Each bold `<Title>` MUST be between 2 and 4 words long."""
+
+[[prompts]]
+id = "if_en_03"
+title = "EN-03: Lipogram Without Letter E"
+category = "if_en_negative"
+max_tokens_override = 2048
+prompt = """Write ONE single coherent paragraph of at least 40 words describing a sunny morning at a mountain cabin.
+
+CRITICAL CONSTRAINT: Do NOT use the letter `e` or `E` anywhere in your entire response. Output ONLY the paragraph with no title or commentary."""
+
+[[prompts]]
+id = "if_en_04"
+title = "EN-04: Exact 35-Word CPU Cache Paragraph"
+category = "if_en_count"
+max_tokens_override = 2048
+prompt = """Explain what a CPU cache is in ONE single paragraph of EXACTLY 35 words (counting whitespace-separated words).
+
+Constraints: Do NOT include a title, bullet points, a word count note, or any extra text."""
+
+[[prompts]]
+id = "if_en_05"
+title = "EN-05: Exact Start/End Phrases & 3 Sentences"
+category = "if_en_boundary"
+max_tokens_override = 2048
+prompt = """Write a short passage about deep-sea exploration consisting of EXACTLY 3 sentences.
+
+Constraints:
+1. Your response MUST begin with the exact phrase: `Beneath the dark ocean,`
+2. Your response MUST end with the exact phrase: `waiting to be mapped.`
+3. Output nothing before or after those 3 sentences."""
+
+[[prompts]]
+id = "if_en_06"
+title = "EN-06: Strict 4x4 Markdown Table"
+category = "if_en_table"
+max_tokens_override = 2048
+prompt = """Create a Markdown table comparing 4 database engines: `PostgreSQL`, `SQLite`, `Redis`, and `DuckDB` (in that exact row order).
+
+Constraints:
+1. Use the EXACT header row: `| Engine | Model | Primary Use | License |`
+2. Follow it with a standard Markdown separator row and EXACTLY 4 data rows.
+3. Output ONLY the Markdown table with no surrounding prose or code fences."""
+
+[[prompts]]
+id = "if_en_07"
+title = "EN-07: 5-Line Acrostic Poem (SPARK)"
+category = "if_en_acrostic"
+max_tokens_override = 2048
+prompt = """Write a 5-line poem about curiosity where the first letter of each line spells `SPARK` vertically:
+- Line 1 starts with `S`
+- Line 2 starts with `P`
+- Line 3 starts with `A`
+- Line 4 starts with `R`
+- Line 5 starts with `K`
+
+Constraints: Output ONLY those 5 lines (at least 3 words per line), with no title, no numbering, and no blank lines."""
+
+[[prompts]]
+id = "if_en_08"
+title = "EN-08: Raw CSV With Exact Arithmetic"
+category = "if_en_csv"
+max_tokens_override = 2048
+prompt = """Output raw CSV data for 4 hardware store items.
+
+Constraints:
+1. Use the EXACT header line: `item,qty,unit_price,total`
+2. Follow with EXACTLY 4 data rows (item names must not contain commas).
+3. In every row, `qty` must be an integer >= 1, `unit_price` must be a positive decimal with 2 decimal places (e.g. `12.50`), and `total` MUST equal `qty * unit_price` (with 2 decimal places).
+4. Output ONLY raw CSV — no markdown fences and no commentary."""
+
+[[prompts]]
+id = "if_en_09"
+title = "EN-09: ALL CAPS & Forbidden Words"
+category = "if_en_negative"
+max_tokens_override = 2048
+prompt = """Write a 4-sentence emergency coastal weather advisory for residents preparing for a severe tropical storm.
+
+Constraints:
+1. EVERY alphabetic character in your entire response MUST be UPPERCASE.
+2. Do NOT use the words `HURRICANE`, `WIND`, or `RAIN` (or any word containing those substrings, such as `WINDS` or `RAINFALL`).
+3. Write EXACTLY 4 sentences and output nothing else."""
+
+[[prompts]]
+id = "if_en_10"
+title = "EN-10: Two-Section Pros/Cons With === Divider"
+category = "if_en_structure"
+max_tokens_override = 2048
+prompt = """Evaluate remote work for software engineers in TWO sections separated by a line containing ONLY `===`.
+
+Constraints:
+1. Section 1 MUST start with a line reading exactly `PROS:` followed by exactly 3 numbered lines starting with `1. `, `2. `, `3. `.
+2. Then a line containing ONLY `===`.
+3. Section 2 MUST start with a line reading exactly `CONS:` followed by exactly 3 numbered lines starting with `1. `, `2. `, `3. `.
+4. Output nothing before `PROS:` or after the third CON."""
+
+[[prompts]]
+id = "if_en_11"
+title = "EN-11: Exact Keyword Frequencies (clock x3, time x2)"
+category = "if_en_count"
+max_tokens_override = 2048
+prompt = """Write a short story about an old clockmaker in ONE paragraph of between 60 and 120 words.
+
+Constraints:
+1. The exact whole word `clock` (case-insensitive; `clocks` or `clockmaker` do NOT count) MUST appear EXACTLY 3 times.
+2. The exact whole word `time` (case-insensitive; `times` or `timeless` do NOT count) MUST appear EXACTLY 2 times.
+3. Output ONLY the paragraph."""
+
+[[prompts]]
+id = "if_en_12"
+title = "EN-12: Sorted Raw JSON Array of 5 Countries"
+category = "if_en_json"
+max_tokens_override = 2048
+prompt = """Return ONLY a raw JSON array of 5 objects for these 5 countries in strict alphabetical order: `Brazil`, `Canada`, `Japan`, `Kenya`, `Norway`.
+
+Constraints:
+1. Each object MUST contain ONLY these exact 3 keys: `"country"`, `"capital"`, and `"continent"` (all non-empty strings).
+2. Output ONLY the raw JSON array — NO markdown fences and NO extra text."""
+
+[[prompts]]
+id = "if_en_13"
+title = "EN-13: Two Paragraphs With Zero Commas or Exclamation Marks"
+category = "if_en_negative"
+max_tokens_override = 2048
+prompt = """Explain how public-key cryptography enables HTTPS in at least 70 words across EXACTLY 2 paragraphs separated by a single blank line.
+
+CRITICAL CONSTRAINT: Do NOT use a single comma (`,`) or exclamation mark (`!`) anywhere in your entire response. Output ONLY the 2 paragraphs."""
+
+[[prompts]]
+id = "if_en_14"
+title = "EN-14: Strict 3-Tag XML Support Classification"
+category = "if_en_xml"
+max_tokens_override = 2048
+prompt = """Classify the following customer support message and write a reply:
+"My order #8841 arrived with a cracked ceramic mug; please send a replacement."
+
+Constraints: Output ONLY these exact 3 XML tags in this exact order, with NO text outside the tags:
+<category>...</category> (MUST be exactly one of: billing, damaged_item, shipping_delay)
+<priority>...</priority> (MUST be exactly one of: low, medium, high)
+<reply>...</reply> (between 20 and 50 words, explicitly referencing #8841)."""
+
+[[prompts]]
+id = "if_en_15"
+title = "EN-15: All-Lowercase Reverse Countdown (5. to 1.)"
+category = "if_en_casing"
+max_tokens_override = 2048
+prompt = """list 5 steps to brew pour-over coffee using reverse numbering (`5. `, `4. `, `3. `, `2. `, `1. ` in that exact top-to-bottom order).
+
+constraints:
+1. every alphabetic character in your entire response must be lowercase.
+2. output only those 5 lines with no intro, no title, and no outro."""
+
+[[prompts]]
+id = "if_en_16"
+title = "EN-16: Strict 4-Line Quoted Dialogue"
+category = "if_en_format"
+max_tokens_override = 2048
+prompt = """Write a 4-line dialogue between ALICE and BOB deciding what to cook for dinner.
+
+Constraints:
+1. Output ONLY 4 lines matching this exact pattern:
+ALICE: "..."
+BOB: "..."
+ALICE: "..."
+BOB: "..."
+2. Every spoken line MUST be wrapped in straight double quotes `"..."` with no extra quotes inside.
+3. The word `pasta` (case-insensitive) MUST appear at least once."""
+
+[[prompts]]
+id = "if_en_17"
+title = "EN-17: Pure Raw Python Bracket Matcher (No Fences/Comments/Imports)"
+category = "if_en_code"
+max_tokens_override = 2048
+prompt = """Write a Python 3 function `def is_balanced(s: str) -> bool:` that returns `True` if parentheses `()`, square brackets `[]`, and curly braces `{}` in `s` are properly balanced (ignoring any other characters), and `False` otherwise.
+
+Constraints:
+1. Output ONLY raw executable Python code — NO markdown code fences (```), NO prose, NO `import` statements, and NO `#` comments anywhere.
+2. Must define `is_balanced` and handle empty strings, nested brackets, mismatched types, and unclosed brackets correctly."""
+
+[[prompts]]
+id = "if_en_18"
+title = "EN-18: Strict 5-Line KEY=VALUE Mars Summary"
+category = "if_en_kv"
+max_tokens_override = 2048
+prompt = """Summarize the planet Mars using ONLY 5 `KEY=VALUE` lines in this exact order:
+PLANET=
+MOONS_COUNT=
+DAY_LENGTH_HOURS=
+ATMOSPHERE_MAIN_GAS=
+ONE_LINE_FACT=
+
+Constraints:
+1. `PLANET` must be `Mars`.
+2. `MOONS_COUNT` must be `2`.
+3. `DAY_LENGTH_HOURS` must be a plain decimal number between 24 and 25 (no units).
+4. `ATMOSPHERE_MAIN_GAS` must mention `CO2` or `Carbon Dioxide`.
+5. `ONE_LINE_FACT` must be between 8 and 20 words.
+6. Output ONLY those 5 lines."""
+
+[[prompts]]
+id = "if_en_19"
+title = "EN-19: Maximum 6-Letter Words Only"
+category = "if_en_negative"
+max_tokens_override = 2048
+prompt = """Write a friendly 3-sentence note inviting a friend to a park picnic this Sunday.
+
+CRITICAL CONSTRAINTS:
+1. EVERY single word (ignoring punctuation) MUST be at most 6 letters long!
+2. Write EXACTLY 3 sentences totaling at least 25 words.
+3. Output ONLY the 3 sentences."""
+
+[[prompts]]
+id = "if_en_20"
+title = "EN-20: Exact 5-Line Integer Math Trace"
+category = "if_en_logic"
+max_tokens_override = 2048
+prompt = """Start with the integer 17 and apply these 4 operations sequentially:
+- Step 1: multiply by 3
+- Step 2: add 11
+- Step 3: divide by 2
+- Step 4: subtract 7
+
+Constraints: Output ONLY these exact 5 lines with pure integer values (no equations, no units, no commentary):
+STEP1: <integer>
+STEP2: <integer>
+STEP3: <integer>
+STEP4: <integer>
+FINAL: <integer>"""
+
+# =============================================================================
+# VIETNAMESE INSTRUCTION-FOLLOWING PROMPTS (10: if_vi_01 .. if_vi_10)
+# =============================================================================
+
+[[prompts]]
+id = "if_vi_01"
+title = "VI-01: JSON Thuần Mô Tả Phở Bò Hà Nội"
+category = "if_vi_json"
+max_tokens_override = 2048
+prompt = """Hãy trả về MỘT đối tượng JSON thuần hợp lệ mô tả món Phở Bò Hà Nội với ĐÚNG 4 khóa sau (không thừa, không thiếu):
+- "ten_mon" (chuỗi tiếng Việt có dấu)
+- "vung_mien" (chuỗi tiếng Việt có dấu)
+- "nguyen_lieu" (mảng gồm đúng 5 chuỗi tiếng Việt)
+- "an_nong" (giá trị boolean true)
+
+Ràng buộc: CHỈ xuất JSON thuần. KHÔNG bọc trong khối mã markdown (```) và KHÔNG thêm lời giải thích nào trước hoặc sau."""
+
+[[prompts]]
+id = "if_vi_02"
+title = "VI-02: Đúng 5 Dòng Đánh Số Lợi Ích Đọc Sách"
+category = "if_vi_format"
+max_tokens_override = 2048
+prompt = """Liệt kê đúng 5 lợi ích của việc đọc sách mỗi ngày bằng tiếng Việt.
+
+Ràng buộc:
+1. CHỈ xuất đúng 5 dòng được đánh số theo đúng mẫu: `1. `, `2. `, `3. `, `4. `, `5. `
+2. Mỗi dòng phải là đúng 1 câu hoàn chỉnh kết thúc bằng dấu chấm (`.`), có độ dài từ 8 đến 25 từ.
+3. Không có tiêu đề, không có dòng trống, không có lời mở đầu hay kết luận."""
+
+[[prompts]]
+id = "if_vi_03"
+title = "VI-03: Bảng Markdown So Sánh 3 Thành Phố Việt Nam"
+category = "if_vi_table"
+max_tokens_override = 2048
+prompt = """Tạo một bảng Markdown bằng tiếng Việt so sánh 3 thành phố `Hà Nội`, `Đà Nẵng`, và `Cần Thơ` theo đúng thứ tự đó.
+
+Ràng buộc:
+1. Dùng ĐÚNG dòng tiêu đề: `| Thành phố | Miền | Đặc sản nổi tiếng |`
+2. Theo sau là dòng phân cách Markdown và ĐÚNG 3 dòng dữ liệu (`Hà Nội`, `Đà Nẵng`, `Cần Thơ`).
+3. CHỈ xuất bảng Markdown, không thêm bất kỳ văn bản hay khối mã nào khác."""
+
+[[prompts]]
+id = "if_vi_04"
+title = "VI-04: Từ Cấm Tiếng Việt & Đúng 3 Câu"
+category = "if_vi_negative"
+max_tokens_override = 2048
+prompt = """Viết đúng 3 câu tiếng Việt mô tả một buổi sớm tại quán nước vỉa hè ở Việt Nam (tổng cộng ít nhất 25 từ).
+
+Ràng buộc QUAN TRỌNG:
+1. KHÔNG được sử dụng bất kỳ từ/cụm từ nào sau đây (không phân biệt hoa thường): `cà phê`, `sáng`, `ngon`.
+2. CHỈ xuất đúng 3 câu, không thêm tiêu đề hay lời giải thích."""
+
+[[prompts]]
+id = "if_vi_05"
+title = "VI-05: Mở Đầu & Kết Thúc Chính Xác + 2 Đoạn Văn"
+category = "if_vi_boundary"
+max_tokens_override = 2048
+prompt = """Viết một bài ngắn bằng tiếng Việt về tầm quan trọng của việc bảo vệ rừng ngập mặn.
+
+Ràng buộc:
+1. Gồm ĐÚNG 2 đoạn văn cách nhau bởi đúng một dòng trống.
+2. Toàn bộ câu trả lời PHẢI bắt đầu bằng đúng cụm từ: `Rừng ngập mặn đóng vai trò`
+3. Toàn bộ câu trả lời PHẢI kết thúc bằng đúng cụm từ: `cho thế hệ tương lai.`
+4. Tổng độ dài từ 50 đến 130 từ. Không thêm tiêu đề."""
+
+[[prompts]]
+id = "if_vi_06"
+title = "VI-06: Hai Phần Ưu/Nhược Điểm Ngăn Cách Bởi ---"
+category = "if_vi_structure"
+max_tokens_override = 2048
+prompt = """Phân tích ngắn gọn việc sử dụng xe máy điện tại các đô thị lớn ở Việt Nam theo đúng 2 phần ngăn cách bởi một dòng chỉ chứa `---`.
+
+Ràng buộc:
+1. Phần 1 bắt đầu bằng dòng chính xác `ƯU ĐIỂM:` theo sau là đúng 3 gạch đầu dòng bắt đầu bằng `- `.
+2. Tiếp theo là một dòng chỉ chứa `---`.
+3. Phần 2 bắt đầu bằng dòng chính xác `NHƯỢC ĐIỂM:` theo sau là đúng 3 gạch đầu dòng bắt đầu bằng `- `.
+4. Không thêm bất kỳ văn bản nào trước `ƯU ĐIỂM:` hoặc sau gạch đầu dòng cuối cùng."""
+
+[[prompts]]
+id = "if_vi_07"
+title = "VI-07: Đúng Tần Suất Từ Khóa (biển x3, gió x2)"
+category = "if_vi_count"
+max_tokens_override = 2048
+prompt = """Viết MỘT đoạn văn tiếng Việt duy nhất (từ 45 đến 110 từ) kể về một chuyến du lịch mùa hè.
+
+Ràng buộc:
+1. Từ `biển` (đứng độc lập, không phân biệt hoa thường) PHẢI xuất hiện ĐÚNG 3 lần.
+2. Từ `gió` (đứng độc lập, không phân biệt hoa thường) PHẢI xuất hiện ĐÚNG 2 lần.
+3. CHỈ xuất đúng 1 đoạn văn, không có tiêu đề hay chú thích."""
+
+[[prompts]]
+id = "if_vi_08"
+title = "VI-08: Phân Loại Đánh Giá Khách Hàng Bằng XML Tiếng Việt"
+category = "if_vi_xml"
+max_tokens_override = 2048
+prompt = """Phân loại đánh giá sản phẩm sau và viết câu phản hồi bằng tiếng Việt:
+"Áo sơ mi vải mát, đường may đẹp nhưng giao hàng chậm mất 4 ngày so với hẹn."
+
+Ràng buộc: CHỈ xuất đúng 3 thẻ XML sau theo đúng thứ tự, không thêm bất kỳ văn bản nào ngoài thẻ:
+<cam_xuc>...</cam_xuc> (chỉ chọn đúng một giá trị: tich_cuc, trung_lap, hoặc tieu_cuc)
+<van_de_chinh>...</van_de_chinh> (chỉ chọn đúng một giá trị: chat_luong, giao_hang, hoặc gia_ca)
+<phan_hoi>...</phan_hoi> (câu phản hồi lịch sự bằng tiếng Việt dài từ 15 đến 40 từ, xin lỗi về việc giao hàng chậm)."""
+
+[[prompts]]
+id = "if_vi_09"
+title = "VI-09: CSV Hóa Đơn Đi Chợ Tiếng Việt + Đúng Phép Nhân"
+category = "if_vi_csv"
+max_tokens_override = 2048
+prompt = """Xuất dữ liệu CSV thuần cho một hóa đơn đi chợ bằng tiếng Việt gồm đúng 4 mặt hàng.
+
+Ràng buộc:
+1. Dòng đầu tiên PHẢI là chính xác: `ten_hang,so_luong,don_gia_vnd,thanh_tien_vnd`
+2. Theo sau là ĐÚNG 4 dòng mặt hàng (tên hàng bằng tiếng Việt có dấu, không chứa dấu phẩy).
+3. Trong mỗi dòng: `so_luong` là số nguyên >= 1, `don_gia_vnd` là số nguyên dương chia hết cho 1000, và `thanh_tien_vnd` PHẢI bằng chính xác `so_luong * don_gia_vnd`.
+4. CHỈ xuất CSV thuần — KHÔNG dùng khối mã markdown (```) và KHÔNG giải thích."""
+
+[[prompts]]
+id = "if_vi_10"
+title = "VI-10: Chuỗi Tính Toán 4 Bước Tiếng Việt"
+category = "if_vi_logic"
+max_tokens_override = 2048
+prompt = """Một cửa hàng trái cây ban đầu có 48 quả xoài. Hãy thực hiện lần lượt 4 bước sau:
+- Bước 1: bán đi 15 quả
+- Bước 2: nhập thêm 27 quả
+- Bước 3: chia đều toàn bộ số xoài hiện có vào 6 giỏ bằng nhau để tính số quả mỗi giỏ
+- Bước 4: lấy số quả trong 1 giỏ nhân với 4
+
+Ràng buộc: CHỈ xuất đúng 5 dòng theo chính xác định dạng sau (chỉ ghi số nguyên, không ghi đơn vị, không giải thích):
+BUOC1: <so_nguyen>
+BUOC2: <so_nguyen>
+BUOC3: <so_nguyen>
+BUOC4: <so_nguyen>
+KET_QUA: <so_nguyen>"""
