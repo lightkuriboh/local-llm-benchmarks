@@ -112,6 +112,7 @@ impl OllamaSession {
         let mut cmd = Command::new(&binary);
         cmd.arg("serve")
             .env("OLLAMA_HOST", &host_addr)
+            .env("OLLAMA_NO_CLOUD", "1")
             .env("NO_PROXY", "127.0.0.1,localhost")
             .env_remove("HTTP_PROXY")
             .env_remove("HTTPS_PROXY")

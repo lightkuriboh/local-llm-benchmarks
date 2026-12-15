@@ -405,9 +405,10 @@ impl ActiveEngineSession {
                 base_url,
                 model_id,
                 recipe,
+                session,
                 ..
             } => {
-                ollama::stream_ollama_chat(
+                let res = ollama::stream_ollama_chat(
                     base_url,
                     model_id,
                     recipe,
@@ -417,7 +418,23 @@ impl ActiveEngineSession {
                     max_tokens_override,
                     on_delta,
                 )
-                .await
+                .await;
+                match res {
+                    Ok(v) => Ok(v),
+                    Err(e) => {
+                        if let Some(s) = session {
+                            let tail = s.stderr_tail();
+                            if !tail.trim().is_empty() {
+                                return Err(anyhow::anyhow!(
+                                    "{}\nIsolated ollama stderr tail:\n{}",
+                                    e,
+                                    tail
+                                ));
+                            }
+                        }
+                        Err(e)
+                    }
+                }
             }
             Self::LlamaCpp(s) => {
                 openai::stream_openai_chat(
