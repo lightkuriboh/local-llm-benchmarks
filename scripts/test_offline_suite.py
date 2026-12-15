@@ -106,6 +106,7 @@ class TestOfflineSuiteOrchestrator(unittest.TestCase):
         env = suite.clean_offline_env()
         self.assertEqual(env["HF_HUB_OFFLINE"], "1")
         self.assertEqual(env["TRANSFORMERS_OFFLINE"], "1")
+        self.assertEqual(env["OLLAMA_NO_CLOUD"], "1")
         self.assertEqual(env["OPENCODE_DISABLE_AUTOCOMPACT"], "1")
         self.assertNotIn("HTTP_PROXY", env)
 

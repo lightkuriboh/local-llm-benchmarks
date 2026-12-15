@@ -780,14 +780,14 @@ def evaluate_model_if_suite(
                 f"- **Tokens**: completion=`{comp_tokens}`, reasoning_est=`{reason_tokens}`, stop_reason=`{stop_reason or '-'}`",
                 "",
                 "**Prompt**:",
-                "```text",
+                "````text",
                 prompt_text.strip(),
-                "```",
+                "````",
                 "",
                 "**Model Output**:",
-                "```text",
+                "````text",
                 raw_resp.strip() if raw_resp.strip() else "<EMPTY OUTPUT>",
-                "```",
+                "````",
                 "",
             ]
         )

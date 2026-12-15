@@ -694,6 +694,7 @@ def clean_offline_env() -> dict[str, str]:
             "OPENCODE_DISABLE_EXTERNAL_SKILLS": "1",
             "HF_HUB_OFFLINE": "1",
             "TRANSFORMERS_OFFLINE": "1",
+            "OLLAMA_NO_CLOUD": "1",
             "DO_NOT_TRACK": "1",
         }
     )
@@ -993,6 +994,7 @@ def create_ephemeral_ollama_store(
     srv_env["OLLAMA_HOST"] = f"127.0.0.1:{port}"
     srv_env["OLLAMA_MODELS"] = str(store_dir)
     srv_env["OLLAMA_VULKAN"] = "0"
+    srv_env["OLLAMA_NO_CLOUD"] = "1"
     srv_env["CUDA_VISIBLE_DEVICES"] = ""
 
     srv_log = open(store_dir / "import_serve.log", "w", encoding="utf-8")
@@ -1888,6 +1890,8 @@ def main() -> int:
                         or "unknown model architecture" in combined_out
                         or "failed to load model" in combined_out
                         or "out of memory" in combined_out.lower()
+                        or "Ollama request failed at http://127.0.0.1" in combined_out
+                        or "Isolated ollama serve exited prematurely" in combined_out
                     ):
                         engine_prepare_dead = True
 
@@ -1924,11 +1928,17 @@ def main() -> int:
                         f"vram={metrics.get('peak_vram_mib', 0.0):.0f} MiB{if_extra}"
                     )
 
-                    # Re-check GPU health right after every job to catch bus drops immediately
-                    if not detect_target_gpu(args.gpu_match):
+                    # Re-check GPU & CUDA health right after every job to catch bus drops immediately
+                    post_gpu = detect_target_gpu(args.gpu_match)
+                    post_cuda_ok, post_cuda_msg = (
+                        verify_cuda_usable(post_gpu, env)
+                        if post_gpu
+                        else (False, "missing from nvidia-smi")
+                    )
+                    if not post_gpu or not post_cuda_ok:
                         alert = (
                             f"HARDWARE ALERT ({datetime.datetime.now().isoformat()}):\n"
-                            f"Target GPU '{args.gpu_match}' dropped off bus after {jkey}!\n"
+                            f"Target GPU '{args.gpu_match}' became unavailable after {jkey} ({post_cuda_msg})!\n"
                             f"Exiting cleanly with code 42. Reconnect/reboot and re-run:\n"
                             f"  python3 scripts/run_offline_rtx3090_suite.py --run-id {args.run_id}\n"
                         )
@@ -1941,6 +1951,9 @@ def main() -> int:
                     shutil.rmtree(ephemeral_store, ignore_errors=True)
 
     render_master_report(run_dir, args.run_id, progress, models, incompatible)
+    if stop_requested:
+        log(f"STOPPED CLEANLY BY SIGNAL — checkpoint preserved. Resume with --run-id {args.run_id}")
+        return 130
     log(f"ALL JOBS FINISHED. Open {run_dir / 'MASTER_REPORT.md'}")
     return 0
 
