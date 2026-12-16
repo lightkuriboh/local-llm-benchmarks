@@ -16,33 +16,70 @@ class TestOfflineSuiteOrchestrator(unittest.TestCase):
         models, incompatible = suite.build_model_catalog()
         slugs = [m.slug for m in models]
 
-        # Verify strict tier progression: tier1_standard -> tier2_default -> tier2_custom
-        tier_rank = {"tier1_standard": 0, "tier2_default": 1, "tier2_custom": 2}
+        # Verify strict tier progression: tier1 -> tier2_default -> tier2_custom -> tier3_ext_default -> tier3_ext_custom
+        tier_rank = {
+            "tier1_standard": 0,
+            "tier2_default": 1,
+            "tier2_custom": 2,
+            "tier3_ext_default": 3,
+            "tier3_ext_custom": 4,
+        }
         ranks = [tier_rank[m.tier] for m in models]
-        self.assertEqual(ranks, sorted(ranks), "Tiers must strictly progress tier1 -> tier2_default -> tier2_custom")
+        self.assertEqual(ranks, sorted(ranks), "Tiers must strictly progress tier1 -> tier2 -> tier3")
 
         # Within each tier, models must be sorted SMALL -> BIG by approx_vram_gb
-        for tier_name in ("tier1_standard", "tier2_default", "tier2_custom"):
+        for tier_name, min_count in [
+            ("tier1_standard", 13),
+            ("tier2_default", 6),
+            ("tier2_custom", 6),
+            ("tier3_ext_default", 3),
+            ("tier3_ext_custom", 3),
+        ]:
             tier_models = [m for m in models if m.tier == tier_name]
-            self.assertGreaterEqual(len(tier_models), 6, f"Expected >=6 models in {tier_name}")
+            self.assertGreaterEqual(len(tier_models), min_count, f"Expected >={min_count} models in {tier_name}")
             sizes = [m.approx_vram_gb for m in tier_models]
             self.assertEqual(sizes, sorted(sizes), f"{tier_name} must be sorted small -> big: {sizes}")
 
-        # Tier 1 must include all standard Ollama + LFM + Qwen3.6 models
+        # Tier 1 must include all standard Ollama (including e2b, e4b, qwen3.8 q4) + LFM + Qwen3.6 models
         t1_slugs = {m.slug for m in models if m.tier == "tier1_standard"}
         for req in [
             "phi4-mini-q4",
             "lfm2.5-2.6b-q8",
             "lfm2.5-8b-a1b-q4",
+            "gemma4-uncensored-e2b-q8-mm",
             "lfm2-12b-a1b-q4",
+            "gemma4-uncensored-e4b-q8-mm",
             "qwen3.5-mythos-distilled-9b-q8",
             "qwen3-coder-30b-a3b-q2",
             "qwen3.8-uncensored-27b-q2-mm-mtp",
             "gemma4-uncensored-26b-a4b-q4-mm",
             "qwen3.6-35b-a3b-iq4xs",
             "muse-glimmer-uncensored-30b-q4-mm",
+            "qwen3.8-uncensored-27b-q4-mm-mtp",
         ]:
             self.assertIn(req, t1_slugs)
+
+        # Tier 3 external HDD models must use source_kind="ext_gguf"
+        t3_models = [m for m in models if m.tier.startswith("tier3_ext_")]
+        self.assertEqual(len(t3_models), 6)
+        for m in t3_models:
+            self.assertEqual(m.source_kind, "ext_gguf")
+            self.assertTrue(m.supports_vision)
+        for req in [
+            "hauhaucs-qwen3.8-27b-iq2m-default",
+            "qwen3.6-27b-fable-fusion-default",
+            "hauhaucs-qwen3.8-27b-q5kp-default",
+            "hauhaucs-qwen3.8-27b-iq2m-custom",
+            "qwen3.6-27b-fable-fusion-custom",
+            "hauhaucs-qwen3.8-27b-q5kp-custom",
+        ]:
+            self.assertIn(req, slugs)
+
+        # Confirm Inkling is the Uncensored build and Qwythos-9B-v2 is present
+        inkling = next(m for m in models if m.slug == "inkling-2-mini-default")
+        self.assertIn("Inkling-2-Mini-Uncensored", inkling.gguf_rel_path or "")
+        qwythos = next(m for m in models if m.slug == "qwythos-9b-v2-default")
+        self.assertIn("empero-ai_Qwythos-9B-v2-GGUF", qwythos.gguf_rel_path or "")
 
         # Tier 2 default-first models must use engine defaults and test both llamacpp & ollama
         t2_def = [m for m in models if m.tier == "tier2_default"]
@@ -109,6 +146,26 @@ class TestOfflineSuiteOrchestrator(unittest.TestCase):
         self.assertEqual(env["OLLAMA_NO_CLOUD"], "1")
         self.assertEqual(env["OPENCODE_DISABLE_AUTOCOMPACT"], "1")
         self.assertNotIn("HTTP_PROXY", env)
+
+    def test_external_hdd_root_and_wake_helper(self):
+        models, _ = suite.build_model_catalog()
+        ext_spec = next(m for m in models if m.slug == "hauhaucs-qwen3.8-27b-q5kp-custom")
+        self.assertEqual(
+            suite.resolve_gguf_root(ext_spec, Path("/nvme"), Path("/ext_hdd")),
+            Path("/ext_hdd"),
+        )
+        with self.assertRaises(FileNotFoundError):
+            suite.resolve_gguf_root(ext_spec, Path("/nvme"), None)
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_gguf = Path(td) / "model.gguf"
+            fake_gguf.write_bytes(b"GGUF" + b"\x00" * 1024)
+            ok, msg = suite.wake_external_hdd_file(fake_gguf, lambda _: None, max_wait_s=5, poll_interval_s=0.1)
+            self.assertTrue(ok, msg)
+            missing_ok, _ = suite.wake_external_hdd_file(
+                Path(td) / "missing.gguf", lambda _: None, max_wait_s=0, poll_interval_s=0.05
+            )
+            self.assertFalse(missing_ok)
 
     def test_verify_coding_workspace_and_slugify(self):
         self.assertEqual(

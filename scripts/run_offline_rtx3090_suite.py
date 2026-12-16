@@ -47,8 +47,8 @@ LOCAL_ENV_FILE = REPO_ROOT / ".local-bench-env"
 class ModelSpec:
     slug: str
     display_name: str
-    source_kind: str  # "ollama_existing" | "local_gguf"
-    tier: str = "tier1_standard"  # "tier1_standard" | "tier2_default" | "tier2_custom"
+    source_kind: str  # "ollama_existing" | "local_gguf" | "ext_gguf"
+    tier: str = "tier1_standard"  # "tier1_standard" | "tier2_default" | "tier2_custom" | "tier3_ext_default" | "tier3_ext_custom"
     ollama_tag: str | None = None
     gguf_rel_path: str | None = None
     mmproj_rel_path: str | None = None
@@ -158,6 +158,24 @@ def build_model_catalog() -> tuple[list[ModelSpec], list[IncompatibleModelNote]]
             readme_notes="Tier 1 (5.0 GB): LFM2.5 8B-A1B MoE Q4_K_M; standard Liquid hybrid conv/attention.",
         ),
         ModelSpec(
+            slug="gemma4-uncensored-e2b-q8-mm",
+            display_name="gemma4-uncensored:e2b-q8-mm",
+            source_kind="ollama_existing",
+            tier="tier1_standard",
+            ollama_tag="gemma4-uncensored:e2b-q8-mm",
+            architecture="gemma4",
+            quantization="Q8_0",
+            approx_vram_gb=6.0,
+            supports_vision=True,
+            engines=["llamacpp", "ollama"],
+            temperature=1.0,
+            top_p=0.95,
+            top_k=64,
+            ctx_size=32768,
+            kv_cache_type="f16",
+            readme_notes="Tier 1 (6.0 GB): 4.6B Gemma4 E2B multimodal + thinking at Q8_0; full new suite (text, 30-prompt IF, vision, 3D solar, circuit lab).",
+        ),
+        ModelSpec(
             slug="lfm2-12b-a1b-q4",
             display_name="LFM2-12B-A1B-SpeedDemon (Q4_K_M)",
             source_kind="local_gguf",
@@ -175,6 +193,24 @@ def build_model_catalog() -> tuple[list[ModelSpec], list[IncompatibleModelNote]]
             kv_cache_type="f16",
             ollama_modelfile_directives=["PARAMETER temperature 0.3", "PARAMETER top_k 50"],
             readme_notes="Tier 1 (6.6 GB): LFM2 12B-A1B MoE i1-Q4_K_M; standard Ollama/llama.cpp compatible.",
+        ),
+        ModelSpec(
+            slug="gemma4-uncensored-e4b-q8-mm",
+            display_name="gemma4-uncensored:e4b-q8-mm",
+            source_kind="ollama_existing",
+            tier="tier1_standard",
+            ollama_tag="gemma4-uncensored:e4b-q8-mm",
+            architecture="gemma4",
+            quantization="Q8_0",
+            approx_vram_gb=9.1,
+            supports_vision=True,
+            engines=["llamacpp", "ollama"],
+            temperature=1.0,
+            top_p=0.95,
+            top_k=64,
+            ctx_size=32768,
+            kv_cache_type="f16",
+            readme_notes="Tier 1 (9.1 GB): 7.5B Gemma4 E4B multimodal + thinking at Q8_0; full new suite (text, 30-prompt IF, vision, 3D solar, circuit lab).",
         ),
         ModelSpec(
             slug="qwen3.5-mythos-distilled-9b-q8",
@@ -291,6 +327,25 @@ def build_model_catalog() -> tuple[list[ModelSpec], list[IncompatibleModelNote]]
             ctx_size=16384,
             kv_cache_type="q8_0",
             readme_notes="Tier 1 (19.8 GB): 27.9B + 1.9B CLIP projector; works on Ollama (default llama.cpp b13026 fails fast on unknown arch 'muse-glimmer').",
+        ),
+        ModelSpec(
+            slug="qwen3.8-uncensored-27b-q4-mm-mtp",
+            display_name="qwen3.8-uncensored:27b-q4-mm-mtp",
+            source_kind="ollama_existing",
+            tier="tier1_standard",
+            ollama_tag="qwen3.8-uncensored:27b-q4-mm-mtp",
+            architecture="qwen35",
+            quantization="Q4_K_M",
+            approx_vram_gb=20.3,
+            supports_vision=True,
+            engines=["llamacpp", "ollama"],
+            temperature=0.6,
+            top_p=0.95,
+            top_k=20,
+            ctx_size=16384,
+            kv_cache_type="q8_0",
+            llama_extra_args=["--no-mmproj-offload"],
+            readme_notes="Tier 1 (20.3 GB): 27.3B Qwen3.8 dense Q4_K_M multimodal + embedded MTP; CPU mmproj + q8_0 KV + 16K ctx fits cleanly on single 24 GiB RTX 3090.",
         ),
         # =========================================================================
         # TIER 2A: Subfolder-README Models — DEFAULT llama.cpp / Ollama FIRST, SMALL -> BIG
@@ -615,6 +670,161 @@ def build_model_catalog() -> tuple[list[ModelSpec], list[IncompatibleModelNote]]
             llama_fallback_no_draft=True,
             readme_notes="Tier 2b Custom README (22.5 GB): -ot per_layer_token_embd=CPU --load-mode mmap --lazy-mode on + built-in MTP draft (20B n-gram table stays on CPU/disk).",
         ),
+        # =========================================================================
+        # TIER 3A: External HDD Models (`EXT_GGUF_BASE_DIR`) — DEFAULT FIRST, SMALL -> BIG
+        # (Runs after NVMe Tiers 1 & 2; pre-wakes spinning external HDD before cold load)
+        # =========================================================================
+        ModelSpec(
+            slug="hauhaucs-qwen3.8-27b-iq2m-default",
+            display_name="HauhauCS/Qwen3.8-27B-Aggressive (IQ2_M) [EXT-HDD DEFAULT]",
+            source_kind="ext_gguf",
+            tier="tier3_ext_default",
+            gguf_rel_path="uncensored/HauhauCS_Qwen3.8-27B-Uncensored-HauhauCS-Aggressive-MTP-GGUF/Qwen3.8-27B-Uncensored-HauhauCS-Aggressive-IQ2_M.gguf",
+            mmproj_rel_path="uncensored/HauhauCS_Qwen3.8-27B-Uncensored-HauhauCS-Aggressive-MTP-GGUF/mmproj-Qwen3.8-27B-Uncensored-HauhauCS-Aggressive-BF16.gguf",
+            architecture="qwen35",
+            quantization="IQ2_M",
+            approx_vram_gb=10.3,
+            supports_vision=True,
+            engines=["llamacpp", "ollama"],
+            temperature=0.6,
+            top_p=0.95,
+            ctx_size=32768,
+            kv_cache_type="f16",
+            use_engine_defaults=True,
+            readme_notes="Tier 3a External HDD Default-First (10.3 GB): HauhauCS Qwen3.8-27B Aggressive IQ2_M + BF16 mmproj on stock llama.cpp & Ollama defaults.",
+        ),
+        ModelSpec(
+            slug="qwen3.6-27b-fable-fusion-default",
+            display_name="DavidAU/Qwen3.6-27B-Fable-Fusion-711 (Q4_K_M) [EXT-HDD DEFAULT]",
+            source_kind="ext_gguf",
+            tier="tier3_ext_default",
+            gguf_rel_path="uncensored/Qwen3.6-27B-Fable-Fusion-711-Uncensored-Heretic-NM-DAU-NEO-MAX-MTP-GGUF/Qwen3.6-27B-Fable-Fus-711-UnHeretic-NM-DAU-NEO-MAX-NEO-MTP-Q4_K_M.gguf",
+            mmproj_rel_path="uncensored/Qwen3.6-27B-Fable-Fusion-711-Uncensored-Heretic-NM-DAU-NEO-MAX-MTP-GGUF/mmproj-F16.gguf",
+            architecture="qwen35",
+            quantization="NEO-MTP-Q4_K_M",
+            approx_vram_gb=18.5,
+            supports_vision=True,
+            engines=["llamacpp", "ollama"],
+            temperature=0.6,
+            top_p=0.95,
+            ctx_size=20480,
+            kv_cache_type="q8_0",
+            use_engine_defaults=True,
+            readme_notes="Tier 3a External HDD Default-First (18.5 GB): Qwen3.6-27B Fable-Fusion-711 Heretic NEO-MAX Q4_K_M + F16 mmproj on stock llama.cpp & Ollama defaults.",
+        ),
+        ModelSpec(
+            slug="hauhaucs-qwen3.8-27b-q5kp-default",
+            display_name="HauhauCS/Qwen3.8-27B-Aggressive (Q5_K_P) [EXT-HDD DEFAULT]",
+            source_kind="ext_gguf",
+            tier="tier3_ext_default",
+            gguf_rel_path="uncensored/HauhauCS_Qwen3.8-27B-Uncensored-HauhauCS-Aggressive-MTP-GGUF/Qwen3.8-27B-Uncensored-HauhauCS-Aggressive-Q5_K_P.gguf",
+            mmproj_rel_path="uncensored/HauhauCS_Qwen3.8-27B-Uncensored-HauhauCS-Aggressive-MTP-GGUF/mmproj-Qwen3.8-27B-Uncensored-HauhauCS-Aggressive-BF16.gguf",
+            architecture="qwen35",
+            quantization="Q5_K_P",
+            approx_vram_gb=20.2,
+            supports_vision=True,
+            engines=["llamacpp", "ollama"],
+            temperature=0.6,
+            top_p=0.95,
+            ctx_size=16384,
+            kv_cache_type="q8_0",
+            use_engine_defaults=True,
+            readme_notes="Tier 3a External HDD Default-First (20.2 GB): HauhauCS Qwen3.8-27B Aggressive Q5_K_P + BF16 mmproj on stock llama.cpp & Ollama defaults.",
+        ),
+        # =========================================================================
+        # TIER 3B: External HDD Models (`EXT_GGUF_BASE_DIR`) — CUSTOM README RECIPES, SMALL -> BIG
+        # (Stock embedded MTP + README sampling; FastMTP sidecar requires patched llama.cpp)
+        # =========================================================================
+        ModelSpec(
+            slug="hauhaucs-qwen3.8-27b-iq2m-custom",
+            display_name="HauhauCS/Qwen3.8-27B-Aggressive (IQ2_M) [EXT-HDD CUSTOM]",
+            source_kind="ext_gguf",
+            tier="tier3_ext_custom",
+            gguf_rel_path="uncensored/HauhauCS_Qwen3.8-27B-Uncensored-HauhauCS-Aggressive-MTP-GGUF/Qwen3.8-27B-Uncensored-HauhauCS-Aggressive-IQ2_M.gguf",
+            mmproj_rel_path="uncensored/HauhauCS_Qwen3.8-27B-Uncensored-HauhauCS-Aggressive-MTP-GGUF/mmproj-Qwen3.8-27B-Uncensored-HauhauCS-Aggressive-BF16.gguf",
+            architecture="qwen35",
+            quantization="IQ2_M",
+            approx_vram_gb=10.3,
+            supports_vision=True,
+            engines=["llamacpp", "ollama"],
+            temperature=1.0,
+            top_p=0.95,
+            top_k=20,
+            min_p=0.0,
+            presence_penalty=0.0,
+            repeat_penalty=1.0,
+            ctx_size=32768,
+            kv_cache_type="f16",
+            llama_extra_args=["--spec-type", "draft-mtp", "--spec-draft-n-max", "3", "--spec-draft-p-min", "0"],
+            llama_fallback_no_draft=True,
+            ollama_modelfile_directives=[
+                "PARAMETER temperature 1.0",
+                "PARAMETER top_p 0.95",
+                "PARAMETER top_k 20",
+                "PARAMETER min_p 0.0",
+                "PARAMETER repeat_penalty 1.0",
+            ],
+            readme_notes="Tier 3b External HDD Custom README (10.3 GB): Official Qwen3.8 thinking sampler (T=1.0, top_p=0.95, top_k=20, min_p=0, rep=1.0) + stock embedded MTP (FastMTP-32K requires custom patched llama.cpp).",
+        ),
+        ModelSpec(
+            slug="qwen3.6-27b-fable-fusion-custom",
+            display_name="DavidAU/Qwen3.6-27B-Fable-Fusion-711 (Q4_K_M) [EXT-HDD CUSTOM]",
+            source_kind="ext_gguf",
+            tier="tier3_ext_custom",
+            gguf_rel_path="uncensored/Qwen3.6-27B-Fable-Fusion-711-Uncensored-Heretic-NM-DAU-NEO-MAX-MTP-GGUF/Qwen3.6-27B-Fable-Fus-711-UnHeretic-NM-DAU-NEO-MAX-NEO-MTP-Q4_K_M.gguf",
+            mmproj_rel_path="uncensored/Qwen3.6-27B-Fable-Fusion-711-Uncensored-Heretic-NM-DAU-NEO-MAX-MTP-GGUF/mmproj-F16.gguf",
+            architecture="qwen35",
+            quantization="NEO-MTP-Q4_K_M",
+            approx_vram_gb=18.5,
+            supports_vision=True,
+            engines=["llamacpp", "ollama"],
+            temperature=0.8,
+            top_p=0.95,
+            top_k=20,
+            repeat_penalty=1.0,
+            ctx_size=20480,
+            kv_cache_type="q8_0",
+            llama_extra_args=["--no-mmproj-offload", "--spec-type", "draft-mtp", "--spec-draft-n-max", "2", "-np", "1"],
+            llama_fallback_no_draft=True,
+            ollama_modelfile_directives=[
+                "PARAMETER temperature 0.8",
+                "PARAMETER top_p 0.95",
+                "PARAMETER top_k 20",
+                "PARAMETER repeat_penalty 1.0",
+            ],
+            readme_notes="Tier 3b External HDD Custom README (18.5 GB): README MTP rules (temp<=1.0, rep_pen=1.0 off, Q8_0 embedded MTP n_max=2) + CPU mmproj + q8_0 KV for single RTX 3090.",
+        ),
+        ModelSpec(
+            slug="hauhaucs-qwen3.8-27b-q5kp-custom",
+            display_name="HauhauCS/Qwen3.8-27B-Aggressive (Q5_K_P) [EXT-HDD CUSTOM]",
+            source_kind="ext_gguf",
+            tier="tier3_ext_custom",
+            gguf_rel_path="uncensored/HauhauCS_Qwen3.8-27B-Uncensored-HauhauCS-Aggressive-MTP-GGUF/Qwen3.8-27B-Uncensored-HauhauCS-Aggressive-Q5_K_P.gguf",
+            mmproj_rel_path="uncensored/HauhauCS_Qwen3.8-27B-Uncensored-HauhauCS-Aggressive-MTP-GGUF/mmproj-Qwen3.8-27B-Uncensored-HauhauCS-Aggressive-BF16.gguf",
+            architecture="qwen35",
+            quantization="Q5_K_P",
+            approx_vram_gb=20.2,
+            supports_vision=True,
+            engines=["llamacpp", "ollama"],
+            temperature=1.0,
+            top_p=0.95,
+            top_k=20,
+            min_p=0.0,
+            presence_penalty=0.0,
+            repeat_penalty=1.0,
+            ctx_size=16384,
+            kv_cache_type="q8_0",
+            llama_extra_args=["--no-mmproj-offload", "--spec-type", "draft-mtp", "--spec-draft-n-max", "3", "--spec-draft-p-min", "0", "-np", "1"],
+            llama_fallback_no_draft=True,
+            ollama_modelfile_directives=[
+                "PARAMETER temperature 1.0",
+                "PARAMETER top_p 0.95",
+                "PARAMETER top_k 20",
+                "PARAMETER min_p 0.0",
+                "PARAMETER repeat_penalty 1.0",
+            ],
+            readme_notes="Tier 3b External HDD Custom README (20.2 GB): Official Qwen3.8 thinking sampler + embedded MTP + CPU mmproj + q8_0 KV + 16K ctx for single 24 GiB RTX 3090.",
+        ),
     ]
 
     incompatible: list[IncompatibleModelNote] = [
@@ -665,6 +875,7 @@ def load_local_env() -> dict[str, str]:
             env_vals[k] = v
     for k in (
         "GGUF_BASE_DIR",
+        "EXT_GGUF_BASE_DIR",
         "VISION_IMAGE_DIR",
         "BENCH_OUTPUT_DIR",
         "GPU_MATCH_NAME",
@@ -865,7 +1076,7 @@ def build_recipe_toml(
                 if skip_next:
                     skip_next = False
                     continue
-                if a in ("--spec-type", "--spec-draft-n-max", "-ngld"):
+                if a in ("--spec-type", "--spec-draft-n-max", "--spec-draft-p-min", "-ngld"):
                     skip_next = True
                     continue
                 filtered.append(a)
@@ -936,9 +1147,60 @@ def build_recipe_toml(
         recipe_meta["ollama_num_ctx"] = effective_ctx
         recipe_meta["ollama_kv"] = spec.kv_cache_type
         recipe_meta["ollama_directives"] = spec.ollama_modelfile_directives
-        recipe_meta["ephemeral_import"] = spec.source_kind == "local_gguf"
+        recipe_meta["ephemeral_import"] = spec.source_kind in ("local_gguf", "ext_gguf")
 
     return "\n".join(lines) + "\n", recipe_meta
+
+
+def resolve_gguf_root(spec: ModelSpec, gguf_base: Path, ext_gguf_base: Path | None) -> Path:
+    """Return the configured base directory for either internal NVMe (`local_gguf`) or external HDD (`ext_gguf`)."""
+    if spec.source_kind == "ext_gguf":
+        if ext_gguf_base is None:
+            raise FileNotFoundError("EXT_GGUF_BASE_DIR is not configured in .local-bench-env or environment")
+        return ext_gguf_base
+    return gguf_base
+
+
+def wake_external_hdd_file(
+    file_path: Path,
+    log_fn,
+    max_wait_s: int = 240,
+    poll_interval_s: float = 3.0,
+) -> tuple[bool, str]:
+    """
+    Gently wake a spun-down external HDD (Tier 3) and confirm sequential readability
+    before launching llama-server or importing into Ollama so cold disk spin-up does not
+    cause spurious load failures.
+    """
+    t0 = time.time()
+    attempt = 0
+    last_err = "file not found"
+    while True:
+        attempt += 1
+        try:
+            if file_path.is_file():
+                with open(file_path, "rb") as f:
+                    header = f.read(4 * 1024 * 1024)
+                if len(header) >= 4 and header[:4] == b"GGUF":
+                    elapsed = time.time() - t0
+                    if elapsed >= 2.0 or attempt > 1:
+                        log_fn(
+                            f"External HDD ready for {file_path.name} after {elapsed:.1f}s "
+                            f"(attempts={attempt}, read {len(header)/1024**2:.1f} MiB)"
+                        )
+                    return True, f"ready in {elapsed:.1f}s"
+                last_err = f"unexpected GGUF header ({header[:4]!r})"
+            else:
+                last_err = f"waiting for external HDD mount/file: {file_path.name}"
+        except OSError as e:
+            last_err = f"I/O wait while spinning up external HDD: {e}"
+
+        elapsed = time.time() - t0
+        if elapsed >= max_wait_s:
+            return False, f"timed out after {elapsed:.1f}s ({last_err})"
+        if attempt == 1 or attempt % 5 == 0:
+            log_fn(f"Waiting for external HDD spin-up ({elapsed:.0f}s/{max_wait_s}s): {last_err}")
+        time.sleep(poll_interval_s)
 
 
 def create_ephemeral_ollama_store(
@@ -1014,13 +1276,14 @@ def create_ephemeral_ollama_store(
             raise RuntimeError("Temporary ollama serve failed to start for GGUF import")
 
         t0 = time.time()
+        import_timeout = 900 if spec.source_kind == "ext_gguf" else 600
         log_fn(f"Importing {spec.slug} ({needed/1024**3:.2f} GiB) into ephemeral Ollama store -> {tag}")
         cr = subprocess.run(
             ["ollama", "create", tag, "-f", str(modelfile)],
             env=srv_env,
             capture_output=True,
             text=True,
-            timeout=600,
+            timeout=import_timeout,
         )
         if cr.returncode != 0:
             err = (cr.stderr + "\n" + cr.stdout).strip()
@@ -1177,7 +1440,7 @@ def write_reproducibility_docs(
         f"- **`node`**: `{env_versions['node_version']}`",
         f"- **Suites**: `{', '.join(selected_suites)}`",
         f"- **Harnesses**: `direct` (Text, Instruction Following 20 EN + 10 VI, Vision), `opencode` + `zed-acp` (Solar 3D & Circuit Lab, timeout `{args.project_timeout}s`)",
-        f"- **Execution Order Policy**: Tier 1 standard compatible models (small -> big), then Tier 2a subfolder-README models using DEFAULT `llama.cpp`/`ollama` settings (small -> big), then Tier 2b custom README recipes (small -> big). Never runs Strata or any script that downloads external checkpoints.",
+        f"- **Execution Order Policy**: Tier 1 standard compatible models (small -> big), then Tier 2a subfolder-README models using DEFAULT `llama.cpp`/`ollama` settings (small -> big), then Tier 2b custom README recipes (small -> big), then Tier 3a/3b external-HDD models (`EXT_GGUF_BASE_DIR`, default-first then custom, small -> big, with HDD spin-up warmup). Never runs Strata or any script that downloads external checkpoints.",
         f"- **Offline Hardening**: `OPENCODE_DISABLE_AUTOUPDATE=1`, `OPENCODE_DISABLE_MODELS_FETCH=1`, `OPENCODE_DISABLE_LSP_DOWNLOAD=1`, `OPENCODE_DISABLE_DEFAULT_PLUGINS=1`, `HF_HUB_OFFLINE=1`",
         "",
         "## 1. Benchmark Model Catalog & Execution Order",
@@ -1466,6 +1729,7 @@ def main() -> int:
         args.gpu_match = local_env.get("GPU_MATCH_NAME", "RTX 3090")
 
     gguf_base_str = local_env.get("GGUF_BASE_DIR", "")
+    ext_gguf_base_str = local_env.get("EXT_GGUF_BASE_DIR", "")
     vision_dir_str = local_env.get("VISION_IMAGE_DIR", "")
     out_root = Path(local_env.get("BENCH_OUTPUT_DIR", str(REPO_ROOT / "benchmark-outputs"))).resolve()
     run_dir = out_root / "runs" / args.run_id
@@ -1602,6 +1866,7 @@ def main() -> int:
     signal.signal(signal.SIGINT, handle_sig)
 
     gguf_base = Path(gguf_base_str) if gguf_base_str else Path(".")
+    ext_gguf_base = Path(ext_gguf_base_str) if ext_gguf_base_str else None
 
     def should_skip_job(job_key: str) -> bool:
         entry = progress["jobs"].get(job_key)
@@ -1652,10 +1917,53 @@ def main() -> int:
                 render_master_report(run_dir, args.run_id, progress, models, incompatible)
                 return 42
 
-            # Verify local GGUF exists if needed
-            if spec.source_kind == "local_gguf":
+            # Verify local/external GGUF exists (and pre-wake spinning external HDD for Tier 3!)
+            model_gguf_root = gguf_base
+            if spec.source_kind in ("local_gguf", "ext_gguf"):
                 assert spec.gguf_rel_path is not None
-                if not (gguf_base / spec.gguf_rel_path).is_file():
+                try:
+                    model_gguf_root = resolve_gguf_root(spec, gguf_base, ext_gguf_base)
+                except FileNotFoundError as root_err:
+                    msg = str(root_err)
+                    log(f"FAIL {spec.slug} [{eng}]: {msg}")
+                    for sk in pending_suites:
+                        jkey = f"{spec.slug}|{eng}|{sk}"
+                        entry = {
+                            "job_key": jkey,
+                            "model_slug": spec.slug,
+                            "engine": eng,
+                            "suite": sk,
+                            "status": "failed",
+                            "error": msg,
+                            "finished_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                        }
+                        progress["jobs"][jkey] = entry
+                        save_progress(run_dir, progress, entry)
+                    render_master_report(run_dir, args.run_id, progress, models, incompatible)
+                    continue
+
+                target_gguf_path = model_gguf_root / spec.gguf_rel_path
+                if spec.source_kind == "ext_gguf":
+                    hdd_ok, hdd_msg = wake_external_hdd_file(target_gguf_path, log, max_wait_s=240)
+                    if not hdd_ok:
+                        msg = f"External HDD GGUF unavailable: {spec.gguf_rel_path} ({hdd_msg})"
+                        log(f"FAIL {spec.slug} [{eng}]: {msg}")
+                        for sk in pending_suites:
+                            jkey = f"{spec.slug}|{eng}|{sk}"
+                            entry = {
+                                "job_key": jkey,
+                                "model_slug": spec.slug,
+                                "engine": eng,
+                                "suite": sk,
+                                "status": "failed",
+                                "error": msg,
+                                "finished_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                            }
+                            progress["jobs"][jkey] = entry
+                            save_progress(run_dir, progress, entry)
+                        render_master_report(run_dir, args.run_id, progress, models, incompatible)
+                        continue
+                elif not target_gguf_path.is_file():
                     msg = f"Local GGUF missing: {spec.gguf_rel_path}"
                     log(f"FAIL {spec.slug} [{eng}]: {msg}")
                     for sk in pending_suites:
@@ -1678,10 +1986,10 @@ def main() -> int:
             ephemeral_store: Path | None = None
             ollama_tag_override: str | None = None
             try:
-                if eng == "ollama" and spec.source_kind == "local_gguf":
+                if eng == "ollama" and spec.source_kind in ("local_gguf", "ext_gguf"):
                     try:
                         ephemeral_store, ollama_tag_override = create_ephemeral_ollama_store(
-                            spec, gguf_base, tmp_ollama_root, env, log
+                            spec, model_gguf_root, tmp_ollama_root, env, log
                         )
                     except Exception as imp_err:
                         log(f"FAIL ephemeral Ollama import for {spec.slug}: {imp_err}")
@@ -1706,7 +2014,7 @@ def main() -> int:
                     spec,
                     eng,
                     live_gpu,
-                    gguf_base,
+                    model_gguf_root,
                     ollama_tag_override=ollama_tag_override,
                     ollama_models_dir=ephemeral_store,
                     use_fallback_no_draft=False,
@@ -1807,7 +2115,7 @@ def main() -> int:
                         log(f"WARN {jkey}: llama-server failed with draft/MTP; retrying without draft model...")
                         use_fallback = True
                         fb_toml, fb_meta = build_recipe_toml(
-                            spec, eng, live_gpu, gguf_base, use_fallback_no_draft=True
+                            spec, eng, live_gpu, model_gguf_root, use_fallback_no_draft=True
                         )
                         recipe_path.write_text(fb_toml, encoding="utf-8")
                         cmd_retry = list(cmd)
