@@ -91,10 +91,10 @@ impl LlamaCppSession {
             Arc::new(Mutex::new(VecDeque::new()))
         };
 
-        // Poll /health until HTTP 200 (or process crash / 240s timeout for large cold-disk models)
+        // Poll /health until HTTP 200 (or process crash / 480s timeout for large cold/external-HDD models)
         let client = shared_loopback_client()?;
         let health_url = format!("{}/health", base_url);
-        let deadline = Instant::now() + Duration::from_secs(240);
+        let deadline = Instant::now() + Duration::from_secs(480);
 
         loop {
             if let Some(status) = child.try_wait()? {
