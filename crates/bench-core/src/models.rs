@@ -1679,6 +1679,55 @@ mod tests {
         } else {
             panic!("Expected Ollama recipe");
         }
+
+        // Additional GPU config & ModelTarget::with_gpu_config coverage
+        let mut bare_single = GpuRunConfig::parse_spec("7;fa=off;parallel=2;env:FOO=bar", &[]).unwrap();
+        assert_eq!(bare_single.profile_name, "gpu7");
+        assert_eq!(bare_single.cuda_visible_devices_value().as_deref(), Some("7"));
+        assert_eq!(bare_single.extra_env.get("FOO").map(String::as_str), Some("bar"));
+        bare_single.resolve_uuids(&gpus); // index 7 not in gpus -> no-op
+        assert!(bare_single.gpu_uuids.is_empty());
+
+        let bare_multi = GpuRunConfig::parse_spec("0,1;name=m;split=row;ts=1,2", &[]).unwrap();
+        assert_eq!(bare_multi.mode, GpuSelectionMode::Multi);
+        let mut empty_mg = GpuRunConfig { main_gpu: Some(2), ..Default::default() };
+        assert_eq!(empty_mg.local_main_gpu(), Some(2));
+        empty_mg.mode = GpuSelectionMode::Single;
+        assert_eq!(empty_mg.cuda_visible_devices_value(), None);
+        assert!(GpuRunConfig { extra_env: BTreeMap::from([("A".into(), "1".into())]), ..Default::default() }.requires_isolated_env());
+
+        // Error branches
+        for bad in ["", "   ", "0;noequals", "0;main=abc", "0;overhead=xyz", "0;parallel=nah", "0;bogus=1"] {
+            assert!(GpuRunConfig::parse_spec(bad, &gpus).is_err(), "expected err for {}", bad);
+        }
+
+        // LlamaCpp, vLLM, MLX with_gpu_config
+        let cpu = GpuRunConfig::cpu_only();
+        let ol_cpu = ModelTarget::ollama("m", "default").with_gpu_config(cpu.clone());
+        assert_eq!(ol_cpu.config_name, "cpu-only");
+        let lc_cpu = ModelTarget::llamacpp("m", "default", LlamaCppRecipe::default()).with_gpu_config(cpu);
+        if let EngineRecipe::LlamaCpp(r) = &lc_cpu.recipe {
+            assert_eq!(r.n_gpu_layers, 0);
+        }
+        let lc_multi = ModelTarget::llamacpp("m", "c", LlamaCppRecipe::default()).with_gpu_config(bare_multi.clone());
+        if let EngineRecipe::LlamaCpp(r) = &lc_multi.recipe {
+            assert_eq!(r.split_mode.as_deref(), Some("row"));
+            assert_eq!(r.tensor_split.as_deref(), Some("1,2"));
+        }
+        let mut vllm = ModelTarget::ollama("m", "c");
+        vllm.recipe = EngineRecipe::Vllm(VllmRecipe::default());
+        let vllm_m = vllm.clone().with_gpu_config(bare_multi);
+        if let EngineRecipe::Vllm(r) = &vllm_m.recipe {
+            assert_eq!(r.tensor_parallel_size, 2);
+        }
+        let vllm_s = vllm.with_gpu_config(bare_single.clone());
+        if let EngineRecipe::Vllm(r) = &vllm_s.recipe {
+            assert_eq!(r.tensor_parallel_size, 1);
+        }
+        let mut mlx = ModelTarget::ollama("m", "c");
+        mlx.recipe = EngineRecipe::Mlx(MlxRecipe::default());
+        let mlx2 = mlx.with_gpu_config(bare_single);
+        assert!(mlx2.effective_gpu_config().is_some());
     }
 }
 

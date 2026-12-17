@@ -385,5 +385,71 @@ for line in sys.stdin:
         client.close().await;
         let _ = std::fs::remove_file(&script);
     }
+
+    #[tokio::test]
+    async fn test_mcp_client_edge_cases_and_eof_with_stderr() {
+        let script = std::env::temp_dir().join(format!("mock_mcp_edge_{}.py", std::process::id()));
+        std::fs::write(
+            &script,
+            r#"#!/usr/bin/env python3
+import sys, json
+sys.stderr.write("boot-log-line\n")
+sys.stderr.flush()
+for line in sys.stdin:
+    msg = json.loads(line)
+    if "id" not in msg:
+        continue
+    m = msg["method"]
+    i = msg["id"]
+    if m == "initialize":
+        print("non-json banner noise", flush=True)
+        print("", flush=True)
+        print(json.dumps({"jsonrpc":"2.0","method":"notifications/progress"}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":i,"result":{"protocolVersion":"2024-11-05","capabilities":{}}}), flush=True)
+    elif m == "tools/list":
+        print(json.dumps({"jsonrpc":"2.0","id":i,"result":{"tools":[{"name":"","description":"skip"},{"name":"img"},{"name":"raw"}]}}), flush=True)
+    elif m == "tools/call":
+        n = msg["params"]["name"]
+        if n == "img":
+            print(json.dumps({"jsonrpc":"2.0","id":i,"result":{"content":[{"type":"image","data":"abc"}]}}), flush=True)
+        elif n == "raw":
+            print(json.dumps({"jsonrpc":"2.0","id":i,"result":{"value":7}}), flush=True)
+        elif n == "die":
+            sys.stderr.write("fatal-crash-reason\n")
+            sys.stderr.flush()
+            sys.exit(1)
+"#,
+        )
+        .unwrap();
+        let cfg = McpServerConfig {
+            name: "mock-edge".into(),
+            command: "python3".into(),
+            args: vec![script.to_string_lossy().to_string()],
+            env: BTreeMap::new(),
+            enabled: true,
+        };
+        let mut client = McpClient::connect(&cfg).await.unwrap();
+        let tools = client.list_tools().await.unwrap();
+        assert_eq!(tools.len(), 2); // empty name skipped
+        let img = client.call_tool("img", json!({})).await.unwrap();
+        assert!(img.contains("image"));
+        let raw = client.call_tool("raw", json!({})).await.unwrap();
+        assert!(raw.contains("7"));
+        let err = client.call_tool("die", json!({})).await.unwrap_err();
+        assert!(err.to_string().contains("closed stdout"));
+        let _ = client.stderr_tail();
+        client.close().await;
+
+        // Spawn missing binary
+        let bad = McpServerConfig {
+            name: "missing".into(),
+            command: "/nonexistent/mcp-bin-xyz".into(),
+            args: vec![],
+            env: BTreeMap::new(),
+            enabled: true,
+        };
+        assert!(McpClient::connect(&bad).await.is_err());
+        let _ = std::fs::remove_file(&script);
+    }
 }
 

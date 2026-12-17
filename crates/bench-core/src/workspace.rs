@@ -655,6 +655,9 @@ mod tests {
         .unwrap();
         let f_rel = f_out.strip_prefix(&tmp).unwrap().to_string_lossy().replace('\\', "/");
         assert!(f_rel.contains("__opencode/01_solar-system-3d"));
+        assert_eq!(resolve_dashboard_data_dir(Some(&tmp)), tmp);
+        assert_eq!(slugify("   !!!   ", 16), "");
+        assert!(!resolve_dashboard_data_dir(None).as_os_str().is_empty());
         let _ = fs::remove_dir_all(&tmp);
     }
 }

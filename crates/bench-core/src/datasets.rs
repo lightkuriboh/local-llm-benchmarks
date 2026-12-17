@@ -768,4 +768,113 @@ mod tests {
         assert_eq!(s.prompts[0].max_tokens_override, Some(8192));
         assert!(s.system_prompt_template.contains("{{workspace_dir}}"));
     }
+
+    #[test]
+    fn test_datasets_json_variants_tsv_duplicates_and_errors() {
+        let dir = tmp_dir("variants");
+
+        assert_eq!(slugify_id("   !!!   ", "fb"), "fb");
+        assert_eq!(starter_agentic_prompt("x", "  ").title, "New Agentic Coding Task");
+        assert_eq!(starter_agentic_suite("x", "  ").name, "New Agentic Suite");
+        assert_eq!(starter_prompt_suite("x", "  ").name, "New Task Suite");
+
+        // TOML with empty id/name/system_prompt_template + name override
+        let t_path = dir.join("minimal.toml");
+        fs::write(
+            &t_path,
+            "id = \"\"\nname = \"\"\n[[prompts]]\nid = \"\"\ntitle = \"\"\nprompt = \"hi\"\n[[prompts]]\nid = \"item_001\"\ntitle = \"dup\"\nprompt = \"hi2\"\n",
+        )
+        .unwrap();
+        let st = import_dataset_file(&t_path, Some("Overridden")).unwrap();
+        assert_eq!(st.id, "overridden");
+        assert!(!st.system_prompt_template.is_empty());
+        assert_eq!(st.prompts[0].id, "item_001");
+        assert_eq!(st.prompts[1].id, "item_001_2");
+
+        // Full PromptSuite JSON with empty id/name/sys
+        let ps_json = dir.join("suite.json");
+        fs::write(
+            &ps_json,
+            r#"{"id":"","name":"","prompts":[{"id":"a","title":"A","prompt":"hello"}]}"#,
+        )
+        .unwrap();
+        let sp = import_dataset_file(&ps_json, Some("Suite JSON")).unwrap();
+        assert_eq!(sp.id, "suite-json");
+        assert!(!sp.system_prompt_template.is_empty());
+
+        // Wrapped JSON object with `items` alias (not matching PromptSuite directly due to missing id/name)
+        let wrap_json = dir.join("wrap.json");
+        fs::write(
+            &wrap_json,
+            r#"{"name":"Wrapped","items":[{"id":7,"question":"Q?","tags":"t1,t2","images":"a.png;b.png","max_tokens":"128","stars":"4","agentic":"yes"}]}"#,
+        )
+        .unwrap();
+        let sw = import_dataset_file(&wrap_json, None).unwrap();
+        assert_eq!(sw.name, "Wrapped");
+        assert_eq!(sw.prompts[0].id, "item_007");
+        assert_eq!(sw.prompts[0].tags, vec!["t1", "t2"]);
+        assert_eq!(sw.prompts[0].images.len(), 2);
+        assert_eq!(sw.prompts[0].max_tokens_override, Some(128));
+        assert!(sw.prompts[0].is_agentic);
+
+        // Single prompt JSON object fallback
+        let single_json = dir.join("single.json");
+        fs::write(
+            &single_json,
+            r#"{"input":"Single prompt","images":["x.jpg"],"tags":["solo"]}"#,
+        )
+        .unwrap();
+        let ss = import_dataset_file(&single_json, None).unwrap();
+        assert_eq!(ss.prompts.len(), 1);
+        assert_eq!(ss.prompts[0].images.len(), 1);
+
+        // TSV with blank row + images + max_tokens
+        let tsv_path = dir.join("items.tsv");
+        fs::write(
+            &tsv_path,
+            "prompt\timages\tmax_tokens\tsystem\tseed\n\t\t\t\t\nHello TSV\ta.png\t64\tSYS\t/tmp/seed\n",
+        )
+        .unwrap();
+        let stsv = import_dataset_file(&tsv_path, None).unwrap();
+        assert_eq!(stsv.prompts.len(), 1);
+        assert!(stsv.prompts[0].is_agentic);
+        assert_eq!(stsv.prompts[0].max_tokens_override, Some(64));
+
+        // JSONL with blank line & invalid JSON
+        let bad_jsonl = dir.join("bad.jsonl");
+        fs::write(&bad_jsonl, "\n{bad\n").unwrap();
+        assert!(import_dataset_file(&bad_jsonl, None).is_err());
+
+        // Unsupported JSON root & empty object & unsupported ext & 0 prompts & missing prompt field
+        let prim = dir.join("prim.json");
+        fs::write(&prim, "42").unwrap();
+        assert!(import_dataset_file(&prim, None).is_err());
+        let empty_obj = dir.join("empty.json");
+        fs::write(&empty_obj, r#"{"id":"x","name":"y"}"#).unwrap();
+        assert!(import_dataset_file(&empty_obj, None).is_err());
+        let no_prompt = dir.join("noprompt.json");
+        fs::write(&no_prompt, r#"[{"id":"1"}]"#).unwrap();
+        assert!(import_dataset_file(&no_prompt, None).is_err());
+        let empty_arr = dir.join("empty_arr.json");
+        fs::write(&empty_arr, "[]").unwrap();
+        assert!(import_dataset_file(&empty_arr, None).is_err());
+        let bad_ext = dir.join("foo.xml");
+        fs::write(&bad_ext, "<x/>").unwrap();
+        assert!(import_dataset_file(&bad_ext, None).is_err());
+
+        // Merge single & triple duplicate + skill dedup + empty combined_name
+        let mut a = starter_prompt_suite("s", "S");
+        a.skill_files.push(PathBuf::from("sk.md"));
+        let mut b = a.clone();
+        b.prompts.push(a.prompts[0].clone());
+        let single_m = merge_prompt_suites(&[a.clone()], "id", "Name");
+        assert_eq!(single_m.prompts.len(), 1);
+        let multi_m = merge_prompt_suites(&[a, b], "m", "  ");
+        assert_eq!(multi_m.name, "Combined (2 suites)");
+        assert_eq!(multi_m.skill_files.len(), 1);
+        assert_eq!(multi_m.prompts.len(), 3);
+        assert!(multi_m.prompts[2].id.ends_with("_2"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

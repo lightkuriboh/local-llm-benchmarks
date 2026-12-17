@@ -3294,6 +3294,200 @@ mod tests {
         assert!(deleted.is_none());
         assert_eq!(store.list_result_annotations("r1", None).unwrap().len(), 1);
 
+        // ResultAnnotation::is_empty and resolve_result_dir
+        assert!(ResultAnnotation::default().is_empty());
+        assert!(!saved.is_empty());
+        let real_trial = dir.join("runs/r1/models/m/p1");
+        fs::create_dir_all(&real_trial).unwrap();
+        assert_eq!(resolve_result_dir("r1", &dir.join("runs/r1"), "run"), dir.join("runs/r1"));
+        assert_eq!(
+            resolve_result_dir("r1", &dir.join("runs/r1"), "./other/runs/r1/models/m/p1"),
+            real_trial
+        );
+        let fallback_dir = dir.join("elsewhere");
+        fs::create_dir_all(&fallback_dir).unwrap();
+        assert_eq!(
+            resolve_result_dir("r1", &dir.join("runs/r1"), &fallback_dir.to_string_lossy()),
+            fallback_dir
+        );
+        let missing = resolve_result_dir("r1", &dir.join("runs/r1"), "models/nope");
+        assert_eq!(missing, dir.join("runs/r1/models/nope"));
+
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_snapshot_synthesis_model_paths_and_run_config_helpers() {
+        use crate::models::{EngineKind, MlxRecipe, TelemetrySummary, TrialMetrics, TrialResult, TrialStatus, VllmRecipe};
+        let root = temp_dir("synth");
+        let store = BenchmarkStore::open(root.join("benchmarks.db")).unwrap();
+        let run_dir = root.join("runs/synth-run");
+        fs::create_dir_all(run_dir.join("configs")).unwrap();
+        fs::write(run_dir.join("configs/m-local__llamacpp.toml"), "ctx = 8192\n").unwrap();
+
+        let run = BenchmarkRun {
+            id: "synth-run".into(),
+            name: "Synth".into(),
+            suite_name: "Custom Suite".into(),
+            created_at: Utc::now(),
+            finished_at: Some(Utc::now()),
+            status: "completed".into(),
+            system_prompt_hash: "h".into(),
+            output_root_dir: run_dir.clone(),
+            environment: HardwareEnvironment {
+                os_name: "Linux".into(),
+                os_version: "1".into(),
+                kernel_version: "6".into(),
+                arch: "x86_64".into(),
+                cpu_brand: "CPU".into(),
+                cpu_cores_logical: 8,
+                ram_total_mib: 32768.0,
+                gpus: vec![],
+                telemetry_backend: "mock".into(),
+            },
+            notes: "n".into(),
+        };
+        store.insert_run(&run).unwrap();
+
+        let lc_recipe = EngineRecipe::LlamaCpp(LlamaCppRecipe {
+            model_source: "/models/m-local.gguf".into(),
+            mmproj_path: Some("/models/mm.gguf".into()),
+            spec_draft_model: Some("/models/draft.gguf".into()),
+            ctx_size: 8192,
+            cache_type_k: Some("q8_0".into()),
+            cache_type_v: Some("f16".into()),
+            ..Default::default()
+        });
+        let ol_recipe = EngineRecipe::Ollama(OllamaRecipe {
+            num_ctx: Some(4096),
+            spawn_isolated_server: true,
+            ..Default::default()
+        });
+        let gpu_cfg = GpuRunConfig {
+            profile_name: "rtx3090".into(),
+            mode: GpuSelectionMode::Single,
+            gpu_indices: vec![1],
+            kv_cache_type: Some("q8_0".into()),
+            ..Default::default()
+        };
+
+        let make_trial = |id: &str, engine: EngineKind, model: &str, harness: &str, status: TrialStatus, err: Option<&str>, recipe: &EngineRecipe, files: Vec<&str>| {
+            let out_d = run_dir.join(format!("models/{}/{}/rtx3090/{}/p1", model, engine.as_str(), harness));
+            let ws_d = out_d.join("workspace");
+            TrialResult {
+                id: id.into(),
+                run_id: "synth-run".into(),
+                engine,
+                model_id: model.into(),
+                config_name: "rtx3090".into(),
+                harness_name: harness.into(),
+                prompt_id: "p1".into(),
+                prompt_title: "P1".into(),
+                iteration: 1,
+                is_warmup: false,
+                status,
+                error_message: err.map(str::to_string),
+                started_at: Utc::now(),
+                finished_at: Utc::now(),
+                metrics: TrialMetrics {
+                    decode_tps: 50.0,
+                    prefill_tps: 1000.0,
+                    completion_tokens: 100,
+                    prompt_tokens: 50,
+                    decode_duration_ms: 2000.0,
+                    prefill_duration_ms: 50.0,
+                    e2e_duration_ms: 2100.0,
+                    ttft_ms: 50.0,
+                    ..Default::default()
+                },
+                telemetry: TelemetrySummary::default(),
+                output_dir: out_d,
+                workspace_dir: ws_d,
+                files_created: files.into_iter().map(str::to_string).collect(),
+                output_bytes_written: 120,
+                response_preview: "ok".into(),
+                recipe_json: serde_json::to_string(recipe).unwrap(),
+                gpu_config: Some(gpu_cfg.clone()),
+            }
+        };
+
+        // Succeeded direct llamacpp
+        store.insert_trial(&make_trial("t1", EngineKind::LlamaCpp, "m-local", "direct", TrialStatus::Succeeded, None, &lc_recipe, vec![]), &[]).unwrap();
+        // Partial coding opencode (1 ok + 1 failed)
+        store.insert_trial(&make_trial("t2", EngineKind::LlamaCpp, "m-local", "opencode", TrialStatus::Succeeded, None, &lc_recipe, vec!["index.html"]), &[]).unwrap();
+        store.insert_trial(&make_trial("t3", EngineKind::LlamaCpp, "m-local", "opencode", TrialStatus::Failed, Some("boom"), &lc_recipe, vec![]), &[]).unwrap();
+        // Failed ollama
+        store.insert_trial(&make_trial("t4", EngineKind::Ollama, "ol:latest", "direct", TrialStatus::Failed, Some("err"), &ol_recipe, vec![]), &[]).unwrap();
+
+        let snap = store.load_dashboard_snapshot(&root, "synth-run", 50).unwrap();
+        assert_eq!(snap.jobs.len(), 3);
+        assert!(snap.jobs.iter().any(|j| j.status == "succeeded"));
+        assert!(snap.jobs.iter().any(|j| j.status == "partial" && j.error_message == "boom"));
+        assert!(snap.jobs.iter().any(|j| j.status == "failed"));
+        assert_eq!(snap.coding.len(), 2);
+        assert!(snap.coding.iter().any(|c| c.has_html));
+        assert!(snap.model_paths.contains_key("m-local"));
+        assert!(snap.model_paths.contains_key("ol:latest"));
+        assert_eq!(snap.model_path_display("missing"), "-");
+        assert!(!snap.engines_for_model("m-local").is_empty());
+        assert!(snap.annotation("run").is_none());
+
+        // Standalone resolve_run_model_paths with empty catalog and empty jobs
+        let standalone = store.resolve_run_model_paths(&root, "synth-run", &[], &[]).unwrap();
+        assert_eq!(standalone.len(), 2);
+
+        // ModelRunConfig helper coverage across all 4 engines + None
+        let cfg_lc = snap.run_config("m-local", "llamacpp").unwrap();
+        assert_eq!(cfg_lc.kv_cache_label(), "q8_0/f16");
+        assert!(cfg_lc.short_summary().contains("spec"));
+        assert!(cfg_lc.render_reproduce_command(None, snap.model_path_info("m-local")).contains("llama-server"));
+        assert!(cfg_lc.pretty_recipe_json().contains("llama_cpp"));
+        assert!(cfg_lc.pretty_gpu_config_json().contains("rtx3090"));
+        assert!(cfg_lc.config_toml_rel.is_some());
+
+        let cfg_ol = snap.run_config("ol:latest", "ollama").unwrap();
+        assert_eq!(cfg_ol.ctx_size(), Some(4096));
+        assert!(cfg_ol.short_summary().contains("isolated"));
+        assert!(cfg_ol.render_reproduce_command(None, snap.model_path_info("ol:latest")).contains("ollama run"));
+
+        let cfg_vllm = ModelRunConfig {
+            recipe: Some(EngineRecipe::Vllm(VllmRecipe { model: "org/m".into(), max_model_len: Some(2048), ..Default::default() })),
+            gpu_config: Some(GpuRunConfig::cpu_only()),
+            ..Default::default()
+        };
+        assert_eq!(cfg_vllm.ctx_size(), Some(2048));
+        assert!(cfg_vllm.short_summary().contains("CPU"));
+        assert!(cfg_vllm.render_reproduce_command(None, None).contains("vllm serve"));
+
+        let cfg_mlx = ModelRunConfig {
+            recipe: Some(EngineRecipe::Mlx(MlxRecipe { model: "mlx/m".into(), ..Default::default() })),
+            gpu_config: Some(GpuRunConfig::auto()),
+            ..Default::default()
+        };
+        assert_eq!(cfg_mlx.ctx_size(), None);
+        assert!(cfg_mlx.short_summary().contains("GPU=auto"));
+        assert!(cfg_mlx.render_reproduce_command(None, None).contains("mlx_lm.server"));
+
+        let cfg_none = ModelRunConfig::default();
+        assert_eq!(cfg_none.short_summary(), "-");
+        assert_eq!(cfg_none.pretty_recipe_json(), "{}");
+        assert!(cfg_none.render_reproduce_command(None, None).contains("no recorded"));
+
+        // IncompatibleModelRecord deserialize_string_or_vec variants
+        let inc_arr: IncompatibleModelRecord = serde_json::from_str(r#"{"detected_files":["a", 1]}"#).unwrap();
+        assert_eq!(inc_arr.detected_files, "a, 1");
+        let inc_num: IncompatibleModelRecord = serde_json::from_str(r#"{"detected_files":42}"#).unwrap();
+        assert_eq!(inc_num.detected_files, "42");
+        let inc_null: IncompatibleModelRecord = serde_json::from_str(r#"{"detected_files":null}"#).unwrap();
+        assert_eq!(inc_null.detected_files, "");
+
+        let cm_def = CatalogModelInfo { use_engine_defaults: true, ..Default::default() };
+        assert_eq!(cm_def.sampling_summary(), "engine defaults");
+        assert_eq!(cm_def.mode_label(), "engine defaults");
+        let cm_cust = CatalogModelInfo { use_engine_defaults: false, repeat_penalty: Some(1.1), presence_penalty: Some(0.2), ..Default::default() };
+        assert_eq!(cm_cust.mode_label(), "custom README");
+        assert!(cm_cust.sampling_summary().contains("rep=1.1"));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

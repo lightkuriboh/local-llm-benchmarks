@@ -3,7 +3,7 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Instant;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex;
 use tokio::task::JoinSet;
 
@@ -28,10 +28,21 @@ pub trait McpBenchmarkBackend: Send + Sync {
 /// Dispatches requests concurrently so lightweight RPCs (`ping`, `get_hardware_status`,
 /// `list_runs`) remain responsive while long-running `run_benchmark` calls execute.
 pub async fn run_stdio_mcp_server(backend: Arc<dyn McpBenchmarkBackend>) -> Result<()> {
+    run_mcp_io(backend, BufReader::new(tokio::io::stdin()), tokio::io::stdout()).await
+}
+
+pub(crate) async fn run_mcp_io<R, W>(
+    backend: Arc<dyn McpBenchmarkBackend>,
+    reader: R,
+    writer: W,
+) -> Result<()>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
     tracing::info!("Starting built-in llm-bench MCP stdio JSON-RPC 2.0 server");
-    let stdin = tokio::io::stdin();
-    let stdout = Arc::new(Mutex::new(tokio::io::stdout()));
-    let mut lines = BufReader::new(stdin).lines();
+    let stdout = Arc::new(Mutex::new(writer));
+    let mut lines = reader.lines();
     let mut tasks = JoinSet::new();
 
     while let Some(line) = lines.next_line().await? {
@@ -94,7 +105,10 @@ pub async fn run_stdio_mcp_server(backend: Arc<dyn McpBenchmarkBackend>) -> Resu
     Ok(())
 }
 
-async fn write_json_line(stdout: &Arc<Mutex<tokio::io::Stdout>>, val: &Value) -> Result<()> {
+async fn write_json_line<W: AsyncWrite + Unpin>(
+    stdout: &Arc<Mutex<W>>,
+    val: &Value,
+) -> Result<()> {
     let mut s = serde_json::to_string(val)?;
     s.push('\n');
     let mut guard = stdout.lock().await;
@@ -585,6 +599,34 @@ mod tests {
         // Unknown RPC method
         let unk = handle_rpc_request(&b, json!(99), "foo/bar", json!({})).await;
         assert_eq!(unk["error"]["code"], -32601);
+    }
+
+    #[tokio::test]
+    async fn test_run_mcp_io_framing_parse_error_and_notifications() {
+        let input = concat!(
+            "\n",
+            "   \n",
+            "{not valid json\n",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\",\"params\":{}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":{}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}\n",
+        );
+        let (client_end, server_write) = tokio::io::duplex(64 * 1024);
+        let backend: Arc<dyn McpBenchmarkBackend> = Arc::new(MockBackend);
+        run_mcp_io(backend, BufReader::new(input.as_bytes()), server_write)
+            .await
+            .unwrap();
+        let mut out_lines = Vec::new();
+        let mut rdr = BufReader::new(client_end).lines();
+        while let Some(line) = rdr.next_line().await.unwrap() {
+            out_lines.push(serde_json::from_str::<Value>(&line).unwrap());
+        }
+        assert_eq!(out_lines.len(), 3);
+        assert!(out_lines.iter().any(|v| v["error"]["code"] == -32700));
+        assert!(out_lines.iter().any(|v| v["id"] == 1 && v["result"].is_object()));
+        assert!(out_lines
+            .iter()
+            .any(|v| v["id"] == 2 && v["result"]["tools"].as_array().unwrap().len() == 13));
     }
 }
 
