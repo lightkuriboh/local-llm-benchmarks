@@ -2,8 +2,10 @@ mod presets;
 mod ui;
 
 use anyhow::{anyhow, Result};
+use bench_app::dashboard::{launch_dashboard, DashboardConfig};
 use bench_core::{
     aggregate_trials, default_data_dir, default_gpu_configs_for_hardware,
+    resolve_dashboard_data_dir, sync_all_runs_in_data_dir, sync_run_dir_to_store,
     tuning_gpu_configs_for_hardware, BenchmarkPlan, BenchmarkStore, EngineRecipe, GpuRunConfig,
     HarnessConfig, LlamaCppRecipe, ModelTarget, PromptItem, PromptSuite, SamplingParams,
     WorkspaceLayout, DEFAULT_SYSTEM_PROMPT,
@@ -155,7 +157,25 @@ struct RunArgs {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Launch the native desktop GUI (default when no subcommand is given)
+    /// Launch the native desktop monitoring dashboard (default when no subcommand is given)
+    Dashboard {
+        /// Initial benchmark run ID to display
+        #[arg(long)]
+        run_id: Option<String>,
+        /// Auto-refresh interval in seconds
+        #[arg(long, default_value_t = 5)]
+        refresh_secs: u64,
+        /// Exit cleanly after rendering N frames (for automated smoke testing)
+        #[arg(long, hide = true)]
+        exit_after_frames: Option<u32>,
+    },
+    /// Sync orchestrator JSON artifacts under <data_dir>/runs into SQLite
+    Sync {
+        /// Optional single run ID to sync (syncs all runs when omitted)
+        #[arg(long)]
+        run_id: Option<String>,
+    },
+    /// Launch the legacy in-GUI runner workbench
     Gui,
     /// Discover local Ollama models, GGUF blobs, llama-server, and harnesses
     Models,
@@ -205,11 +225,41 @@ fn main() -> Result<()> {
         .with_env_filter(env_filter)
         .init();
 
-    let data_dir = cli.data_dir.unwrap_or_else(default_data_dir);
+    let cmd = cli.command.unwrap_or(Commands::Dashboard {
+        run_id: None,
+        refresh_secs: 5,
+        exit_after_frames: None,
+    });
+    let data_dir = match &cmd {
+        Commands::Dashboard { .. }
+        | Commands::Sync { .. }
+        | Commands::Runs { .. }
+        | Commands::Show { .. } => resolve_dashboard_data_dir(cli.data_dir.as_deref()),
+        _ => cli.data_dir.unwrap_or_else(default_data_dir),
+    };
     std::fs::create_dir_all(&data_dir)?;
     let store = BenchmarkStore::open(data_dir.join("benchmarks.db"))?;
 
-    match cli.command.unwrap_or(Commands::Gui) {
+    match cmd {
+        Commands::Dashboard {
+            run_id,
+            refresh_secs,
+            exit_after_frames,
+        } => {
+            let monitor = Arc::new(HardwareMonitor::new());
+            let rt = Arc::new(tokio::runtime::Runtime::new()?);
+            launch_dashboard(
+                rt,
+                store,
+                monitor,
+                DashboardConfig {
+                    data_dir,
+                    initial_run_id: run_id,
+                    refresh_secs: refresh_secs.max(1),
+                    exit_after_frames,
+                },
+            )
+        }
         Commands::Gui => {
             let monitor = Arc::new(HardwareMonitor::new());
             let rt = Arc::new(tokio::runtime::Runtime::new()?);
@@ -229,7 +279,34 @@ async fn run_cli_command(
     ollama_url: String,
 ) -> Result<()> {
     match cmd {
-        Commands::Gui => unreachable!(),
+        Commands::Dashboard { .. } | Commands::Gui => unreachable!(),
+        Commands::Sync { run_id } => {
+            let reports = if let Some(rid) = run_id {
+                let run_dir = data_dir.join("runs").join(&rid);
+                vec![sync_run_dir_to_store(&store, &run_dir)?]
+            } else {
+                sync_all_runs_in_data_dir(&store, &data_dir)?
+            };
+            println!("Database: {}", store.db_path().display());
+            if reports.is_empty() {
+                println!("No orchestrator runs with master_progress.json found under {}", data_dir.join("runs").display());
+            } else {
+                for r in reports {
+                    if r.skipped_no_progress {
+                        println!("  [skip] {} (no master_progress.json)", r.run_id);
+                    } else {
+                        println!(
+                            "  [sync] {} — {} jobs, {} coding builds, {} IF summaries ({} prompt items)",
+                            r.run_id,
+                            r.jobs_upserted,
+                            r.coding_upserted,
+                            r.if_summaries_upserted,
+                            r.if_items_upserted
+                        );
+                    }
+                }
+            }
+        }
         Commands::Models => {
             println!("=== Local Inference Environment ===");
             println!(

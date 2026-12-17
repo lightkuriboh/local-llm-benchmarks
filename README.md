@@ -8,7 +8,14 @@ A pure-Rust desktop application, CLI runner, and MCP server/client for benchmark
 # Build workspace
 cargo build --release
 
-# Launch the native desktop GUI
+# Launch the native Rust desktop monitoring dashboard (SQLite WAL backed; runs stay CLI-triggered)
+cargo run --release --bin llm-bench-dashboard -- --data-dir ./benchmark-outputs
+# (or simply `./target/release/llm-bench-dashboard` — auto-detects `./benchmark-outputs`)
+
+# Sync orchestrator JSON progress & evaluation artifacts into SQLite without opening the GUI
+cargo run --release -- sync --data-dir ./benchmark-outputs
+
+# Launch the legacy in-GUI runner workbench
 cargo run --release -- gui
 
 # Inspect local Ollama models, auto-resolved GGUF blobs, llama-server, and installed harnesses
@@ -107,6 +114,7 @@ See the living tracker in **[docs/IMPLEMENTATION_PLAN.md](./docs/IMPLEMENTATION_
 ## Documentation & Cross-Platform Plans
 
 - **[Implementation Plan & Cross-Platform Roadmap](./docs/IMPLEMENTATION_PLAN.md)** — P0 Linux → P1 macOS → P3 Windows tracker
+- **[Dashboard & SQLite Backend Design](./docs/DESIGN_DASHBOARD.md)** — Native Rust monitoring dashboard (`llm-bench-dashboard`), additive SQLite schema, and atomic run ingestion
 - **[System Architecture & ADRs](./docs/DESIGN_ARCHITECTURE.md)** — Why pure Rust `egui`, why sequential VRAM flush, why Local Reverse Proxy, why dual MCP
 - **[Metrics, Timing & Telemetry Design](./docs/DESIGN_METRICS.md)** — Prefill vs. TTFT, KV cache pitfalls, exact token accounting, ITL percentiles, Joules & `tokens/J`, weighted aggregation
 - **[Harnesses, Workspace Isolation & MCP](./docs/DESIGN_HARNESSES_AND_MCP.md)** — OpenCode, Zed/ACP, Aider, Kilo, Cline, Goose, system prompt isolation, MCP Server + Client

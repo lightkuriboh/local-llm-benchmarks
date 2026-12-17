@@ -7,6 +7,10 @@ edition.workspace = true
 name = "llm-bench"
 path = "src/main.rs"
 
+[[bin]]
+name = "llm-bench-dashboard"
+path = "src/dashboard_main.rs"
+
 [dependencies]
 anyhow.workspace = true
 bench-core = { path = "../bench-core" }
