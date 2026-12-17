@@ -319,11 +319,15 @@ pub fn show(app: &mut DashboardApp, ui: &mut egui::Ui) {
             }
         });
         if let Some(info) = app.snapshot.model_path_info(&sel_slug).cloned() {
+            let mut open_cfg = false;
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Path:").small().color(TEXT_MUTED));
                 if ui.small_button("Copy").clicked() {
                     ui.ctx().copy_text(info.primary_path.clone());
                     app.status_banner = format!("Copied model path for {}", sel_slug);
+                }
+                if ui.small_button("Run Config").clicked() {
+                    open_cfg = true;
                 }
                 ui.label(
                     RichText::new(&info.primary_path)
@@ -332,6 +336,9 @@ pub fn show(app: &mut DashboardApp, ui: &mut egui::Ui) {
                         .color(theme::source_color(&info)),
                 );
             });
+            if open_cfg {
+                app.open_model_config(sel_slug.clone(), Some(sel_eng.clone()));
+            }
         }
         ui.add_space(6.0);
 

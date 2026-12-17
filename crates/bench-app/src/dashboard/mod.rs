@@ -19,7 +19,7 @@ use coding::CodingVerifyFilter;
 use compare::CompareMode;
 use eframe::egui::{self, RichText};
 use if_eval::{IfLangFilter, IfSortCol, IfVerdictFilter};
-use models::ModelSourceFilter;
+use models::{ModelDetailTab, ModelSourceFilter, RawConfigKind};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -163,12 +163,19 @@ pub struct DashboardApp {
     pub cmp_mode: CompareMode,
     pub cmp_suite: String,
     pub cmp_engine: String,
+    pub cmp_selected_label: Option<String>,
+    pub cmp_show_unchanged: bool,
 
     // Models tab state
     pub mod_filter_tier: String,
     pub mod_filter_source: ModelSourceFilter,
     pub mod_search: String,
     pub mod_selected_slug: Option<String>,
+    pub mod_selected_engine: Option<String>,
+    pub mod_detail_tab: ModelDetailTab,
+    pub mod_raw_kind: RawConfigKind,
+    pub mod_raw_cache_key: Option<(String, String, RawConfigKind)>,
+    pub mod_raw_cache_content: String,
 
     // Hardware replay state
     pub hw_trial_search: String,
@@ -345,10 +352,17 @@ impl DashboardApp {
             cmp_mode: CompareMode::DefaultVsCustom,
             cmp_suite: "if_eval".into(),
             cmp_engine: "llamacpp".into(),
+            cmp_selected_label: None,
+            cmp_show_unchanged: false,
             mod_filter_tier: "all".into(),
             mod_filter_source: ModelSourceFilter::All,
             mod_search: String::new(),
             mod_selected_slug: None,
+            mod_selected_engine: None,
+            mod_detail_tab: ModelDetailTab::RunConfig,
+            mod_raw_kind: RawConfigKind::RecipeJson,
+            mod_raw_cache_key: None,
+            mod_raw_cache_content: String::new(),
             hw_trial_search: String::new(),
             hw_selected_trial_id: None,
             hw_replay_samples: Vec::new(),
@@ -435,6 +449,9 @@ impl DashboardApp {
         self.if_items.clear();
         self.if_text_cache_key = None;
         self.mod_selected_slug = None;
+        self.mod_selected_engine = None;
+        self.mod_raw_cache_key = None;
+        self.cmp_selected_label = None;
         self.cod_selected_key = None;
         self.cod_preview_cache_key = None;
         self.hw_selected_trial_id = None;
@@ -471,6 +488,17 @@ impl DashboardApp {
                 }
             }
         });
+    }
+
+    /// Jump directly to the Models tab with `slug` (and optional `engine`) focused on Run Config.
+    pub fn open_model_config(&mut self, slug: String, engine: Option<String>) {
+        self.mod_selected_slug = Some(slug);
+        if let Some(eng) = engine {
+            self.mod_selected_engine = Some(eng);
+        }
+        self.mod_detail_tab = ModelDetailTab::RunConfig;
+        self.mod_raw_cache_key = None;
+        self.active_tab = DashboardTab::Models;
     }
 
     pub fn select_if_model(&mut self, model_slug: String, engine: String) {
@@ -948,6 +976,13 @@ mod tests {
             run_id: "rtx3090-test".into(),
             run_dir: PathBuf::from("/tmp/nonexistent-llm-bench-test"),
             run_row: None,
+            run_env: bench_core::RunEnvDetails {
+                node_version: "v24.0.0".into(),
+                gpu_power_limit_w: "250.00".into(),
+                project_timeout_secs: Some(540),
+                cooldown_ms: Some(5000),
+                ..Default::default()
+            },
             meta: Some(SuiteRunMeta {
                 run_id: "rtx3090-test".into(),
                 total_planned_jobs: 10,
@@ -1118,6 +1153,39 @@ mod tests {
                     },
                 ),
             ]),
+            run_configs: std::collections::BTreeMap::from([(
+                ("qwen-custom".into(), "llamacpp".into()),
+                bench_core::ModelRunConfig {
+                    model_slug: "qwen-custom".into(),
+                    engine: "llamacpp".into(),
+                    recorded_model_id: "qwen-custom".into(),
+                    config_name: "rtx3090".into(),
+                    harnesses: vec!["direct".into(), "opencode".into()],
+                    trial_count: 5,
+                    succeeded_count: 5,
+                    recipe_variant_count: 2,
+                    observed_ctx_sizes: vec![32768, 49152],
+                    recipe: Some(bench_core::EngineRecipe::LlamaCpp(
+                        bench_core::LlamaCppRecipe {
+                            model_source: "/models/gguf/qwen-custom.gguf".into(),
+                            ctx_size: 49152,
+                            cache_type_k: Some("q8_0".into()),
+                            cache_type_v: Some("q8_0".into()),
+                            extra_args: vec!["--spec-type".into(), "draft-mtp".into()],
+                            ..Default::default()
+                        },
+                    )),
+                    gpu_config: Some(bench_core::GpuRunConfig {
+                        profile_name: "rtx3090".into(),
+                        mode: bench_core::GpuSelectionMode::Single,
+                        gpu_indices: vec![1],
+                        ..Default::default()
+                    }),
+                    recipe_json: "{\"type\":\"llama_cpp\",\"ctx_size\":49152}".into(),
+                    gpu_config_json: "{\"profile_name\":\"rtx3090\"}".into(),
+                    config_toml_rel: None,
+                },
+            )]),
             log_tail: vec!["INFO started".into(), "OK succeeded".into(), "WARN minor".into()],
             loaded_at_utc: "02:00:00 UTC".into(),
         }
@@ -1190,6 +1258,18 @@ mod tests {
             app.active_tab = tab;
             let out = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
             assert!(!out.shapes.is_empty(), "Tab {:?} should emit shapes", tab);
+        }
+
+        // Exercise all 4 Models detail sub-tabs
+        app.open_model_config("qwen-custom".into(), Some("llamacpp".into()));
+        for sub in [
+            ModelDetailTab::RunConfig,
+            ModelDetailTab::Paths,
+            ModelDetailTab::RawConfig,
+            ModelDetailTab::SuiteRuns,
+        ] {
+            app.mod_detail_tab = sub;
+            let _ = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
         }
 
         // Also toggle Compare mode and Analytics scatter mode

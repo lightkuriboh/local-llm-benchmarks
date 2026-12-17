@@ -18,6 +18,9 @@ cargo run --release -- sync --data-dir ./benchmark-outputs
 # Print resolved model file paths for a stored run (/ollama/<tag> for Ollama-only models)
 cargo run --release -- model-paths --data-dir ./benchmark-outputs
 
+# Inspect full run config (paths, sampling, recipe, GPU isolation, reproduce command) for a model
+cargo run --release -- show-config gemma4-12b-qat-custom
+
 # Launch the legacy in-GUI runner workbench
 cargo run --release -- gui
 

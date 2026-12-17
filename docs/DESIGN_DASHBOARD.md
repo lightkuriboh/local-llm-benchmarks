@@ -82,9 +82,10 @@ Existing tables (`benchmark_runs`, `trial_results`, `telemetry_samples`, `saved_
    - Compact live GPU isolation strip (all detected GPUs side-by-side) + CLI trigger command reference with one-click copy buttons.
 3. **Models & File Paths**:
    - Filterable catalog across Source (`Ollama (/ollama/...)`, `Local GGUF`, `External HDD`), Tier, and substring search (matching slug, display name, quant, architecture, and path).
-   - Displays each model's resolved file path alongside one-click **Copy** and **Open Dir** actions (never calling blocking `stat()` during rendering so sleeping external HDDs stay spun down). A detail card shows full unwrapped `Model File`, `mmproj`, and `Draft Model` paths plus config and README notes.
+   - Displays each model's resolved file path alongside a compact `Run Config` summary chip and one-click **Copy** / **Open Dir** actions (never calling blocking `stat()` during rendering so sleeping external HDDs stay spun down).
+   - A 4-sub-tab **Model Run Inspector** shows: **Run Config** (per-engine structured Sampling & Catalog, Engine Recipe, GPU Config & Run Env, recipe-variant notice when multiple `ctx_size`/configs ran, and a copyable `llama-server` or `ollama` + `Modelfile` reproduce snippet), **Paths & Notes** (full unwrapped `Model File`, `mmproj`, `Draft Model`, `Config TOML`, and README notes), **Raw (JSON / TOML)** (lazy-cached pretty `recipe_json`, `gpu_config_json`, and `configs/<slug>__<engine>.toml`), and **Suite Runs** (every job across suites/engines for that model).
    - Resolution order (zero hardcoded paths): recorded `trial_results.recipe_json` (`model_source` / `mmproj_path` / `spec_draft_model`) → `GGUF_BASE_DIR` / `EXT_GGUF_BASE_DIR` (from env or `.local-bench-env`) joined with `gguf_rel_path` → `$GGUF_BASE_DIR/<rel>` / `$EXT_GGUF_BASE_DIR/<rel>` placeholder. Models stored only in Ollama (`ollama_existing` or `ollama://` without a local GGUF) are formatted as **`/ollama/<tag>`**.
-   - Model paths are also surfaced directly in the **Analytics** leaderboard (click-to-copy column + tooltip), **IF Eval** & **Coding Agents** detail headers, and **A/B Compare** hover tooltips.
+   - Model paths and quick **Run Config** jump links are also surfaced in **Analytics** (click-to-copy path column, `Cfg` jump button, tooltip), **IF Eval** & **Coding Agents** detail headers, and **A/B Compare** hover tooltips plus an interactive side-by-side **Run Config Diff** panel (highlighting differing sampling, `ctx_size`, KV cache, `draft`, `extra_args`, and `Modelfile` fields).
 4. **Throughput & Analytics**:
    - Multi-dimensional filters (Tier, Engine, Suite, Status, substring search).
    - Interactive `egui_plot` **Bar Chart** (selectable metric: `Decode tok/s`, `Prefill tok/s`, `TTFT ms`, `Cold Load ms`, `Peak VRAM MiB`, `Efficiency tok/J`) and **Scatter Plot** (e.g. `Decode tok/s` vs. `IF Score` or `Peak VRAM MiB`).
@@ -111,6 +112,7 @@ Existing tables (`benchmark_runs`, `trial_results`, `telemetry_samples`, `saved_
 - `llm-bench gui` — launches the legacy in-GUI runner workbench.
 - `llm-bench sync [--data-dir <dir>] [--run-id <id>]` — headless CLI command to sync orchestrator JSON artifacts into `benchmarks.db`.
 - `llm-bench model-paths [--data-dir <dir>] [--run-id <id>]` — print resolved model file paths (or `/ollama/<tag>` for Ollama-only models) for a stored run (defaults to the most populated/latest run).
+- `llm-bench show-config <model> [--engine <e>] [--run-id <id>] [--raw]` — inspect a model's full run configuration (paths, sampling, recorded engine recipe, GPU config, and copyable reproduce command/snippet; `--raw` outputs JSON).
 
 ---
 

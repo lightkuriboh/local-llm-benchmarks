@@ -489,8 +489,31 @@ pub fn show(app: &mut DashboardApp, ui: &mut egui::Ui) {
                                 .spacing([12.0, 3.0])
                                 .show(ui, |ui| {
                                     meta_row(ui, "Target GPU", &meta.target_gpu_name);
+                                    if !snap.run_env.gpu_power_limit_w.is_empty() {
+                                        meta_row(
+                                            ui,
+                                            "Power Limit",
+                                            &format!("{} W", snap.run_env.gpu_power_limit_w),
+                                        );
+                                    }
                                     meta_row(ui, "llama-server", &meta.llama_server_version);
                                     meta_row(ui, "Ollama", &meta.ollama_version);
+                                    if !snap.run_env.node_version.is_empty() {
+                                        meta_row(ui, "Node.js", &snap.run_env.node_version);
+                                    }
+                                    if snap.run_env.cooldown_ms.is_some()
+                                        || snap.run_env.project_timeout_secs.is_some()
+                                    {
+                                        meta_row(
+                                            ui,
+                                            "Cooldown / Timeout",
+                                            &format!(
+                                                "{} ms / {} s",
+                                                snap.run_env.cooldown_ms.unwrap_or(0),
+                                                snap.run_env.project_timeout_secs.unwrap_or(0)
+                                            ),
+                                        );
+                                    }
                                     meta_row(
                                         ui,
                                         "Catalog models",

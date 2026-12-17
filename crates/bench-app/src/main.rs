@@ -181,6 +181,20 @@ enum Commands {
         #[arg(long)]
         run_id: Option<String>,
     },
+    /// Show detailed run configuration (paths, sampling, engine recipe, GPU config, reproduce command) for a model
+    ShowConfig {
+        /// Model slug or unambiguous substring
+        model: String,
+        /// Optional engine filter (e.g. llamacpp, ollama)
+        #[arg(long)]
+        engine: Option<String>,
+        /// Optional run ID (defaults to the most populated / latest run)
+        #[arg(long)]
+        run_id: Option<String>,
+        /// Emit raw pretty-printed JSON instead of formatted summary
+        #[arg(long, default_value_t = false)]
+        raw: bool,
+    },
     /// Launch the legacy in-GUI runner workbench
     Gui,
     /// Discover local Ollama models, GGUF blobs, llama-server, and harnesses
@@ -240,6 +254,7 @@ fn main() -> Result<()> {
         Commands::Dashboard { .. }
         | Commands::Sync { .. }
         | Commands::ModelPaths { .. }
+        | Commands::ShowConfig { .. }
         | Commands::Runs { .. }
         | Commands::Show { .. } => resolve_dashboard_data_dir(cli.data_dir.as_deref()),
         _ => cli.data_dir.unwrap_or_else(default_data_dir),
@@ -954,6 +969,133 @@ async fn run_cli_command(
             } else {
                 for (slug, info) in &paths {
                     println!("{:<38} {:<13} {}", slug, info.source_label(), info.primary_path);
+                }
+            }
+        }
+        Commands::ShowConfig {
+            model,
+            engine,
+            run_id,
+            raw,
+        } => {
+            let target_id = match run_id {
+                Some(id) => id,
+                None => {
+                    let runs = store.list_run_entries()?;
+                    runs.into_iter()
+                        .max_by(|a, b| {
+                            a.recorded_jobs
+                                .cmp(&b.recorded_jobs)
+                                .then_with(|| a.trial_count.cmp(&b.trial_count))
+                                .then_with(|| a.created_at.cmp(&b.created_at))
+                        })
+                        .map(|r| r.run_id)
+                        .ok_or_else(|| anyhow!("No stored benchmark runs found"))?
+                }
+            };
+            let snap = store.load_dashboard_snapshot(&data_dir, &target_id, 0)?;
+            let mut candidates: Vec<String> = snap.model_paths.keys().cloned().collect();
+            if candidates.is_empty() {
+                for (s, _) in snap.run_configs.keys() {
+                    if !candidates.contains(s) {
+                        candidates.push(s.clone());
+                    }
+                }
+            }
+            let slug = if candidates.iter().any(|c| c == &model) {
+                model.clone()
+            } else {
+                let q = model.to_ascii_lowercase();
+                let matches: Vec<String> = candidates
+                    .into_iter()
+                    .filter(|c| c.to_ascii_lowercase().contains(&q))
+                    .collect();
+                match matches.len() {
+                    0 => return Err(anyhow!("No model matching '{}' in run '{}'", model, target_id)),
+                    1 => matches[0].clone(),
+                    _ => {
+                        return Err(anyhow!(
+                            "Ambiguous model '{}'; matches:\n  {}",
+                            model,
+                            matches.join("\n  ")
+                        ));
+                    }
+                }
+            };
+
+            let catalog = snap.catalog_model(&slug);
+            let pinfo = snap.model_path_info(&slug);
+            let engines: Vec<String> = match engine {
+                Some(e) => vec![e],
+                None => snap.engines_for_model(&slug),
+            };
+
+            if raw {
+                let configs: serde_json::Map<String, serde_json::Value> = engines
+                    .iter()
+                    .filter_map(|e| {
+                        let rc = snap.run_config(&slug, e)?;
+                        Some((e.clone(), serde_json::to_value(rc).ok()?))
+                    })
+                    .collect();
+                let payload = serde_json::json!({
+                    "run_id": target_id,
+                    "model_slug": slug,
+                    "paths": pinfo,
+                    "catalog": catalog,
+                    "run_configs": configs,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                println!("=== Model Run Config: {} (run {}) ===", slug, target_id);
+                if let Some(info) = pinfo {
+                    println!("Source:      {}", info.source_label());
+                    println!("Model File:  {}", info.primary_path);
+                    if let Some(mm) = &info.mmproj_path {
+                        println!("mmproj:      {}", mm);
+                    }
+                    if let Some(dr) = &info.draft_path {
+                        println!("Draft Model: {}", dr);
+                    }
+                }
+                if let Some(c) = catalog {
+                    println!("Mode:        {}", c.mode_label());
+                    println!("Arch/Quant:  {} / {}", c.architecture, c.quantization);
+                    println!("Sampling:    {}", c.sampling_summary());
+                    if let Some(ctx) = c.ctx_size {
+                        println!(
+                            "Catalog Ctx: {} (KV: {})",
+                            ctx,
+                            c.kv_cache_type.as_deref().unwrap_or("default")
+                        );
+                    }
+                    if !c.readme_notes.trim().is_empty() {
+                        println!("Notes:       {}", c.readme_notes);
+                    }
+                }
+                for eng in &engines {
+                    println!("\n--- Engine: {} ---", eng);
+                    if let Some(rc) = snap.run_config(&slug, eng) {
+                        println!("Summary:     {}", rc.short_summary());
+                        println!("Model ID:    {}", rc.recorded_model_id);
+                        println!("Harnesses:   {}", rc.harnesses.join(", "));
+                        println!("Trials:      {}/{} succeeded", rc.succeeded_count, rc.trial_count);
+                        if rc.recipe_variant_count > 1 {
+                            println!(
+                                "Variants:    {} (showing latest; ctx observed: {:?})",
+                                rc.recipe_variant_count, rc.observed_ctx_sizes
+                            );
+                        }
+                        if let Some(rel) = &rc.config_toml_rel {
+                            println!("Config TOML: {}", snap.run_dir.join(rel).display());
+                        }
+                        println!(
+                            "\nReproduce:\n{}",
+                            rc.render_reproduce_command(catalog, pinfo)
+                        );
+                    } else {
+                        println!("  (no recorded trial recipe for this engine)");
+                    }
                 }
             }
         }

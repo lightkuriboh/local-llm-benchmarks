@@ -159,6 +159,7 @@ pub fn show(app: &mut DashboardApp, ui: &mut egui::Ui) {
     ui.add_space(8.0);
 
     let mut copied_path: Option<(String, String)> = None;
+    let mut inspect_cfg: Option<(String, String)> = None;
 
     egui::ScrollArea::vertical()
         .id_salt("analytics_scroll")
@@ -367,7 +368,8 @@ pub fn show(app: &mut DashboardApp, ui: &mut egui::Ui) {
                                 .column(Column::initial(86.0))
                                 .column(Column::initial(68.0))
                                 .column(Column::initial(118.0))
-                                .column(Column::remainder().at_least(260.0))
+                                .column(Column::initial(48.0))
+                                .column(Column::remainder().at_least(240.0))
                                 .header(24.0, |mut h| {
                                     sort_hdr(&mut h, "#", AnalyticsSortCol::Order, &mut app.an_sort_col, &mut app.an_sort_desc);
                                     sort_hdr(&mut h, "Model", AnalyticsSortCol::Model, &mut app.an_sort_col, &mut app.an_sort_desc);
@@ -386,6 +388,9 @@ pub fn show(app: &mut DashboardApp, ui: &mut egui::Ui) {
                                     sort_hdr(&mut h, "Wall", AnalyticsSortCol::Wall, &mut app.an_sort_col, &mut app.an_sort_desc);
                                     h.col(|ui| {
                                         ui.strong("Tier");
+                                    });
+                                    h.col(|ui| {
+                                        ui.strong("Cfg");
                                     });
                                     h.col(|ui| {
                                         ui.strong("Model File Path");
@@ -412,6 +417,12 @@ pub fn show(app: &mut DashboardApp, ui: &mut egui::Ui) {
                                                 .model_path_info(&j.model_slug)
                                                 .map(theme::model_path_tooltip)
                                                 .unwrap_or_default();
+                                            if let Some(rc) = snap.run_config(&j.model_slug, &j.engine) {
+                                                if !tip.is_empty() {
+                                                    tip.push('\n');
+                                                }
+                                                tip.push_str(&format!("Config: {}", rc.short_summary()));
+                                            }
                                             if j.fallback_no_draft {
                                                 if !tip.is_empty() {
                                                     tip.push('\n');
@@ -527,6 +538,11 @@ pub fn show(app: &mut DashboardApp, ui: &mut egui::Ui) {
                                             );
                                         });
                                         row.col(|ui| {
+                                            if ui.small_button("View").clicked() {
+                                                inspect_cfg = Some((j.model_slug.clone(), j.engine.clone()));
+                                            }
+                                        });
+                                        row.col(|ui| {
                                             let pinfo = snap.model_path_info(&j.model_slug);
                                             let ptxt = pinfo
                                                 .map(|p| p.primary_path.as_str())
@@ -566,6 +582,9 @@ pub fn show(app: &mut DashboardApp, ui: &mut egui::Ui) {
     if let Some((slug, path)) = copied_path {
         ui.ctx().copy_text(path);
         app.status_banner = format!("Copied model path for {}", slug);
+    }
+    if let Some((slug, eng)) = inspect_cfg {
+        app.open_model_config(slug, Some(eng));
     }
 }
 

@@ -2,7 +2,7 @@ use crate::dashboard::theme::{
     self, ACCENT_AMBER, ACCENT_CYAN, ACCENT_GREEN, ACCENT_PURPLE, ACCENT_RED, TEXT_MUTED,
 };
 use crate::dashboard::DashboardApp;
-use bench_core::{DashboardRunData, SuiteJobRecord};
+use bench_core::{CatalogModelInfo, DashboardRunData, EngineRecipe, ModelRunConfig, SuiteJobRecord};
 use eframe::egui::{self, RichText};
 use egui_extras::{Column, TableBuilder};
 use egui_plot::{Bar, BarChart, Legend, Plot};
@@ -18,6 +18,10 @@ pub enum CompareMode {
 #[derive(Debug, Clone)]
 pub struct ComparisonPair {
     pub label: String,
+    pub slug_a: String,
+    pub engine_a: String,
+    pub slug_b: String,
+    pub engine_b: String,
     pub path_hint: String,
     pub decode_a: f64,
     pub decode_b: f64,
@@ -100,6 +104,10 @@ pub fn build_default_vs_custom_pairs(
             }
             pairs.push(ComparisonPair {
                 label,
+                slug_a: ja.model_slug.clone(),
+                engine_a: eng.clone(),
+                slug_b: jb.model_slug.clone(),
+                engine_b: eng.clone(),
                 path_hint: hint,
                 decode_a: ja.decode_tps,
                 decode_b: jb.decode_tps,
@@ -159,6 +167,10 @@ pub fn build_engine_ab_pairs(snap: &DashboardRunData, suite: &str) -> Vec<Compar
                 .unwrap_or_default();
             pairs.push(ComparisonPair {
                 label: slug.clone(),
+                slug_a: slug.clone(),
+                engine_a: "llamacpp".into(),
+                slug_b: slug.clone(),
+                engine_b: "ollama".into(),
                 path_hint,
                 decode_a: ja.decode_tps,
                 decode_b: jb.decode_tps,
@@ -252,6 +264,8 @@ pub fn show(app: &mut DashboardApp, ui: &mut egui::Ui) {
         return;
     }
 
+    let mut select_label: Option<String> = None;
+
     egui::ScrollArea::vertical()
         .id_salt("compare_scroll")
         .show(ui, |ui| {
@@ -331,8 +345,16 @@ pub fn show(app: &mut DashboardApp, ui: &mut egui::Ui) {
                         .body(|body| {
                             body.rows(22.0, pairs.len(), |mut row| {
                                 let p = &pairs[row.index()];
+                                let is_sel = app.cmp_selected_label.as_deref() == Some(&p.label);
+                                row.set_selected(is_sel);
                                 row.col(|ui| {
-                                    let resp = ui.label(RichText::new(&p.label).small().strong());
+                                    let resp = ui.selectable_label(
+                                        is_sel,
+                                        RichText::new(&p.label).small().strong(),
+                                    );
+                                    if resp.clicked() {
+                                        select_label = Some(p.label.clone());
+                                    }
                                     if !p.path_hint.is_empty() && p.path_hint != "A: -" {
                                         resp.on_hover_text(&p.path_hint);
                                     }
@@ -440,5 +462,183 @@ pub fn show(app: &mut DashboardApp, ui: &mut egui::Ui) {
                         });
                 });
             });
+
+            if let Some(lbl) = select_label {
+                app.cmp_selected_label = Some(lbl);
+            }
+
+            // Side-by-side Run Config Diff for selected pair
+            ui.add_space(10.0);
+            let active_pair = app
+                .cmp_selected_label
+                .as_deref()
+                .and_then(|lbl| pairs.iter().find(|p| p.label == lbl))
+                .or_else(|| pairs.first());
+
+            if let Some(pair) = active_pair {
+                theme::card_frame().show(ui, |ui| {
+                    let mut open_a = false;
+                    let mut open_b = false;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong(format!("Run Config Diff: {}", pair.label));
+                        ui.separator();
+                        ui.checkbox(&mut app.cmp_show_unchanged, "Show unchanged fields");
+                        ui.separator();
+                        if ui.small_button(format!("Open {} Config", label_a)).clicked() {
+                            open_a = true;
+                        }
+                        if ui.small_button(format!("Open {} Config", label_b)).clicked() {
+                            open_b = true;
+                        }
+                    });
+                    ui.add_space(4.0);
+
+                    let diff_rows = build_config_diff_rows(&app.snapshot, pair);
+                    let visible: Vec<_> = diff_rows
+                        .into_iter()
+                        .filter(|(_, va, vb)| app.cmp_show_unchanged || va != vb)
+                        .collect();
+
+                    if visible.is_empty() {
+                        ui.label(
+                            RichText::new("No differing run configuration fields between A and B (enable 'Show unchanged fields' to inspect all).")
+                                .small()
+                                .color(TEXT_MUTED),
+                        );
+                    } else {
+                        egui::Grid::new("compare_cfg_diff_grid")
+                            .num_columns(3)
+                            .spacing([14.0, 4.0])
+                            .striped(true)
+                            .show(ui, |ui| {
+                                ui.strong("Field");
+                                ui.label(RichText::new(label_a).strong().color(color_a));
+                                ui.label(RichText::new(label_b).strong().color(color_b));
+                                ui.end_row();
+                                for (field, va, vb) in visible {
+                                    let changed = va != vb;
+                                    ui.label(
+                                        RichText::new(field)
+                                            .small()
+                                            .strong()
+                                            .color(if changed { ACCENT_AMBER } else { TEXT_MUTED }),
+                                    );
+                                    ui.label(
+                                        RichText::new(va)
+                                            .small()
+                                            .monospace()
+                                            .color(if changed { theme::TEXT_PRIMARY } else { TEXT_MUTED }),
+                                    );
+                                    ui.label(
+                                        RichText::new(vb)
+                                            .small()
+                                            .monospace()
+                                            .color(if changed { ACCENT_GREEN } else { TEXT_MUTED }),
+                                    );
+                                    ui.end_row();
+                                }
+                            });
+                    }
+
+                    if open_a {
+                        app.open_model_config(pair.slug_a.clone(), Some(pair.engine_a.clone()));
+                    } else if open_b {
+                        app.open_model_config(pair.slug_b.clone(), Some(pair.engine_b.clone()));
+                    }
+                });
+            }
         });
+}
+
+fn fmt_opt_f32(v: Option<f32>) -> String {
+    v.map(|x| {
+        let s = format!("{:.3}", x);
+        let t = s.trim_end_matches('0');
+        t.strip_suffix('.').map(|r| format!("{}.0", r)).unwrap_or_else(|| t.to_string())
+    })
+    .unwrap_or_else(|| "-".into())
+}
+
+fn fmt_opt_u32(v: Option<u32>) -> String {
+    v.map(|x| x.to_string()).unwrap_or_else(|| "-".into())
+}
+
+fn build_config_diff_rows(snap: &DashboardRunData, pair: &ComparisonPair) -> Vec<(&'static str, String, String)> {
+    let ca: Option<&CatalogModelInfo> = snap.catalog_model(&pair.slug_a);
+    let cb: Option<&CatalogModelInfo> = snap.catalog_model(&pair.slug_b);
+    let ra: Option<&ModelRunConfig> = snap.run_config(&pair.slug_a, &pair.engine_a);
+    let rb: Option<&ModelRunConfig> = snap.run_config(&pair.slug_b, &pair.engine_b);
+    let pa = snap.model_path_info(&pair.slug_a);
+    let pb = snap.model_path_info(&pair.slug_b);
+
+    let extra_str = |r: Option<&ModelRunConfig>| -> String {
+        match r.and_then(|x| x.recipe.as_ref()) {
+            Some(EngineRecipe::LlamaCpp(l)) if !l.extra_args.is_empty() => l.extra_args.join(" "),
+            _ => "-".into(),
+        }
+    };
+    let fa_str = |r: Option<&ModelRunConfig>| -> String {
+        match r.and_then(|x| x.recipe.as_ref()) {
+            Some(EngineRecipe::LlamaCpp(l)) => l.flash_attn.clone(),
+            _ => r
+                .and_then(|x| x.gpu_config.as_ref())
+                .and_then(|g| g.flash_attention)
+                .map(|b| if b { "on" } else { "off" }.to_string())
+                .unwrap_or_else(|| "-".into()),
+        }
+    };
+    let batch_str = |r: Option<&ModelRunConfig>| -> String {
+        match r.and_then(|x| x.recipe.as_ref()) {
+            Some(EngineRecipe::LlamaCpp(l)) => format!("{} / {}", l.batch_size, l.ubatch_size),
+            _ => "-".into(),
+        }
+    };
+    let mf_str = |c: Option<&CatalogModelInfo>| -> String {
+        c.filter(|x| !x.ollama_modelfile_directives.is_empty())
+            .map(|x| x.ollama_modelfile_directives.join("; "))
+            .unwrap_or_else(|| "-".into())
+    };
+    let gpu_str = |r: Option<&ModelRunConfig>| -> String {
+        r.and_then(|x| x.gpu_config.as_ref())
+            .map(|g| {
+                let ids: Vec<String> = g.gpu_indices.iter().map(|i| i.to_string()).collect();
+                format!("{} ({}, gpus=[{}])", g.profile_name, g.mode.as_str(), ids.join(","))
+            })
+            .unwrap_or_else(|| "-".into())
+    };
+
+    vec![
+        ("engine", pair.engine_a.clone(), pair.engine_b.clone()),
+        (
+            "mode",
+            ca.map(|c| c.mode_label().to_string()).unwrap_or_else(|| "-".into()),
+            cb.map(|c| c.mode_label().to_string()).unwrap_or_else(|| "-".into()),
+        ),
+        (
+            "recorded ctx",
+            fmt_opt_u32(ra.and_then(ModelRunConfig::ctx_size)),
+            fmt_opt_u32(rb.and_then(ModelRunConfig::ctx_size)),
+        ),
+        (
+            "KV cache",
+            ra.map(ModelRunConfig::kv_cache_label).unwrap_or_else(|| "-".into()),
+            rb.map(ModelRunConfig::kv_cache_label).unwrap_or_else(|| "-".into()),
+        ),
+        ("flash_attn", fa_str(ra), fa_str(rb)),
+        ("batch / ubatch", batch_str(ra), batch_str(rb)),
+        ("temperature", fmt_opt_f32(ca.and_then(|c| c.temperature)), fmt_opt_f32(cb.and_then(|c| c.temperature))),
+        ("top_p", fmt_opt_f32(ca.and_then(|c| c.top_p)), fmt_opt_f32(cb.and_then(|c| c.top_p))),
+        ("top_k", fmt_opt_u32(ca.and_then(|c| c.top_k)), fmt_opt_u32(cb.and_then(|c| c.top_k))),
+        ("min_p", fmt_opt_f32(ca.and_then(|c| c.min_p)), fmt_opt_f32(cb.and_then(|c| c.min_p))),
+        ("repeat_penalty", fmt_opt_f32(ca.and_then(|c| c.repeat_penalty)), fmt_opt_f32(cb.and_then(|c| c.repeat_penalty))),
+        ("presence_penalty", fmt_opt_f32(ca.and_then(|c| c.presence_penalty)), fmt_opt_f32(cb.and_then(|c| c.presence_penalty))),
+        (
+            "draft model",
+            pa.and_then(|p| p.draft_path.as_deref()).and_then(|s| std::path::Path::new(s).file_name()).and_then(|s| s.to_str()).unwrap_or("-").to_string(),
+            pb.and_then(|p| p.draft_path.as_deref()).and_then(|s| std::path::Path::new(s).file_name()).and_then(|s| s.to_str()).unwrap_or("-").to_string(),
+        ),
+        ("extra_args", extra_str(ra), extra_str(rb)),
+        ("Modelfile", mf_str(ca), mf_str(cb)),
+        ("GPU profile", gpu_str(ra), gpu_str(rb)),
+    ]
 }
