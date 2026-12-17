@@ -15,8 +15,8 @@ use anyhow::Result;
 use bench_core::{
     export_suite_toml, file_fingerprint, open_in_file_manager, slugify_id,
     sync_all_runs_in_data_dir, sync_run_dir_to_store, BenchmarkStore, DashboardRunData,
-    DiscoveredModel, HardwareEnvironment, HarnessConfig, IfEvalItemRecord, ModelTarget,
-    PromptSuite, RunListEntry, TelemetrySample,
+    DiscoveredModel, HardwareEnvironment, HarnessConfig, IfEvalItemRecord, McpServerConfig,
+    ModelTarget, PromptSuite, RunListEntry, TelemetrySample,
 };
 use bench_engines::ollama::discover_ollama_models;
 use bench_harness::{detect_harness_availability, discover_zed_external_agents};
@@ -115,6 +115,10 @@ enum BgMessage {
     FilePicked {
         target: FilePickTarget,
         path: PathBuf,
+    },
+    McpTested {
+        name: String,
+        status: String,
     },
     Runner(RunnerEvent),
 }
@@ -268,9 +272,10 @@ impl DashboardApp {
         let saved_targets = store.load_saved_targets().unwrap_or_default();
         let saved_harnesses = store.load_saved_harnesses().unwrap_or_default();
         let saved_suites = store.load_saved_suites().unwrap_or_default();
+        let saved_mcp = store.load_saved_mcp_servers().unwrap_or_default();
         let preset_suites = discover_preset_suites(&cfg.data_dir, None, &saved_suites);
         let zed_agents = discover_zed_external_agents();
-        let setup = SetupState::new(
+        let mut setup = SetupState::new(
             &cfg.data_dir,
             cfg.ollama_url.clone(),
             &env_snapshot.gpus,
@@ -279,6 +284,7 @@ impl DashboardApp {
             preset_suites,
             zed_agents,
         );
+        setup.mcp_servers = saved_mcp;
 
         let (bg_tx, bg_rx) = mpsc::unbounded_channel();
         let mut app = Self::base_state(
@@ -704,6 +710,60 @@ impl DashboardApp {
         self.setup.custom_harness_names.remove(name);
         self.setup.selected_harnesses.remove(name);
         self.setup.harness_availability = detect_harness_availability(&self.setup.harnesses);
+    }
+
+    pub fn save_mcp_server(&mut self, cfg: McpServerConfig) {
+        if let Some(store) = &self.store {
+            if let Err(e) = store.save_config("mcp_server", &cfg.name, &cfg) {
+                self.setup.feedback = format!("Failed saving MCP server '{}': {}", cfg.name, e);
+                return;
+            }
+        }
+        let name = cfg.name.clone();
+        if let Some(slot) = self.setup.mcp_servers.iter_mut().find(|s| s.name == name) {
+            *slot = cfg;
+        } else {
+            self.setup.mcp_servers.push(cfg);
+            self.setup.mcp_servers.sort_by(|a, b| a.name.cmp(&b.name));
+        }
+        self.setup.feedback = format!("Saved MCP server '{}'.", name);
+    }
+
+    pub fn delete_mcp_server(&mut self, name: &str) {
+        if let Some(store) = &self.store {
+            let _ = store.delete_config("mcp_server", name);
+        }
+        self.setup.mcp_servers.retain(|s| s.name != name);
+        self.setup.mcp_probe_status.remove(name);
+        self.setup.feedback = format!("Deleted MCP server '{}'.", name);
+    }
+
+    pub fn trigger_test_mcp_server(&mut self, cfg: McpServerConfig) {
+        let Some(rt) = self.rt.clone() else { return };
+        let name = cfg.name.clone();
+        self.setup
+            .mcp_probe_status
+            .insert(name.clone(), "Testing handshake...".into());
+        let tx = self.bg_tx.clone();
+        rt.spawn(async move {
+            let status = match bench_mcp::McpClient::connect(&cfg).await {
+                Ok(mut client) => {
+                    let res = match client.list_tools().await {
+                        Ok(tools) => {
+                            let preview: Vec<&str> =
+                                tools.iter().take(4).map(|t| t.name.as_str()).collect();
+                            let suffix = if tools.len() > 4 { ", ..." } else { "" };
+                            format!("OK ({} tools: {}{})", tools.len(), preview.join(", "), suffix)
+                        }
+                        Err(e) => format!("Error listing tools: {}", e),
+                    };
+                    client.close().await;
+                    res
+                }
+                Err(e) => format!("Connect error: {}", e),
+            };
+            let _ = tx.send(BgMessage::McpTested { name, status });
+        });
     }
 
     pub fn reload_preset_suites(&mut self) {
@@ -1156,6 +1216,9 @@ impl DashboardApp {
                             }
                         }
                     }
+                }
+                BgMessage::McpTested { name, status } => {
+                    self.setup.mcp_probe_status.insert(name, status);
                 }
                 BgMessage::Runner(ev) => self.handle_runner_event(ev),
             }

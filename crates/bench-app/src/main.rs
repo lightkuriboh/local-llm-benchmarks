@@ -307,7 +307,8 @@ fn main() -> Result<()> {
         | Commands::Show { .. }
         | Commands::Annotate { .. }
         | Commands::Annotations { .. }
-        | Commands::ImportDataset { .. } => resolve_dashboard_data_dir(cli.data_dir.as_deref()),
+        | Commands::ImportDataset { .. }
+        | Commands::McpServe => resolve_dashboard_data_dir(cli.data_dir.as_deref()),
         _ => cli.data_dir.unwrap_or_else(default_data_dir),
     };
     std::fs::create_dir_all(&data_dir)?;

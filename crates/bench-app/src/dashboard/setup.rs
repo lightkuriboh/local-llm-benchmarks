@@ -8,8 +8,8 @@ use anyhow::{anyhow, Result};
 use bench_core::{
     default_gpu_configs_for_hardware, merge_prompt_suites, BenchmarkPlan, DiscoveredModel,
     EngineRecipe, GpuRunConfig, GpuSnapshot, HarnessConfig, HarnessKind, LlamaCppRecipe,
-    ModelPathRoots, ModelTarget, PromptItem, PromptSuite, SamplingParams, WorkspaceLayout,
-    DEFAULT_SYSTEM_PROMPT,
+    McpServerConfig, ModelPathRoots, ModelTarget, PromptItem, PromptSuite, SamplingParams,
+    WorkspaceLayout, DEFAULT_SYSTEM_PROMPT,
 };
 use bench_harness::{default_harness_presets, detect_harness_availability, HarnessAvailability};
 use eframe::egui::{self, RichText};
@@ -149,6 +149,15 @@ pub struct SetupState {
     pub new_h_timeout: u64,
     pub new_h_mcp: bool,
     pub new_h_notes: String,
+
+    // MCP Servers (external stdio servers injected into direct/agentic runs)
+    pub mcp_servers: Vec<McpServerConfig>,
+    pub new_mcp_name: String,
+    pub new_mcp_cmd: String,
+    pub new_mcp_args: String,
+    pub new_mcp_env: String,
+    pub mcp_probe_status: BTreeMap<String, String>,
+    pub mcp_server_snippet: String,
 
     // Active runner state
     pub is_running: bool,
@@ -294,6 +303,13 @@ impl SetupState {
             new_h_timeout: 300,
             new_h_mcp: true,
             new_h_notes: String::new(),
+            mcp_servers: Vec::new(),
+            new_mcp_name: String::new(),
+            new_mcp_cmd: String::new(),
+            new_mcp_args: String::new(),
+            new_mcp_env: String::new(),
+            mcp_probe_status: BTreeMap::new(),
+            mcp_server_snippet: build_mcp_server_snippet(data_dir),
             is_running: false,
             cancel_flag: Arc::new(AtomicBool::new(false)),
             progress_step: 0,
@@ -621,7 +637,7 @@ impl SetupState {
             suite,
             targets,
             harnesses,
-            mcp_servers: Vec::new(),
+            mcp_servers: self.mcp_servers.clone(),
             iterations,
             warmup_runs: self.warmup_runs,
             cooldown_ms: self.cooldown_ms,
@@ -812,6 +828,35 @@ fn non_empty_path(s: &str) -> Option<PathBuf> {
     }
 }
 
+fn build_mcp_server_snippet(data_dir: &Path) -> String {
+    let exe_cmd = std::env::current_exe()
+        .ok()
+        .and_then(|p| {
+            p.parent().map(|dir| {
+                let cli = dir.join("llm-bench");
+                if cli.is_file() {
+                    cli.to_string_lossy().into_owned()
+                } else {
+                    "llm-bench".to_string()
+                }
+            })
+        })
+        .unwrap_or_else(|| "llm-bench".to_string());
+    let abs_data = std::fs::canonicalize(data_dir)
+        .unwrap_or_else(|_| data_dir.to_path_buf())
+        .to_string_lossy()
+        .into_owned();
+    let val = serde_json::json!({
+        "mcpServers": {
+            "llm-bench": {
+                "command": exe_cmd,
+                "args": ["--data-dir", abs_data, "mcp-serve"]
+            }
+        }
+    });
+    serde_json::to_string_pretty(&val).unwrap_or_default()
+}
+
 fn quote_arg(s: &str) -> String {
     if !s.is_empty()
         && s.bytes()
@@ -838,6 +883,10 @@ pub fn show(app: &mut DashboardApp, ui: &mut egui::Ui) {
     let mut do_probe_harnesses = false;
     let mut do_save_harness = false;
     let mut delete_harness_name: Option<String> = None;
+    let mut do_add_mcp = false;
+    let mut toggle_mcp: Option<McpServerConfig> = None;
+    let mut test_mcp: Option<McpServerConfig> = None;
+    let mut delete_mcp_name: Option<String> = None;
     let mut pick_file: Option<(FilePickTarget, &'static str, bool)> = None;
 
     // Persistent top Launch & Live Monitor Card
@@ -1635,6 +1684,121 @@ pub fn show(app: &mut DashboardApp, ui: &mut egui::Ui) {
                         });
                     });
             });
+
+            ui.add_space(8.0);
+
+            // SECTION 6: MCP SERVERS (BUILT-IN SERVER SNIPPET & EXTERNAL TOOL INJECTION)
+            theme::card_frame().show(ui, |ui| {
+                let enabled_mcp_n = app.setup.mcp_servers.iter().filter(|s| s.enabled).count();
+                let hdr = if app.setup.mcp_servers.is_empty() {
+                    "6. MCP Servers (Built-in Server & External Tool Injection)".to_string()
+                } else {
+                    format!(
+                        "6. MCP Servers ({}/{} enabled for tool injection)",
+                        enabled_mcp_n,
+                        app.setup.mcp_servers.len()
+                    )
+                };
+                egui::CollapsingHeader::new(RichText::new(hdr).strong())
+                    .id_salt("sec_mcp_servers")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new("Built-in MCP stdio server (13 tools, 4 resources) — paste into Zed, OpenCode, Claude Code, Goose, or Antigravity:")
+                                    .small()
+                                    .color(TEXT_MUTED),
+                            );
+                            if ui.small_button("Copy JSON").clicked() {
+                                ui.ctx().copy_text(app.setup.mcp_server_snippet.clone());
+                                app.setup.feedback = "Copied llm-bench MCP server JSON config to clipboard.".into();
+                            }
+                        });
+                        ui.add(
+                            egui::TextEdit::multiline(&mut app.setup.mcp_server_snippet.as_str())
+                                .desired_rows(6)
+                                .font(egui::TextStyle::Monospace)
+                                .desired_width(f32::INFINITY),
+                        );
+
+                        ui.add_space(6.0);
+                        ui.add_enabled_ui(!locked, |ui| {
+                            ui.label(
+                                RichText::new("External MCP Servers (injected into `direct` tool-calling trials and MCP-capable harnesses):")
+                                    .small()
+                                    .strong(),
+                            );
+                            if app.setup.mcp_servers.is_empty() {
+                                ui.label(
+                                    RichText::new("No external MCP servers configured yet.")
+                                        .small()
+                                        .color(TEXT_MUTED),
+                                );
+                            } else {
+                                for srv in &app.setup.mcp_servers {
+                                    ui.horizontal_wrapped(|ui| {
+                                        let mut enabled = srv.enabled;
+                                        if ui.checkbox(&mut enabled, RichText::new(&srv.name).small().strong()).changed() {
+                                            let mut updated = srv.clone();
+                                            updated.enabled = enabled;
+                                            toggle_mcp = Some(updated);
+                                        }
+                                        ui.label(
+                                            RichText::new(format!("{} {}", srv.command, srv.args.join(" ")))
+                                                .small()
+                                                .monospace()
+                                                .color(TEXT_MUTED),
+                                        );
+                                        if ui.small_button("Test").clicked() {
+                                            test_mcp = Some(srv.clone());
+                                        }
+                                        if ui.add(egui::Button::new(RichText::new("Delete").small().color(ACCENT_RED)).small()).clicked() {
+                                            delete_mcp_name = Some(srv.name.clone());
+                                        }
+                                        if let Some(st) = app.setup.mcp_probe_status.get(&srv.name) {
+                                            let col = if st.starts_with("OK") {
+                                                ACCENT_GREEN
+                                            } else if st.starts_with("Testing") {
+                                                ACCENT_CYAN
+                                            } else {
+                                                ACCENT_RED
+                                            };
+                                            ui.label(RichText::new(st).small().color(col));
+                                        }
+                                    });
+                                }
+                            }
+                            ui.add_space(4.0);
+                            egui::Grid::new("new_mcp_grid")
+                                .num_columns(2)
+                                .spacing([8.0, 4.0])
+                                .show(ui, |ui| {
+                                    ui.label("Name:");
+                                    ui.add(egui::TextEdit::singleline(&mut app.setup.new_mcp_name).hint_text("e.g. filesystem").desired_width(180.0));
+                                    ui.end_row();
+                                    ui.label("Command:");
+                                    ui.add(egui::TextEdit::singleline(&mut app.setup.new_mcp_cmd).hint_text("e.g. npx or /path/to/server").desired_width(280.0));
+                                    ui.end_row();
+                                    ui.label("Args:");
+                                    ui.add(egui::TextEdit::singleline(&mut app.setup.new_mcp_args).hint_text("space-separated arguments").desired_width(340.0));
+                                    ui.end_row();
+                                    ui.label("Env (opt):");
+                                    ui.add(egui::TextEdit::multiline(&mut app.setup.new_mcp_env).hint_text("KEY=VALUE (one per line)").desired_rows(2).desired_width(340.0));
+                                    ui.end_row();
+                                });
+                            if ui
+                                .add_enabled(
+                                    !app.setup.new_mcp_name.trim().is_empty()
+                                        && !app.setup.new_mcp_cmd.trim().is_empty(),
+                                    egui::Button::new("+ Add MCP Server").small(),
+                                )
+                                .clicked()
+                            {
+                                do_add_mcp = true;
+                            }
+                        });
+                    });
+            });
         });
 
     // Dispatch actions
@@ -1727,6 +1891,46 @@ pub fn show(app: &mut DashboardApp, ui: &mut egui::Ui) {
     }
     if let Some(name) = delete_harness_name {
         app.delete_custom_harness(&name);
+    }
+    if do_add_mcp {
+        let name = app.setup.new_mcp_name.trim().to_string();
+        let command = app.setup.new_mcp_cmd.trim().to_string();
+        let args: Vec<String> = app
+            .setup
+            .new_mcp_args
+            .split_whitespace()
+            .map(String::from)
+            .collect();
+        let mut env = BTreeMap::new();
+        for line in app.setup.new_mcp_env.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                let kk = k.trim();
+                if !kk.is_empty() {
+                    env.insert(kk.to_string(), v.trim().to_string());
+                }
+            }
+        }
+        let cfg = McpServerConfig {
+            name,
+            command,
+            args,
+            env,
+            enabled: true,
+        };
+        app.save_mcp_server(cfg);
+        app.setup.new_mcp_name.clear();
+        app.setup.new_mcp_cmd.clear();
+        app.setup.new_mcp_args.clear();
+        app.setup.new_mcp_env.clear();
+    }
+    if let Some(srv) = toggle_mcp {
+        app.save_mcp_server(srv);
+    }
+    if let Some(srv) = test_mcp {
+        app.trigger_test_mcp_server(srv);
+    }
+    if let Some(name) = delete_mcp_name {
+        app.delete_mcp_server(&name);
     }
     if let Some((target, title, dir)) = pick_file {
         app.trigger_file_pick(target, title, dir);
@@ -1941,8 +2145,17 @@ mod tests {
         s.task_mode = TaskSourceMode::Preset;
         s.selected_preset_ids.insert("saved:s1".into());
         s.selected_preset_ids.insert("saved:s2".into());
+        s.mcp_servers.push(McpServerConfig {
+            name: "demo-mcp".into(),
+            command: "llm-bench".into(),
+            args: vec!["mcp-serve".into()],
+            env: BTreeMap::new(),
+            enabled: true,
+        });
         let (merged_plan, merged_total) = s.build_plan(&gpus).unwrap();
         assert_eq!(merged_plan.suite.prompts.len(), 2);
+        assert_eq!(merged_plan.mcp_servers.len(), 1);
+        assert_eq!(merged_plan.mcp_servers[0].name, "demo-mcp");
         assert_eq!(merged_total, 6); // 1 model * 1 gpu * 1 harness * 2 prompts * 3 iters
     }
 }

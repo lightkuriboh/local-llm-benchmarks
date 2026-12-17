@@ -100,7 +100,7 @@ cp .local-bench-env.example .local-bench-env   # set local GGUF_BASE_DIR & VISIO
 python3 scripts/run_offline_rtx3090_suite.py --run-id rtx3090-full-suite --dry-run
 ./scripts/install_offline_schedule.sh rtx3090-full-suite   # arm systemd user timer for 07:30 local time
 
-# Start the built-in MCP stdio JSON-RPC 2.0 server (for Zed, OpenCode, Claude Code, Antigravity)
+# Start the built-in MCP stdio JSON-RPC 2.0 server (13 tools, 4 resources; auto-detects ./benchmark-outputs)
 cargo run --release -- mcp-serve
 ```
 
