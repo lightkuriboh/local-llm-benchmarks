@@ -1960,4 +1960,316 @@ mod tests {
         assert_eq!(refs[0].model_slug, "qwen-custom");
         assert_eq!(refs[2].engine, "ollama");
     }
+
+    /// Live end-to-end GUI functional test driven entirely by environment variables
+    /// (zero hardcoded paths). Exercises `DashboardApp::new`, Tasks Studio CRUD,
+    /// Run Setup GGUF builder (llama.cpp + Ollama ephemeral import), multi-select
+    /// suite checklist, `start_gui_benchmark()`, live `render_ui` loop, all 10 tabs,
+    /// Inspector 8 sub-views, Models 4 sub-views, Hardware replay, and annotation persistence.
+    ///
+    /// Example:
+    ///   LLM_BENCH_DATA_DIR=$PWD/benchmark-outputs \
+    ///   LLM_BENCH_GUI_E2E_GGUF=/path/to/model.gguf \
+    ///   LLM_BENCH_GUI_E2E_MMPROJ=/path/to/mmproj.gguf \
+    ///   LLM_BENCH_GUI_E2E_LABEL=ornith-1.5-9b-uncensored-q8 \
+    ///   LLM_BENCH_GUI_E2E_RUN_ID=ornith-1.5-9b-gui-test \
+    ///   LLM_BENCH_GUI_E2E_GPU_INDEX=1 \
+    ///   cargo test -p bench-app --lib -- --ignored --nocapture test_live_gui_gguf_e2e
+    #[test]
+    #[ignore = "Requires live GPU, llama-server/ollama, and LLM_BENCH_GUI_E2E_GGUF env var"]
+    fn test_live_gui_gguf_e2e() {
+        let gguf = std::env::var("LLM_BENCH_GUI_E2E_GGUF")
+            .expect("set LLM_BENCH_GUI_E2E_GGUF to run live GUI E2E test");
+        assert!(Path::new(&gguf).is_file(), "GGUF not found: {}", gguf);
+        let mmproj = std::env::var("LLM_BENCH_GUI_E2E_MMPROJ").unwrap_or_default();
+        if !mmproj.is_empty() {
+            assert!(Path::new(&mmproj).is_file(), "mmproj not found: {}", mmproj);
+        }
+        let label = std::env::var("LLM_BENCH_GUI_E2E_LABEL").unwrap_or_else(|_| "gui-e2e-model".into());
+        let run_id = std::env::var("LLM_BENCH_GUI_E2E_RUN_ID")
+            .unwrap_or_else(|_| format!("gui-e2e-{}", chrono::Local::now().format("%Y%m%d-%H%M%S")));
+        let gpu_idx: u32 = std::env::var("LLM_BENCH_GUI_E2E_GPU_INDEX")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1);
+        let engines_raw = std::env::var("LLM_BENCH_GUI_E2E_ENGINES")
+            .unwrap_or_else(|_| "llamacpp,ollama".into());
+        let engines: Vec<String> = engines_raw
+            .split(',')
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let suites_raw = std::env::var("LLM_BENCH_GUI_E2E_SUITES").unwrap_or_else(|_| {
+            "file:rtx3090_text_long.toml,file:rtx3090_vision.toml.template".into()
+        });
+        let suite_ids: Vec<String> = suites_raw
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let ctx_size: u32 = std::env::var("LLM_BENCH_GUI_E2E_CTX")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(32768);
+        let max_tokens: u32 = std::env::var("LLM_BENCH_GUI_E2E_MAX_TOKENS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(2048);
+
+        let data_dir = bench_core::resolve_dashboard_data_dir(
+            std::env::var_os("LLM_BENCH_DATA_DIR")
+                .map(PathBuf::from)
+                .as_deref(),
+        );
+        println!("[GUI-E2E] data_dir = {}", data_dir.display());
+        let store = BenchmarkStore::open(data_dir.join("benchmarks.db")).expect("open store");
+        let monitor = Arc::new(HardwareMonitor::new());
+        let rt = Arc::new(tokio::runtime::Runtime::new().expect("tokio rt"));
+
+        let cfg = DashboardConfig {
+            data_dir: data_dir.clone(),
+            ollama_url: "http://127.0.0.1:11434".into(),
+            initial_run_id: None,
+            refresh_secs: 60,
+            exit_after_frames: None,
+        };
+        let mut app = DashboardApp::new(rt, store.clone(), monitor, cfg);
+        let ctx = egui::Context::default();
+        theme::install_unicode_fonts(&ctx);
+        theme::apply_dashboard_theme(&ctx);
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1480.0, 940.0),
+            )),
+            ..Default::default()
+        };
+
+        // 1. Wait briefly for initial async snapshot, power limits, and Ollama discovery
+        let t_init = Instant::now();
+        while t_init.elapsed() < Duration::from_secs(15) {
+            app.drain_messages();
+            app.drain_hardware();
+            let _ = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+            if !app.is_syncing && !app.power_limits.is_empty() && !app.setup.discovery_busy {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        println!(
+            "[GUI-E2E] init complete: {} runs, {} presets, {} power_limits, {} ollama models",
+            app.runs.len(),
+            app.setup.preset_suites.len(),
+            app.power_limits.len(),
+            app.setup.discovered_models.len()
+        );
+        for pl in &app.power_limits {
+            println!(
+                "  GPU {}: {} (cur={:?}W, def={:?}W, supported={})",
+                pl.index, pl.name, pl.current_limit_w, pl.default_limit_w, pl.supported
+            );
+        }
+
+        // 2. Functional-test Tasks Studio CRUD + annotation + TOML/JSONL export
+        let mut tmp_suite = bench_core::starter_agentic_suite("_e2e_tmp_suite", "E2E Temp Suite");
+        tmp_suite.prompts[0].rating = 4;
+        tmp_suite.prompts[0].notes = "Temp annotation check".into();
+        tmp_suite.prompts[0].tags = vec!["e2e".into(), "agentic".into()];
+        let saved_sid = app
+            .save_prompt_suite(tmp_suite.clone(), None)
+            .expect("save temp suite");
+        assert!(
+            app.setup
+                .preset_suites
+                .iter()
+                .any(|p| p.id == format!("saved:{}", saved_sid)),
+            "saved suite missing from preset_suites"
+        );
+        app.tasks.load_draft_new(tmp_suite);
+        let exp_toml = std::env::temp_dir().join("llm_bench_e2e_tmp.toml");
+        let exp_jsonl = std::env::temp_dir().join("llm_bench_e2e_tmp.jsonl");
+        app.tasks.export_current_toml(&exp_toml);
+        app.tasks.export_current_jsonl(&exp_jsonl);
+        assert!(exp_toml.is_file() && exp_jsonl.is_file(), "export files missing");
+        app.active_tab = DashboardTab::Tasks;
+        let _ = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+        app.delete_prompt_suite(&saved_sid);
+        let _ = std::fs::remove_file(&exp_toml);
+        let _ = std::fs::remove_file(&exp_jsonl);
+        println!("[GUI-E2E] Tasks Studio CRUD + export + delete OK");
+
+        // 3. Configure Run Setup using the exact GUI builder path
+        app.active_tab = DashboardTab::Setup;
+        app.setup.selected_ollama_models.clear();
+        app.setup.selected_ollama_as_llama.clear();
+        app.setup.selected_saved_ids.clear();
+        app.setup.run_name = format!("GUI E2E: {}", label);
+        app.setup.run_id_override = run_id.clone();
+        app.setup.resume = true;
+        app.setup.retry_failed = false;
+        app.setup.iterations = 1;
+        app.setup.warmup_runs = 0;
+        app.setup.cooldown_ms = 2000;
+        app.setup.temperature = 0.6;
+        app.setup.top_p = 0.95;
+        app.setup.max_tokens = max_tokens;
+        app.setup.llama_ctx = ctx_size;
+        app.setup.llama_ngl = 99;
+        app.setup.llama_fa = "on".into();
+        app.setup.llama_ctk = "f16".into();
+        app.setup.llama_ctv = "f16".into();
+        app.setup.ollama_isolated = true;
+        app.setup.ollama_flush = true;
+        app.setup.draft_label = label.clone();
+        app.setup.draft_config_name = "default".into();
+        app.setup.draft_gguf_path = gguf.clone();
+        app.setup.draft_mmproj_path = mmproj.clone();
+        app.setup.draft_spec_path.clear();
+        app.setup.draft_vision = !mmproj.is_empty();
+        app.setup.draft_delete_after_import = true;
+
+        for eng in &engines {
+            app.setup.draft_engine = match eng.as_str() {
+                "llamacpp" => DraftEngineChoice::LlamaCpp,
+                "ollama" => DraftEngineChoice::OllamaImport,
+                other => panic!("unsupported engine '{}'", other),
+            };
+            let target = app.setup.build_draft_target().expect("build draft target");
+            app.save_custom_target(target);
+            println!("[GUI-E2E] saved target: {}", app.setup.feedback);
+        }
+
+        // Select ONLY the requested single GPU
+        let gpu_profile = app
+            .setup
+            .available_gpu_profiles
+            .iter()
+            .find(|p| p.mode == bench_core::GpuSelectionMode::Single && p.gpu_indices == vec![gpu_idx])
+            .cloned()
+            .unwrap_or_else(|| panic!("No single-GPU profile for index {}", gpu_idx));
+        app.setup.selected_gpu_profiles.clear();
+        app.setup.selected_gpu_profiles.insert(gpu_profile.profile_name.clone());
+        app.setup.custom_gpu_spec.clear();
+        println!("[GUI-E2E] selected GPU profile: {}", gpu_profile.profile_name);
+
+        // Multi-select requested preset suites
+        app.setup.task_mode = setup::TaskSourceMode::Preset;
+        app.setup.selected_preset_ids.clear();
+        for sid in &suite_ids {
+            let p = app
+                .setup
+                .preset_suites
+                .iter()
+                .find(|p| &p.id == sid)
+                .unwrap_or_else(|| panic!("Preset suite '{}' not found", sid));
+            assert!(
+                !p.is_vision_template || p.missing_env_hint.is_none(),
+                "Vision preset '{}' missing VISION_IMAGE_DIR",
+                sid
+            );
+            app.setup.selected_preset_ids.insert(sid.clone());
+        }
+        app.setup.selected_harnesses.clear();
+        app.setup.selected_harnesses.insert("direct".into());
+
+        let (m_n, g_n, h_n, p_n, total_steps) = app.setup.matrix_counts();
+        println!(
+            "[GUI-E2E] matrix: {} model x {} GPU x {} harness x {} prompt = {} steps",
+            m_n, g_n, h_n, p_n, total_steps
+        );
+        assert_eq!(m_n, engines.len());
+        assert_eq!(g_n, 1);
+        assert!(total_steps > 0);
+        let _ = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+
+        // 4. Launch directly via `start_gui_benchmark()` and render live frames
+        app.start_gui_benchmark();
+        assert!(
+            app.setup.is_running,
+            "start_gui_benchmark did not start: {}",
+            app.setup.feedback
+        );
+        let mut printed_logs = 0usize;
+        let t_run = Instant::now();
+        let timeout = Duration::from_secs(45 * 60);
+        while app.setup.is_running {
+            assert!(t_run.elapsed() < timeout, "GUI E2E run timed out after 45m");
+            app.drain_messages();
+            app.drain_hardware();
+            while printed_logs < app.setup.event_log.len() {
+                if let Some(line) = app.setup.event_log.get(printed_logs) {
+                    println!("[{:>6.1}s] {}", t_run.elapsed().as_secs_f64(), line);
+                }
+                printed_logs += 1;
+            }
+            let _ = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        // Flush any remaining logs
+        app.drain_messages();
+        while printed_logs < app.setup.event_log.len() {
+            if let Some(line) = app.setup.event_log.get(printed_logs) {
+                println!("[{:>6.1}s] {}", t_run.elapsed().as_secs_f64(), line);
+            }
+            printed_logs += 1;
+        }
+        println!("[GUI-E2E] benchmark finished: {}", app.setup.active_banner);
+
+        // 5. Wait for automatic SnapshotLoaded of the new run
+        let t_snap = Instant::now();
+        while t_snap.elapsed() < Duration::from_secs(30) {
+            app.drain_messages();
+            let _ = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+            if app.snapshot.run_id == run_id && !app.is_syncing {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(app.snapshot.run_id, run_id, "auto-selected run mismatch");
+        println!(
+            "[GUI-E2E] snapshot loaded: jobs={}, trials={}, model_paths={}, run_configs={}",
+            app.snapshot.jobs.len(),
+            app.snapshot.trial_index.len(),
+            app.snapshot.model_paths.len(),
+            app.snapshot.run_configs.len()
+        );
+        for j in &app.snapshot.jobs {
+            println!(
+                "  JOB {} | {} | {} | status={} | dec={:.1} t/s | pre={:.0} t/s | ttft={:.0} ms | vram={:.0} MiB | non_sel_d={:?} | {}/{}",
+                j.model_slug, j.engine, j.suite, j.status, j.decode_tps, j.prefill_tps,
+                j.ttft_ms, j.peak_vram_mib, j.non_sel_vram_delta, j.trials_succeeded, j.trials_attempted
+            );
+        }
+        assert_eq!(app.snapshot.trial_index.len(), total_steps);
+
+        // 6. Exercise all 10 tabs, Inspector 8 file sub-tabs, Models 4 sub-tabs, and annotation persistence
+        for tab in DashboardTab::ALL {
+            app.active_tab = tab;
+            let out = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+            assert!(!out.shapes.is_empty(), "Tab {:?} rendered empty", tab);
+        }
+        app.active_tab = DashboardTab::Inspector;
+        for ftab in inspector::InspectorFileTab::ALL {
+            app.inspector.active_file_tab = ftab;
+            app.inspector.invalidate_file_cache();
+            let _ = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+        }
+        app.open_model_config(label.clone(), Some("llamacpp".into()));
+        for mtab in [
+            ModelDetailTab::RunConfig,
+            ModelDetailTab::Paths,
+            ModelDetailTab::RawConfig,
+            ModelDetailTab::SuiteRuns,
+        ] {
+            app.mod_detail_tab = mtab;
+            let _ = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+        }
+        app.save_result_annotation("run", "run", 5, "GUI E2E verified", "e2e");
+        assert_eq!(store.list_result_annotations(&run_id, Some(5)).unwrap().len(), 1);
+        app.save_result_annotation("run", "run", 0, "", "");
+        assert_eq!(store.list_result_annotations(&run_id, None).unwrap().len(), 0);
+        println!("[GUI-E2E] all 10 tabs + Inspector 8 sub-views + Models 4 sub-views + annotation roundtrip OK");
+
+        app.hw_poll_stop.store(true, Ordering::Relaxed);
+    }
 }
