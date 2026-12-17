@@ -2,7 +2,8 @@ use crate::BenchmarkRunner;
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use bench_core::{
-    aggregate_trials, default_gpu_configs_for_hardware, tuning_gpu_configs_for_hardware,
+    aggregate_trials, canonical_annotation_key, default_gpu_configs_for_hardware,
+    export_suite_toml, import_dataset_file, resolve_result_dir, tuning_gpu_configs_for_hardware,
     EngineRecipe, GpuRunConfig, LlamaCppRecipe, MlxRecipe, ModelTarget, PromptItem, PromptSuite,
     SamplingParams, VllmRecipe, DEFAULT_SYSTEM_PROMPT,
 };
@@ -138,8 +139,33 @@ impl McpBenchmarkBackend for RunnerMcpBackend {
             })
             .unwrap_or_default();
 
-        if models.is_empty() || prompts_raw.is_empty() {
-            return Err(anyhow!("`models` and `prompts` must be non-empty arrays"));
+        let suite_id = args
+            .get("suite_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let run_id_override = args
+            .get("run_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let mmproj_path = args
+            .get("mmproj")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from);
+        let ctx_size = args
+            .get("ctx_size")
+            .and_then(|v| v.as_u64())
+            .map(|n| n.max(256) as u32);
+
+        if models.is_empty() || (prompts_raw.is_empty() && suite_id.is_none()) {
+            return Err(anyhow!(
+                "`models` must be non-empty, and either `prompts` or `suite_id` must be provided"
+            ));
         }
 
         let max_tokens = args
@@ -226,6 +252,12 @@ impl McpBenchmarkBackend for RunnerMcpBackend {
                         let mut t = ModelTarget::ollama(&m, "default");
                         if let EngineRecipe::Ollama(ref mut r) = t.recipe {
                             r.base_url = self.ollama_url.clone();
+                            if let Some(c) = ctx_size {
+                                r.num_ctx = Some(c);
+                            }
+                            if let Some(ref mm) = mmproj_path {
+                                r.import_mmproj_path = Some(mm.clone());
+                            }
                         }
                         t
                     }
@@ -238,10 +270,16 @@ impl McpBenchmarkBackend for RunnerMcpBackend {
                         } else {
                             format!("ollama://{}", m)
                         };
-                        let recipe = LlamaCppRecipe {
+                        let mut recipe = LlamaCppRecipe {
                             model_source,
                             ..Default::default()
                         };
+                        if let Some(c) = ctx_size {
+                            recipe.ctx_size = c;
+                        }
+                        if let Some(ref mm) = mmproj_path {
+                            recipe.mmproj_path = Some(mm.clone());
+                        }
                         ModelTarget::llamacpp(m.clone(), "mcp-llamacpp", recipe)
                     }
                     "vllm" => {
@@ -318,13 +356,30 @@ impl McpBenchmarkBackend for RunnerMcpBackend {
             .collect();
 
         let store = self.runner.store().clone();
-        let (saved_harnesses, saved_mcp) = tokio::task::spawn_blocking(move || {
+        let (saved_harnesses, saved_mcp, saved_suites) = tokio::task::spawn_blocking(move || {
             (
                 store.load_saved_harnesses().unwrap_or_default(),
                 store.load_saved_mcp_servers().unwrap_or_default(),
+                store.load_saved_suites().unwrap_or_default(),
             )
         })
         .await?;
+
+        let suite = if let Some(sid) = suite_id {
+            saved_suites
+                .into_iter()
+                .find(|s| s.id == sid)
+                .ok_or_else(|| anyhow!("Saved suite '{}' not found in SQLite", sid))?
+        } else {
+            PromptSuite {
+                id: "mcp-suite".into(),
+                name: "MCP Suite".into(),
+                description: "Triggered via MCP run_benchmark tool".into(),
+                system_prompt_template: system_prompt,
+                skill_files: Vec::new(),
+                prompts,
+            }
+        };
 
         let mut all_harnesses = default_harness_presets();
         for s in saved_harnesses {
@@ -345,14 +400,7 @@ impl McpBenchmarkBackend for RunnerMcpBackend {
 
         let plan = bench_core::BenchmarkPlan {
             run_name,
-            suite: PromptSuite {
-                id: "mcp-suite".into(),
-                name: "MCP Suite".into(),
-                description: "Triggered via MCP run_benchmark tool".into(),
-                system_prompt_template: system_prompt,
-                skill_files: Vec::new(),
-                prompts,
-            },
+            suite,
             targets,
             harnesses: vec![harness],
             mcp_servers: saved_mcp,
@@ -361,7 +409,7 @@ impl McpBenchmarkBackend for RunnerMcpBackend {
             cooldown_ms: 500,
             telemetry_interval_ms: 250,
             notes: "MCP invocation".into(),
-            run_id_override: None,
+            run_id_override,
             workspace_layout: bench_core::WorkspaceLayout::Hierarchical,
             resume_from_checkpoint: false,
             retry_failed_on_resume: false,
@@ -384,16 +432,47 @@ impl McpBenchmarkBackend for RunnerMcpBackend {
         Ok(json!({ "runs": runs }))
     }
 
-    async fn get_run_metrics(&self, run_id: &str) -> Result<Value> {
+    async fn get_run_metrics(&self, run_id: &str, include_trials: bool) -> Result<Value> {
         let store = self.runner.store().clone();
         let rid = run_id.to_string();
-        let trials = tokio::task::spawn_blocking(move || store.get_trials_for_run(&rid)).await??;
+        let (trials, suite_jobs, coding_count, if_summaries, annotations_count) =
+            tokio::task::spawn_blocking(move || -> Result<_> {
+                let trials = store.get_trials_for_run(&rid)?;
+                let suite_jobs = store.get_suite_jobs(&rid).unwrap_or_default();
+                let coding_count = store
+                    .get_coding_verifications(&rid)
+                    .map(|v| v.len())
+                    .unwrap_or(0);
+                let if_summaries = store.get_if_eval_summaries(&rid).unwrap_or_default();
+                let annotations_count = store
+                    .list_result_annotations(&rid, None)
+                    .map(|v| v.len())
+                    .unwrap_or(0);
+                Ok((
+                    trials,
+                    suite_jobs,
+                    coding_count,
+                    if_summaries,
+                    annotations_count,
+                ))
+            })
+            .await??;
+        let trial_count = trials.len();
         let aggregated = aggregate_trials(&trials);
-        Ok(json!({
+        let mut obj = json!({
             "run_id": run_id,
+            "trial_count": trial_count,
+            "suite_job_count": suite_jobs.len(),
+            "coding_count": coding_count,
+            "annotations_count": annotations_count,
             "aggregated": aggregated,
-            "trials": trials,
-        }))
+            "suite_jobs": suite_jobs,
+            "if_eval_summaries": if_summaries,
+        });
+        if include_trials {
+            obj["trials"] = serde_json::to_value(&trials)?;
+        }
+        Ok(obj)
     }
 
     async fn compare_runs(&self, run_ids: Vec<String>) -> Result<Value> {
@@ -417,23 +496,45 @@ impl McpBenchmarkBackend for RunnerMcpBackend {
     async fn inspect_output(&self, trial_id: &str, include_response: bool) -> Result<Value> {
         let store = self.runner.store().clone();
         let tid = trial_id.to_string();
-        let trial = tokio::task::spawn_blocking(move || store.get_trial_by_id(&tid))
-            .await??
-            .ok_or_else(|| anyhow!("Trial '{}' not found", trial_id))?;
+        let data_dir = self.runner.data_dir().clone();
+        let (trial, annotation, ann_key) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let trial = store
+                .get_trial_by_id(&tid)?
+                .ok_or_else(|| anyhow!("Trial '{}' not found", tid))?;
+            let run_dir = data_dir.join("runs").join(&trial.run_id);
+            let raw_out = trial.output_dir.to_string_lossy().into_owned();
+            let key = canonical_annotation_key(&trial.run_id, &run_dir, &raw_out);
+            let ann = store
+                .list_result_annotations_map(&trial.run_id)
+                .ok()
+                .and_then(|mut m| m.remove(&key));
+            Ok((trial, ann, key))
+        })
+        .await??;
+
+        let run_dir = self.runner.data_dir().join("runs").join(&trial.run_id);
+        let resolved_dir = resolve_result_dir(
+            &trial.run_id,
+            &run_dir,
+            &trial.output_dir.to_string_lossy(),
+        );
         let response_text = if include_response {
-            read_capped_text(&trial.output_dir.join("response.md")).await
+            read_capped_text(&resolved_dir.join("response.md")).await
         } else {
             None
         };
-        let prompt_text = read_capped_text(&trial.output_dir.join("prompt.md")).await;
-        let proxy_trace = read_capped_text(&trial.output_dir.join("proxy_trace.jsonl")).await;
+        let prompt_text = read_capped_text(&resolved_dir.join("prompt.md")).await;
+        let proxy_trace = read_capped_text(&resolved_dir.join("proxy_trace.jsonl")).await;
 
         Ok(json!({
             "trial_id": trial.id,
+            "run_id": trial.run_id,
+            "annotation_key": ann_key,
+            "annotation": annotation,
             "model_id": trial.model_id,
             "config_name": trial.config_name,
             "harness_name": trial.harness_name,
-            "output_dir": trial.output_dir,
+            "output_dir": resolved_dir,
             "workspace_dir": trial.workspace_dir,
             "files_created": trial.files_created,
             "metrics": trial.metrics,
@@ -441,6 +542,139 @@ impl McpBenchmarkBackend for RunnerMcpBackend {
             "prompt_md": prompt_text,
             "response_md": response_text,
             "proxy_trace_jsonl": proxy_trace,
+        }))
+    }
+
+    async fn list_suites(&self) -> Result<Value> {
+        let store = self.runner.store().clone();
+        let suites = tokio::task::spawn_blocking(move || store.load_saved_suites())
+            .await?
+            .unwrap_or_default();
+        let summary: Vec<Value> = suites
+            .into_iter()
+            .map(|s| {
+                let agentic_count = s.prompts.iter().filter(|p| p.is_agentic).count();
+                json!({
+                    "id": s.id,
+                    "name": s.name,
+                    "description": s.description,
+                    "prompt_count": s.prompts.len(),
+                    "agentic_count": agentic_count,
+                })
+            })
+            .collect();
+        Ok(json!({ "suites": summary }))
+    }
+
+    async fn import_dataset(&self, args: Value) -> Result<Value> {
+        let file = args
+            .get("file")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow!("Missing required argument `file`"))?
+            .to_string();
+        let name = args
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(String::from);
+        let save = args.get("save").and_then(|v| v.as_bool()).unwrap_or(false);
+        let out_toml = args
+            .get("out_toml")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from);
+        let store = self.runner.store().clone();
+        let res = tokio::task::spawn_blocking(move || -> Result<Value> {
+            let suite = import_dataset_file(Path::new(&file), name.as_deref())?;
+            if save {
+                store.save_config("prompt_suite", &suite.id, &suite)?;
+            }
+            if let Some(ref out) = out_toml {
+                export_suite_toml(&suite, out)?;
+            }
+            Ok(json!({
+                "id": suite.id,
+                "name": suite.name,
+                "prompt_count": suite.prompts.len(),
+                "agentic_count": suite.prompts.iter().filter(|p| p.is_agentic).count(),
+                "saved_to_sqlite": save,
+                "out_toml": out_toml,
+            }))
+        })
+        .await??;
+        Ok(res)
+    }
+
+    async fn annotate_result(&self, args: Value) -> Result<Value> {
+        let run_id = args
+            .get("run_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow!("Missing required argument `run_id`"))?
+            .to_string();
+        let target_key = args
+            .get("target_key")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow!("Missing required argument `target_key`"))?
+            .to_string();
+        let stars = args
+            .get("stars")
+            .and_then(|v| v.as_u64())
+            .map(|n| n.min(5) as u8);
+        let note = args.get("note").and_then(|v| v.as_str()).map(String::from);
+        let tags = args.get("tags").and_then(|v| v.as_str()).map(String::from);
+        let kind = args.get("kind").and_then(|v| v.as_str()).map(String::from);
+        let store = self.runner.store().clone();
+        let data_dir = self.runner.data_dir().clone();
+        let res = tokio::task::spawn_blocking(move || -> Result<Value> {
+            let run_dir = data_dir.join("runs").join(&run_id);
+            let key = canonical_annotation_key(&run_id, &run_dir, &target_key);
+            let existing = store.list_result_annotations_map(&run_id)?.remove(&key);
+            let final_stars = stars
+                .or_else(|| existing.as_ref().map(|a| a.stars))
+                .unwrap_or(0);
+            let final_note = note
+                .or_else(|| existing.as_ref().map(|a| a.note.clone()))
+                .unwrap_or_default();
+            let final_tags = tags
+                .or_else(|| existing.as_ref().map(|a| a.tags.clone()))
+                .unwrap_or_default();
+            let final_kind = kind
+                .or_else(|| existing.as_ref().map(|a| a.target_kind.clone()))
+                .unwrap_or_else(|| if key == "run" { "run".into() } else { "trial".into() });
+            let saved = store.upsert_result_annotation(
+                &run_id,
+                &key,
+                &final_kind,
+                final_stars,
+                &final_note,
+                &final_tags,
+            )?;
+            Ok(json!({
+                "run_id": run_id,
+                "target_key": key,
+                "cleared": saved.is_none(),
+                "annotation": saved,
+            }))
+        })
+        .await??;
+        Ok(res)
+    }
+
+    async fn list_annotations(&self, run_id: &str, min_stars: Option<u8>) -> Result<Value> {
+        let store = self.runner.store().clone();
+        let rid = run_id.to_string();
+        let rows = tokio::task::spawn_blocking(move || {
+            store.list_result_annotations(&rid, min_stars)
+        })
+        .await??;
+        Ok(json!({
+            "run_id": run_id,
+            "count": rows.len(),
+            "annotations": rows,
         }))
     }
 }

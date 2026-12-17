@@ -1556,14 +1556,38 @@ for line in sys.stdin:
         }
         assert!(got_finished);
 
-        // Test RunnerMcpBackend across all 9 MCP methods
+        // Test RunnerMcpBackend across all 13 MCP methods
         let mcp_backend = RunnerMcpBackend::new(Arc::new(runner), base_url.clone());
         assert!(mcp_backend.list_models(None).await.is_ok());
         assert!(mcp_backend.get_hardware_status().await.is_ok());
         assert!(mcp_backend.list_recipes().await.is_ok());
         assert!(mcp_backend.list_harnesses().await.is_ok());
         assert!(mcp_backend.list_runs(10).await.is_ok());
-        assert!(mcp_backend.get_run_metrics(&report.run.id).await.is_ok());
+        assert!(mcp_backend.get_run_metrics(&report.run.id, true).await.is_ok());
+        let compact = mcp_backend.get_run_metrics(&report.run.id, false).await.unwrap();
+        assert!(compact.get("trials").is_none());
+        assert!(mcp_backend.list_suites().await.is_ok());
+        assert!(mcp_backend
+            .annotate_result(json!({
+                "run_id": report.run.id,
+                "target_key": "run",
+                "stars": 5,
+                "note": "MCP annotated",
+                "tags": "unit"
+            }))
+            .await
+            .is_ok());
+        let anns = mcp_backend.list_annotations(&report.run.id, Some(4)).await.unwrap();
+        assert_eq!(anns["count"], 1);
+        let tmp_ds = std::env::temp_dir().join(format!("mcp_ds_{}.jsonl", std::process::id()));
+        std::fs::write(&tmp_ds, "{\"id\":\"m1\",\"prompt\":\"hi\"}\n").unwrap();
+        let imp = mcp_backend
+            .import_dataset(json!({"file": tmp_ds.to_string_lossy(), "save": true}))
+            .await
+            .unwrap();
+        assert_eq!(imp["prompt_count"], 1);
+        assert_eq!(imp["saved_to_sqlite"], true);
+        let _ = std::fs::remove_file(&tmp_ds);
         assert!(mcp_backend
             .compare_runs(vec![report.run.id.clone()])
             .await

@@ -15,9 +15,13 @@ pub trait McpBenchmarkBackend: Send + Sync {
     async fn list_harnesses(&self) -> Result<Value>;
     async fn run_benchmark(&self, args: Value) -> Result<Value>;
     async fn list_runs(&self, limit: usize) -> Result<Value>;
-    async fn get_run_metrics(&self, run_id: &str) -> Result<Value>;
+    async fn get_run_metrics(&self, run_id: &str, include_trials: bool) -> Result<Value>;
     async fn compare_runs(&self, run_ids: Vec<String>) -> Result<Value>;
     async fn inspect_output(&self, trial_id: &str, include_response: bool) -> Result<Value>;
+    async fn list_suites(&self) -> Result<Value>;
+    async fn import_dataset(&self, args: Value) -> Result<Value>;
+    async fn annotate_result(&self, args: Value) -> Result<Value>;
+    async fn list_annotations(&self, run_id: &str, min_stars: Option<u8>) -> Result<Value>;
 }
 
 /// Run the built-in MCP Server over stdin/stdout (newline-delimited JSON-RPC 2.0).
@@ -183,6 +187,12 @@ async fn handle_rpc_request(
                         "name": "Configured Engine Recipes",
                         "description": "Saved Ollama, llama.cpp, vLLM, and MLX recipes.",
                         "mimeType": "application/json"
+                    },
+                    {
+                        "uri": "bench://suites",
+                        "name": "Saved Task Suites & Datasets",
+                        "description": "Saved prompt suites and imported datasets stored in SQLite.",
+                        "mimeType": "application/json"
                     }
                 ]
             }
@@ -193,6 +203,7 @@ async fn handle_rpc_request(
                 "bench://hardware" => backend.get_hardware_status().await,
                 "bench://runs" => backend.list_runs(25).await,
                 "bench://recipes" => backend.list_recipes().await,
+                "bench://suites" => backend.list_suites().await,
                 other => Err(anyhow::anyhow!("Unknown resource URI: {}", other)),
             };
             match res {
@@ -252,7 +263,11 @@ async fn dispatch_tool_call(
                 .get("run_id")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| anyhow::anyhow!("Missing required argument `run_id`"))?;
-            backend.get_run_metrics(run_id).await
+            let include_trials = args
+                .get("include_trials")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            backend.get_run_metrics(run_id, include_trials).await
         }
         "compare_runs" => {
             let run_ids: Vec<String> = args
@@ -276,6 +291,20 @@ async fn dispatch_tool_call(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
             backend.inspect_output(trial_id, include_response).await
+        }
+        "list_suites" => backend.list_suites().await,
+        "import_dataset" => backend.import_dataset(args).await,
+        "annotate_result" => backend.annotate_result(args).await,
+        "list_annotations" => {
+            let run_id = args
+                .get("run_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("Missing required argument `run_id`"))?;
+            let min_stars = args
+                .get("min_stars")
+                .and_then(|v| v.as_u64())
+                .map(|n| n.min(5) as u8);
+            backend.list_annotations(run_id, min_stars).await
         }
         other => Err(anyhow::anyhow!("Unknown MCP tool '{}'", other)),
     }
@@ -317,7 +346,11 @@ fn tool_definitions() -> Value {
                     "run_name": { "type": "string" },
                     "engine": { "type": "string", "enum": ["ollama", "llamacpp", "vllm", "mlx"], "default": "ollama" },
                     "models": { "type": "array", "items": { "type": "string" }, "description": "Model IDs (Ollama tags or GGUF paths / ollama://<tag>)" },
-                    "prompts": { "type": "array", "items": { "type": "string" }, "description": "One or more prompts to run sequentially" },
+                    "prompts": { "type": "array", "items": { "type": "string" }, "description": "One or more prompts to run sequentially (required unless `suite_id` is given)" },
+                    "suite_id": { "type": "string", "description": "Optional ID of a saved prompt suite / dataset in SQLite" },
+                    "run_id": { "type": "string", "description": "Optional deterministic run ID" },
+                    "mmproj": { "type": "string", "description": "Optional mmproj GGUF path for multimodal models (llama.cpp / Ollama import)" },
+                    "ctx_size": { "type": "integer", "description": "Optional context length override (e.g. 8192, 32768)" },
                     "harness": { "type": "string", "default": "direct" },
                     "system_prompt": { "type": "string" },
                     "max_tokens": { "type": "integer", "default": 256 },
@@ -326,7 +359,7 @@ fn tool_definitions() -> Value {
                     "gpu_configs": { "type": "array", "items": { "type": "string" }, "description": "Fine-grained GPU specs (e.g. '0', '1', '0,1;split=layer;spread=true;kv=q8_0', 'cpu')" },
                     "images": { "type": "array", "items": { "type": "string" }, "description": "Optional image file paths to attach for multimodal prompts" }
                 },
-                "required": ["models", "prompts"]
+                "required": ["models"]
             }
         },
         {
@@ -339,10 +372,13 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "get_run_metrics",
-            "description": "Retrieve full per-prompt trial metrics, hardware summaries, output paths, and aggregated leaderboard for a run_id.",
+            "description": "Retrieve aggregated leaderboard, suite jobs, IF summaries, and (optionally) full per-prompt trial rows for a run_id. Set `include_trials: false` for large runs.",
             "inputSchema": {
                 "type": "object",
-                "properties": { "run_id": { "type": "string" } },
+                "properties": {
+                    "run_id": { "type": "string" },
+                    "include_trials": { "type": "boolean", "default": true }
+                },
                 "required": ["run_id"]
             }
         },
@@ -357,7 +393,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "inspect_output",
-            "description": "Inspect a trial's isolated output folder, created workspace files, and saved response.md.",
+            "description": "Inspect a trial's isolated output folder, created workspace files, saved response.md, and user annotation (stars/note/tags).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -365,6 +401,53 @@ fn tool_definitions() -> Value {
                     "include_response": { "type": "boolean", "default": true }
                 },
                 "required": ["trial_id"]
+            }
+        },
+        {
+            "name": "list_suites",
+            "description": "List saved prompt suites and imported datasets stored in SQLite (with prompt & agentic counts).",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "import_dataset",
+            "description": "Import a dataset file (.toml, .toml.template, .jsonl, .json, .csv, .tsv) into a PromptSuite, optionally saving to SQLite or writing a TOML file.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "file": { "type": "string", "description": "Path to dataset file" },
+                    "name": { "type": "string", "description": "Optional suite name override" },
+                    "save": { "type": "boolean", "default": false, "description": "Save into SQLite saved_configs" },
+                    "out_toml": { "type": "string", "description": "Optional output TOML file path" }
+                },
+                "required": ["file"]
+            }
+        },
+        {
+            "name": "annotate_result",
+            "description": "Save or clear a 0-5 star rating, note, and comma-separated tags for a run ('run') or result folder path/key in SQLite.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "run_id": { "type": "string" },
+                    "target_key": { "type": "string", "description": "'run', relative 'models/...', or full path inside the run directory" },
+                    "stars": { "type": "integer", "minimum": 0, "maximum": 5 },
+                    "note": { "type": "string" },
+                    "tags": { "type": "string", "description": "Comma-separated tags" },
+                    "kind": { "type": "string", "enum": ["run", "trial", "coding"] }
+                },
+                "required": ["run_id", "target_key"]
+            }
+        },
+        {
+            "name": "list_annotations",
+            "description": "List inspection star ratings, notes, and tags stored for a benchmark run.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "run_id": { "type": "string" },
+                    "min_stars": { "type": "integer", "minimum": 0, "maximum": 5 }
+                },
+                "required": ["run_id"]
             }
         }
     ])
@@ -396,14 +479,26 @@ mod tests {
         async fn list_runs(&self, limit: usize) -> Result<Value> {
             Ok(json!({ "limit": limit }))
         }
-        async fn get_run_metrics(&self, run_id: &str) -> Result<Value> {
-            Ok(json!({ "run_id": run_id }))
+        async fn get_run_metrics(&self, run_id: &str, include_trials: bool) -> Result<Value> {
+            Ok(json!({ "run_id": run_id, "include_trials": include_trials }))
         }
         async fn compare_runs(&self, run_ids: Vec<String>) -> Result<Value> {
             Ok(json!({ "compared": run_ids }))
         }
         async fn inspect_output(&self, trial_id: &str, include_response: bool) -> Result<Value> {
             Ok(json!({ "trial_id": trial_id, "include_response": include_response }))
+        }
+        async fn list_suites(&self) -> Result<Value> {
+            Ok(json!({ "suites": [] }))
+        }
+        async fn import_dataset(&self, args: Value) -> Result<Value> {
+            Ok(json!({ "imported": args }))
+        }
+        async fn annotate_result(&self, args: Value) -> Result<Value> {
+            Ok(json!({ "annotated": args }))
+        }
+        async fn list_annotations(&self, run_id: &str, min_stars: Option<u8>) -> Result<Value> {
+            Ok(json!({ "run_id": run_id, "min_stars": min_stars }))
         }
     }
 
@@ -424,7 +519,7 @@ mod tests {
         assert!(ping["result"].is_object());
 
         let tools = handle_rpc_request(&b, json!(3), "tools/list", json!({})).await;
-        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 9);
+        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 13);
 
         let tool_cases = [
             ("list_models", json!({"engine": "ollama"})),
@@ -433,9 +528,13 @@ mod tests {
             ("list_harnesses", json!({})),
             ("run_benchmark", json!({"models": ["m"], "prompts": ["p"]})),
             ("list_runs", json!({"limit": 5})),
-            ("get_run_metrics", json!({"run_id": "r1"})),
+            ("get_run_metrics", json!({"run_id": "r1", "include_trials": false})),
             ("compare_runs", json!({"run_ids": ["r1", "r2"]})),
             ("inspect_output", json!({"trial_id": "t1", "include_response": false})),
+            ("list_suites", json!({})),
+            ("import_dataset", json!({"file": "a.jsonl", "save": false})),
+            ("annotate_result", json!({"run_id": "r1", "target_key": "run", "stars": 5})),
+            ("list_annotations", json!({"run_id": "r1", "min_stars": 3})),
         ];
         for (name, args) in tool_cases {
             let r = handle_rpc_request(
@@ -469,8 +568,8 @@ mod tests {
 
         // Resources list & read
         let rlist = handle_rpc_request(&b, json!(20), "resources/list", json!({})).await;
-        assert_eq!(rlist["result"]["resources"].as_array().unwrap().len(), 3);
-        for uri in ["bench://hardware", "bench://runs", "bench://recipes"] {
+        assert_eq!(rlist["result"]["resources"].as_array().unwrap().len(), 4);
+        for uri in ["bench://hardware", "bench://runs", "bench://recipes", "bench://suites"] {
             let rr = handle_rpc_request(&b, json!(21), "resources/read", json!({"uri": uri})).await;
             assert_eq!(rr["result"]["contents"][0]["uri"], uri);
         }

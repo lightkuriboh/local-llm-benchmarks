@@ -107,16 +107,21 @@ Any MCP host (Zed, OpenCode, Claude Code, Goose, Antigravity) can register:
 | `get_hardware_status` | `{}` | Live per-GPU VRAM/util/power/temp/clocks + CPU/RAM/swap snapshot |
 | `list_recipes` | `{}` | All configured `llama.cpp`, `vLLM`, `MLX`, and `Ollama` recipes |
 | `list_harnesses` | `{}` | All configured harness adapters and binary availability status |
-| `run_benchmark` | `{ models: [...], prompts: [...], harness?, system_prompt?, max_tokens?, temperature? }` | Executes sequential benchmark, stores in SQLite, returns full per-trial + aggregated metrics & output folder paths |
+| `run_benchmark` | `{ models: [...], prompts?: [...], suite_id?: string, run_id?, mmproj?, ctx_size?, harness?, system_prompt?, max_tokens?, temperature?, gpu_preset?, gpu_configs?, images? }` | Executes sequential benchmark, stores in SQLite, returns full per-trial + aggregated metrics & output folder paths |
 | `list_runs` | `{ limit?: number }` | Recent benchmark runs from SQLite with summary stats |
-| `get_run_metrics` | `{ run_id: string }` | Complete per-prompt trials and aggregated metrics for a run |
+| `get_run_metrics` | `{ run_id: string, include_trials?: bool }` | Aggregated leaderboard, `suite_jobs`, `if_eval_summaries`, annotation count, and (when `include_trials` is true, default) full per-prompt trials |
 | `compare_runs` | `{ run_ids: string[] }` | Cross-run / cross-model comparison table (TPS, prefill, TTFT, VRAM, tok/J) |
-| `inspect_output` | `{ trial_id: string, include_response?: bool }` | Output folder path, workspace file manifest, prompt, response, and proxy trace summary |
+| `inspect_output` | `{ trial_id: string, include_response?: bool }` | Resolved output folder path, annotation (stars/note/tags), workspace file manifest, prompt, response, and proxy trace summary |
+| `list_suites` | `{}` | Saved prompt suites & imported datasets stored in SQLite (with prompt & agentic counts) |
+| `import_dataset` | `{ file: string, name?, save?: bool, out_toml? }` | Imports `.toml`, `.toml.template`, `.jsonl`, `.json`, `.csv`, or `.tsv` into a `PromptSuite`, optionally saving to SQLite or writing TOML |
+| `annotate_result` | `{ run_id: string, target_key: string, stars?: 0..5, note?, tags?, kind? }` | Upserts (or clears when 0 + empty) a 0–5 star rating, note, and tags in SQLite |
+| `list_annotations` | `{ run_id: string, min_stars?: 0..5 }` | Lists stored inspection ratings, notes, and tags for a run |
 
 #### Exposed Resources
 - `bench://hardware` — live JSON hardware snapshot
 - `bench://runs` — JSON list of stored benchmark runs
 - `bench://recipes` — JSON list of configured engine recipes
+- `bench://suites` — JSON list of saved task suites & imported datasets
 
 ### 5.2 Built-in MCP Client (For Tool-Use Benchmarking & Harness Injection)
 
