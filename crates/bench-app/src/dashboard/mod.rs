@@ -1503,6 +1503,12 @@ impl eframe::App for DashboardApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.step_frame(ctx);
+    }
+}
+
+impl DashboardApp {
+    pub(crate) fn step_frame(&mut self, ctx: &egui::Context) {
         self.drain_messages();
         self.drain_hardware();
 
@@ -2010,6 +2016,1142 @@ mod tests {
         analytics::sort_jobs(&mut refs, AnalyticsSortCol::Decode, true);
         assert_eq!(refs[0].model_slug, "qwen-custom");
         assert_eq!(refs[2].engine, "ollama");
+    }
+
+    fn find_text_pos_mode(
+        shapes: &[egui::epaint::ClippedShape],
+        needle: &str,
+        exact: bool,
+    ) -> Option<egui::Pos2> {
+        fn walk(shape: &egui::Shape, needle: &str, exact: bool) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(ts) => {
+                    let t = ts.galley.text();
+                    let hit = if exact { t.trim() == needle } else { t.contains(needle) };
+                    if hit {
+                        Some(ts.visual_bounding_rect().center())
+                    } else {
+                        None
+                    }
+                }
+                egui::Shape::Vec(list) => list.iter().find_map(|s| walk(s, needle, exact)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|cs| walk(&cs.shape, needle, exact))
+    }
+
+    fn click_text_mode(
+        app: &mut DashboardApp,
+        ctx: &egui::Context,
+        size: egui::Vec2,
+        needle: &str,
+        exact: bool,
+    ) -> bool {
+        let base = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            ..Default::default()
+        };
+        let out = ctx.run(base.clone(), |ctx| app.render_ui(ctx));
+        let Some(pos) = find_text_pos_mode(&out.shapes, needle, exact) else {
+            return false;
+        };
+        for pressed in [true, false] {
+            let mut inp = base.clone();
+            inp.events.push(egui::Event::PointerMoved(pos));
+            inp.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let _ = ctx.run(inp, |ctx| app.render_ui(ctx));
+        }
+        let _ = ctx.run(base, |ctx| app.render_ui(ctx));
+        true
+    }
+
+    fn click_text(
+        app: &mut DashboardApp,
+        ctx: &egui::Context,
+        size: egui::Vec2,
+        needle: &str,
+    ) -> bool {
+        click_text_mode(app, ctx, size, needle, false)
+    }
+
+    fn click_exact(
+        app: &mut DashboardApp,
+        ctx: &egui::Context,
+        size: egui::Vec2,
+        needle: &str,
+    ) -> bool {
+        click_text_mode(app, ctx, size, needle, true)
+    }
+
+    #[test]
+    fn test_dashboard_app_methods_messages_and_interactions() {
+        use bench_core::{CatalogModelInfo, EngineKind, EngineRecipe, TelemetrySummary, TrialMetrics, TrialResult, TrialStatus};
+        use eframe::App as _;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "llm_bench_dash_int_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let run_dir = tmp.join("runs/rtx3090-test");
+        let t1_dir = run_dir.join("models/qwen-default/llamacpp/rtx3090/direct/if-vi-01");
+        let t2_dir = run_dir.join("models/qwen-default/llamacpp/rtx3090/opencode/circuit");
+        std::fs::create_dir_all(t1_dir.join("workspace")).unwrap();
+        std::fs::create_dir_all(t2_dir.join("workspace/sub")).unwrap();
+        std::fs::create_dir_all(run_dir.join("configs")).unwrap();
+        std::fs::write(run_dir.join("configs/qwen-custom__llamacpp.toml"), "ctx = 49152\n").unwrap();
+        std::fs::write(t1_dir.join("response.md"), "Xin chào!").unwrap();
+        std::fs::write(t1_dir.join("prompt.md"), "Say hello").unwrap();
+        std::fs::write(t1_dir.join("metadata.json"), "{\"ok\":true}").unwrap();
+        std::fs::write(t1_dir.join("telemetry.json"), "[]").unwrap();
+        std::fs::write(t1_dir.join("harness.log"), "done\n").unwrap();
+        std::fs::write(t1_dir.join("proxy_trace.jsonl"), "{}\n").unwrap();
+        std::fs::write(t2_dir.join("workspace/index.html"), "<h1>Hi</h1>").unwrap();
+        std::fs::write(t2_dir.join("workspace/sub/app.js"), "console.log(1);").unwrap();
+        std::fs::write(run_dir.join("master.log"), "INFO line1\n").unwrap();
+
+        let store = BenchmarkStore::open(tmp.join("benchmarks.db")).unwrap();
+        let rt = Arc::new(tokio::runtime::Runtime::new().unwrap());
+        let monitor = Arc::new(HardwareMonitor::new());
+        let cfg = DashboardConfig {
+            data_dir: tmp.clone(),
+            ollama_url: "http://127.0.0.1:9".into(),
+            initial_run_id: Some("rtx3090-test".into()),
+            refresh_secs: 60,
+            exit_after_frames: Some(99),
+        };
+        let mut app = DashboardApp::new(rt, store.clone(), monitor, cfg);
+        app.auto_refresh = false;
+        std::thread::sleep(Duration::from_millis(120));
+        app.drain_messages();
+        app.is_syncing = false;
+
+        // Disk fingerprint change detection
+        app.record_current_fingerprints();
+        assert_eq!(app.detect_disk_changes(), (false, false));
+        std::fs::write(run_dir.join("master_progress.json"), "{}").unwrap();
+        std::fs::write(run_dir.join("master.log"), "INFO line1\nOK line2\n").unwrap();
+        let (pc, lc) = app.detect_disk_changes();
+        assert!(pc || lc);
+
+        // CRUD helpers: target, harness, mcp, suite, annotation
+        let tgt = ModelTarget::ollama("m:1b", "c1");
+        let tid = tgt.id.clone();
+        app.save_custom_target(tgt.clone());
+        app.save_custom_target(tgt); // update path
+        assert!(app.setup.saved_targets.iter().any(|t| t.id == tid));
+        app.delete_custom_target(&tid);
+        assert!(!app.setup.saved_targets.iter().any(|t| t.id == tid));
+
+        let mut h = bench_harness::default_harness_presets().remove(0);
+        h.name = "my-custom-h".into();
+        app.save_custom_harness(h.clone());
+        app.save_custom_harness(h);
+        app.delete_custom_harness("my-custom-h");
+
+        let mcp = McpServerConfig {
+            name: "bad-mcp".into(),
+            command: "/nonexistent/mcp-bin-xyz".into(),
+            args: vec![],
+            env: BTreeMap::new(),
+            enabled: true,
+        };
+        app.save_mcp_server(mcp.clone());
+        app.save_mcp_server(mcp.clone());
+        app.trigger_test_mcp_server(mcp);
+        std::thread::sleep(Duration::from_millis(120));
+        app.drain_messages();
+        assert!(app.setup.mcp_probe_status.get("bad-mcp").map(|s| s.contains("Connect error")).unwrap_or(false));
+        app.delete_mcp_server("bad-mcp");
+
+        let suite_toml = tmp.join("wb.toml");
+        let s = bench_core::starter_agentic_suite("unit-s", "Unit Suite");
+        let sid = app.save_prompt_suite(s, Some(&suite_toml)).unwrap();
+        assert!(suite_toml.is_file());
+        app.delete_prompt_suite(&sid);
+
+        // Inject populated snapshot with real run_dir & catalog models
+        let mut snap = sample_snapshot();
+        snap.run_dir = run_dir.clone();
+        snap.trial_index = vec![
+            TrialIndexRow {
+                id: "t-1".into(),
+                engine: "llamacpp".into(),
+                model_id: "qwen-default".into(),
+                harness_name: "direct".into(),
+                prompt_id: "if_vi_01".into(),
+                status: "succeeded".into(),
+                started_at: "2026-12-15T00:05:00Z".into(),
+                output_dir: t1_dir.to_string_lossy().into_owned(),
+                decode_tps: 50.0,
+                prefill_tps: 1000.0,
+                ttft_ms: 40.0,
+            },
+            TrialIndexRow {
+                id: "t-2".into(),
+                engine: "llamacpp".into(),
+                model_id: "qwen-default".into(),
+                harness_name: "opencode".into(),
+                prompt_id: "circuit".into(),
+                status: "failed".into(),
+                started_at: "2026-12-15T00:06:00Z".into(),
+                output_dir: t2_dir.to_string_lossy().into_owned(),
+                decode_tps: 40.0,
+                prefill_tps: 900.0,
+                ttft_ms: 50.0,
+            },
+        ];
+        if let Some(ref mut meta) = snap.meta {
+            meta.catalog = vec![
+                CatalogModelInfo {
+                    slug: "qwen-default".into(),
+                    display_name: "Qwen Default".into(),
+                    source_kind: "ollama_existing".into(),
+                    ollama_tag: Some("qwen:default".into()),
+                    engines: vec!["llamacpp".into(), "ollama".into()],
+                    quantization: "Q4_K_M".into(),
+                    architecture: "qwen2".into(),
+                    approx_vram_gb: Some(8.0),
+                    supports_vision: true,
+                    use_engine_defaults: true,
+                    readme_notes: "Standard notes".into(),
+                    ..Default::default()
+                },
+                CatalogModelInfo {
+                    slug: "qwen-custom".into(),
+                    display_name: "Qwen Custom".into(),
+                    source_kind: "local_gguf".into(),
+                    engines: vec!["llamacpp".into()],
+                    temperature: Some(0.6),
+                    top_p: Some(0.95),
+                    top_k: Some(20),
+                    min_p: Some(0.05),
+                    repeat_penalty: Some(1.1),
+                    presence_penalty: Some(0.1),
+                    ctx_size: Some(32768),
+                    kv_cache_type: Some("q8_0".into()),
+                    llama_extra_args: vec!["--no-warmup".into()],
+                    ollama_modelfile_directives: vec!["RENDERER gemma4".into()],
+                    readme_notes: "Custom recipe notes".into(),
+                    ..Default::default()
+                },
+            ];
+        }
+        if let Some(rc) = snap.run_configs.get_mut(&("qwen-custom".into(), "llamacpp".into())) {
+            rc.config_toml_rel = Some("configs/qwen-custom__llamacpp.toml".into());
+        }
+        app.snapshot = snap.clone();
+        app.clone_catalog_into_setup("qwen-default");
+        app.clone_catalog_into_setup("qwen-custom");
+        app.setup.selected_ollama_models.clear();
+        app.start_gui_benchmark(); // fails validation gracefully
+        assert!(!app.setup.feedback.is_empty());
+        app.setup.is_running = true;
+        app.cancel_gui_benchmark();
+        app.setup.is_running = false;
+
+        // Annotation persistence with real store
+        app.save_result_annotation("run", "run", 5, "Real store note", "tag1");
+        assert_eq!(store.list_result_annotations("rtx3090-test", Some(5)).unwrap().len(), 1);
+        app.save_result_annotation("run", "run", 0, "", "");
+        assert_eq!(store.list_result_annotations("rtx3090-test", None).unwrap().len(), 0);
+
+        // Send all BgMessage variants
+        let _ = app.bg_tx.send(BgMessage::SyncError("minor".into()));
+        let _ = app.bg_tx.send(BgMessage::IfItemsLoaded {
+            model_slug: "qwen-default".into(),
+            engine: "llamacpp".into(),
+            items: vec![],
+        });
+        let _ = app.bg_tx.send(BgMessage::TelemetryReplayLoaded {
+            trial_id: "t-1".into(),
+            samples: vec![sample_telemetry()],
+        });
+        let _ = app.bg_tx.send(BgMessage::OllamaDiscovered(Ok(vec![DiscoveredModel {
+            engine: EngineKind::Ollama,
+            model_id: "demo:1b".into(),
+            size_bytes: 512_000_000,
+            parameter_size: Some("1B".into()),
+            quantization: Some("Q4_0".into()),
+            family: Some("llama".into()),
+            gguf_path: None,
+        }])));
+        let _ = app.bg_tx.send(BgMessage::OllamaDiscovered(Err("offline".into())));
+        let _ = app.bg_tx.send(BgMessage::PowerLimitsLoaded(vec![GpuPowerLimits {
+            index: 1,
+            name: "RTX 3090".into(),
+            current_limit_w: Some(250.0),
+            default_limit_w: Some(350.0),
+            min_limit_w: Some(100.0),
+            max_limit_w: Some(400.0),
+            supported: true,
+            ..Default::default()
+        }]));
+        let _ = app.bg_tx.send(BgMessage::PowerLimitApplied(Ok("Applied".into())));
+        let _ = app.bg_tx.send(BgMessage::PowerLimitApplied(Err("denied".into())));
+        app.tasks.load_draft_new(bench_core::starter_prompt_suite("exp", "Exp"));
+        for (target, p) in [
+            (FilePickTarget::DraftGguf, tmp.join("a.gguf")),
+            (FilePickTarget::DraftMmproj, tmp.join("m.gguf")),
+            (FilePickTarget::DraftSpec, tmp.join("s.gguf")),
+            (FilePickTarget::VisionDir, tmp.clone()),
+            (FilePickTarget::CustomSuiteToml, suite_toml.clone()),
+            (FilePickTarget::TaskImportDataset, suite_toml.clone()),
+            (FilePickTarget::TaskSeedDir, tmp.clone()),
+            (FilePickTarget::TaskImage, tmp.join("i.png")),
+            (FilePickTarget::TaskExportToml, tmp.join("e.toml")),
+            (FilePickTarget::TaskExportJsonl, tmp.join("e.jsonl")),
+            (FilePickTarget::InspectorExportCsv, tmp.join("a.csv")),
+            (FilePickTarget::InspectorExportJson, tmp.join("a.json")),
+        ] {
+            let _ = app.bg_tx.send(BgMessage::FilePicked { target, path: p });
+        }
+        let dummy_trial = TrialResult {
+            id: "t-1".into(),
+            run_id: "rtx3090-test".into(),
+            engine: EngineKind::LlamaCpp,
+            model_id: "qwen-default".into(),
+            config_name: "rtx3090".into(),
+            harness_name: "direct".into(),
+            prompt_id: "p1".into(),
+            prompt_title: "P1".into(),
+            iteration: 1,
+            is_warmup: false,
+            status: TrialStatus::Failed,
+            error_message: Some("err".into()),
+            started_at: chrono::Utc::now(),
+            finished_at: chrono::Utc::now(),
+            metrics: TrialMetrics::default(),
+            telemetry: TelemetrySummary::default(),
+            output_dir: t1_dir.clone(),
+            workspace_dir: t1_dir.join("workspace"),
+            files_created: vec![],
+            output_bytes_written: 0,
+            response_preview: String::new(),
+            recipe_json: "{}".into(),
+            gpu_config: None,
+        };
+        let _ = app.bg_tx.send(BgMessage::Runner(RunnerEvent::RunStarted { run_id: "rtx3090-test".into(), total_steps: 1 }));
+        let _ = app.bg_tx.send(BgMessage::Runner(RunnerEvent::Status { message: "hi".into() }));
+        let _ = app.bg_tx.send(BgMessage::Runner(RunnerEvent::TrialStarted {
+            step_index: 1, total_steps: 1, model_id: "m".into(), config_name: "c".into(),
+            harness_name: "direct".into(), prompt_title: "P".into(), is_warmup: true,
+        }));
+        let _ = app.bg_tx.send(BgMessage::Runner(RunnerEvent::StreamDelta { text: "tok".into() }));
+        let _ = app.bg_tx.send(BgMessage::Runner(RunnerEvent::TrialCompleted { trial: Box::new(dummy_trial) }));
+        let _ = app.bg_tx.send(BgMessage::Runner(RunnerEvent::RunFinished { run_id: String::new(), status: "failed".into() }));
+        let snap_saved = snap.clone();
+        let sample_runs = vec![
+            RunListEntry {
+                run_id: "rtx3090-test".into(),
+                name: "Test".into(),
+                status: "completed".into(),
+                total_planned_jobs: 10,
+                recorded_jobs: 3,
+                trial_count: 2,
+                ..Default::default()
+            },
+            RunListEntry {
+                run_id: "rtx3090-trials".into(),
+                name: "Trials Only".into(),
+                status: "running".into(),
+                total_planned_jobs: 0,
+                recorded_jobs: 0,
+                trial_count: 1,
+                ..Default::default()
+            },
+        ];
+        let _ = app.bg_tx.send(BgMessage::SnapshotLoaded {
+            runs: sample_runs.clone(),
+            snapshot: Box::new(snap),
+            sync_note: "Synced".into(),
+        });
+        app.drain_messages();
+        app.select_if_model("qwen-default".into(), "llamacpp".into());
+        app.select_trial_replay("t-1".into());
+        app.select_run("rtx3090-test".into());
+        app.trigger_sync_and_reload(false);
+        // Wait for background sync/select jobs to finish, then restore populated snapshot
+        // so the empty temp DB never clobbers the rich UI state below.
+        for _ in 0..30 {
+            std::thread::sleep(Duration::from_millis(20));
+            app.drain_messages();
+            if !app.is_syncing {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(60));
+        app.drain_messages();
+        app.is_syncing = false;
+        app.snapshot = snap_saved;
+        app.runs = sample_runs;
+        app.selected_run_id = Some("rtx3090-test".into());
+        app.hw_replay_samples = vec![sample_telemetry()];
+        app.power_limits = vec![GpuPowerLimits {
+            index: 1,
+            name: "RTX 3090".into(),
+            current_limit_w: Some(250.0),
+            default_limit_w: Some(350.0),
+            min_limit_w: Some(100.0),
+            max_limit_w: Some(400.0),
+            supported: true,
+            ..Default::default()
+        }];
+
+        // Drain hardware ring buffer past 120-sample cap
+        let (hw_tx, hw_rx) = mpsc::unbounded_channel();
+        app.hw_rx = hw_rx;
+        for _ in 0..125 {
+            let _ = hw_tx.send(sample_telemetry());
+        }
+        app.drain_hardware();
+        assert_eq!(app.live_hw_history.len(), 120);
+
+        // Headless interactive UI clicks on Tasks, Inspector, Setup, Models
+        let ctx = egui::Context::default();
+        theme::install_unicode_fonts(&ctx);
+        theme::apply_dashboard_theme(&ctx);
+        let size = egui::vec2(1800.0, 3800.0);
+
+        // Setup tab: populate all widgets & open collapsing headers
+        app.active_tab = DashboardTab::Setup;
+        app.setup.discovered_models.push(DiscoveredModel {
+            engine: EngineKind::Ollama,
+            model_id: "demo:1b".into(),
+            size_bytes: 500_000_000,
+            parameter_size: Some("1B".into()),
+            quantization: Some("Q4_0".into()),
+            family: None,
+            gguf_path: None,
+        });
+        app.setup.saved_targets.push(ModelTarget::ollama("demo:1b", "c1"));
+        app.setup.custom_harness_names.insert("direct".into());
+        app.setup.mcp_servers.push(McpServerConfig {
+            name: "ok-srv".into(), command: "echo".into(), args: vec![], env: BTreeMap::new(), enabled: true,
+        });
+        app.setup.mcp_probe_status.insert("ok-srv".into(), "OK (1 tools)".into());
+        app.setup.new_mcp_name = "new-srv".into();
+        app.setup.new_mcp_cmd = "echo".into();
+        app.setup.new_mcp_env = "K=V".into();
+        app.setup.draft_gguf_path = tmp.join("model.gguf").to_string_lossy().into_owned();
+        app.setup.draft_label = "draft-m".into();
+        app.setup.new_h_name = "custom-h2".into();
+        app.setup.new_h_binary = "echo".into();
+        app.setup.new_h_env = "A=B".into();
+        app.setup.custom_toml_path = suite_toml.to_string_lossy().into_owned();
+        for hdr in [
+            "+ Add Local / External GGUF Target",
+            "6. MCP Servers",
+            "+ Add / Save Custom Harness Agent (SQLite)",
+            "Preview merged prompts",
+            "Save & Select Target",
+            "+ Add MCP Server",
+            "Save Custom Harness",
+            "Select All",
+            "Clear",
+            "Copy CLI Command",
+            "Copy JSON",
+            "Deterministic (T=0)",
+            "Balanced (T=0.6)",
+            "Thinking (T=1.0, min_p=0)",
+            "Gemma4 (T=0.6, k=64)",
+            "Reload Suites",
+            "Re-probe Installed",
+            "Load into Builder",
+            "Test",
+            "Delete",
+            "x",
+        ] {
+            let _ = click_text(&mut app, &ctx, size, hdr);
+        }
+        for mode in [setup::TaskSourceMode::CustomToml, setup::TaskSourceMode::InlinePrompt, setup::TaskSourceMode::Preset] {
+            app.setup.task_mode = mode;
+            let _ = click_text(&mut app, &ctx, size, "Load Suite");
+        }
+        app.setup.draft_engine = DraftEngineChoice::OllamaImport;
+        let _ = click_text(&mut app, &ctx, size, "Save & Select Target");
+        // Exercise custom TOML error branch & custom harness save/validation
+        app.setup.task_mode = setup::TaskSourceMode::CustomToml;
+        app.setup.custom_toml_path = "/nonexistent/bad.toml".into();
+        let _ = click_text(&mut app, &ctx, size, "Load Suite");
+        app.setup.new_h_name = "custom-h3".into();
+        app.setup.new_h_binary = "echo".into();
+        app.setup.new_h_args = "--flag\n--arg".into();
+        app.setup.new_h_env = "A=B\nINVALID".into();
+        app.setup.new_h_notes = "note".into();
+        let _ = click_text(&mut app, &ctx, size, "Save Custom Harness");
+        app.setup.new_h_name.clear();
+        let _ = click_text(&mut app, &ctx, size, "Save Custom Harness");
+        let _ = click_exact(&mut app, &ctx, size, "x");
+        app.setup.task_mode = setup::TaskSourceMode::Preset;
+        let _ = click_text(&mut app, &ctx, size, "Preview merged prompts");
+
+        // Tasks Studio tab: exercise every toolbar & save/write-back button + filters
+        app.active_tab = DashboardTab::Tasks;
+        app.tasks.draft_source_path = Some(suite_toml.clone());
+        app.tasks.draft_is_vision_template = false;
+        app.tasks.write_back_to_file = true;
+        app.tasks.import_path = suite_toml.to_string_lossy().into_owned();
+        for btn in [
+            "+ New Suite",
+            "+ New Agentic",
+            "+ Prompt",
+            "+ Agentic",
+            "Dup",
+            "Up",
+            "Dn",
+            "Save to SQLite",
+            "Write Back .toml",
+            "Apply Annotation Back to Dataset",
+            "Duplicate to Saved",
+            "Import Dataset",
+            "Import & Save to SQLite",
+            "System Prompt Template",
+            "System Prompt Override",
+            "Del",
+            "Reload",
+            "Use in Run Setup",
+        ] {
+            app.active_tab = DashboardTab::Tasks;
+            let _ = click_text(&mut app, &ctx, size, btn);
+        }
+        app.tasks.prompt_search = "agent".into();
+        app.tasks.filter_agentic_only = true;
+        app.tasks.filter_annotated_only = true;
+        app.tasks.filter_min_stars = 1;
+        // Tasks Studio: seed a rich draft with agentic + annotated prompts, exercise exact toolbar actions & write-back
+        app.active_tab = DashboardTab::Tasks;
+        let mut rich_suite = bench_core::starter_agentic_suite("rich-task", "Rich Task");
+        rich_suite.prompts[0].rating = 4;
+        rich_suite.prompts[0].notes = "annotated".into();
+        rich_suite.prompts.push(bench_core::PromptItem {
+            id: "plain_01".into(),
+            title: "Plain One".into(),
+            category: "general".into(),
+            prompt: "hi".into(),
+            ..Default::default()
+        });
+        app.tasks.load_draft_new(rich_suite);
+        app.tasks.draft_source_path = Some(suite_toml.clone());
+        app.tasks.draft_is_vision_template = false;
+        app.tasks.draft_is_saved = true;
+        app.tasks.write_back_to_file = true;
+        app.tasks.selected_prompt_idx = Some(0);
+        // Empty selection branch first, then populated filter toggles
+        app.tasks.selected_prompt_idx = None;
+        let _ = ctx.run(
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)), ..Default::default() },
+            |ctx| app.render_ui(ctx),
+        );
+        app.tasks.selected_prompt_idx = Some(0);
+        // Filter branches: non-agentic skipped, unannotated skipped, min_stars skipped, search miss
+        for (ag, ann, ms, q) in [
+            (true, false, 0, ""),
+            (false, true, 0, ""),
+            (false, false, 5, ""),
+            (false, false, 0, "zzznomatch"),
+            (true, true, 3, "agent"),
+        ] {
+            app.tasks.filter_agentic_only = ag;
+            app.tasks.filter_annotated_only = ann;
+            app.tasks.filter_min_stars = ms;
+            app.tasks.prompt_search = q.into();
+            let _ = ctx.run(
+                egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)), ..Default::default() },
+                |ctx| app.render_ui(ctx),
+            );
+        }
+        app.tasks.filter_agentic_only = false;
+        app.tasks.filter_annotated_only = false;
+        app.tasks.filter_min_stars = 0;
+        app.tasks.prompt_search.clear();
+        for btn in ["+ Agentic", "Dup", "Up", "Dn", "Del", "..."] {
+            let _ = click_exact(&mut app, &ctx, size, btn);
+        }
+        let _ = click_text(&mut app, &ctx, size, "Save to SQLite");
+        let _ = click_text(&mut app, &ctx, size, "Write Back .toml");
+        app.tasks.draft_source_path = Some(tmp.clone()); // directory causes write-back error branch
+        let _ = click_text(&mut app, &ctx, size, "Write Back .toml");
+        app.tasks.draft_source_path = Some(suite_toml.clone());
+        app.tasks.write_back_to_file = true;
+        let _ = click_text(&mut app, &ctx, size, "Apply Annotation Back to Dataset");
+        app.tasks.draft_dirty = true;
+        let _ = click_text(&mut app, &ctx, size, "Use in Run Setup");
+        app.active_tab = DashboardTab::Tasks;
+        app.tasks.import_path = "/nonexistent/dataset.xml".into();
+        let _ = click_text(&mut app, &ctx, size, "Import & Save to SQLite");
+        let _ = click_text(&mut app, &ctx, size, "Delete");
+        let _ = click_text(&mut app, &ctx, size, "Cancel");
+        let _ = click_text(&mut app, &ctx, size, "Delete");
+        let _ = click_text(&mut app, &ctx, size, "Confirm Delete");
+
+        // Inspector tab: all 8 file tabs, keyboard shortcuts 0-5, [, ], Ctrl+S, filters
+        app.active_tab = DashboardTab::Inspector;
+        for ftab in inspector::InspectorFileTab::ALL {
+            app.inspector.active_file_tab = ftab;
+            app.inspector.invalidate_file_cache();
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    ..Default::default()
+                },
+                |ctx| app.render_ui(ctx),
+            );
+        }
+        for key in [egui::Key::Num0, egui::Key::Num3, egui::Key::Num5, egui::Key::CloseBracket, egui::Key::OpenBracket] {
+            let mut inp = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            inp.events.push(egui::Event::Key {
+                key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+            });
+            app.inspector.draft_dirty = true;
+            let _ = ctx.run(inp, |ctx| app.render_ui(ctx));
+        }
+        let mut ctrl_s = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            ..Default::default()
+        };
+        ctrl_s.modifiers.command = true;
+        ctrl_s.events.push(egui::Event::Key {
+            key: egui::Key::S, physical_key: None, pressed: true, repeat: false, modifiers: ctrl_s.modifiers,
+        });
+        app.inspector.draft_dirty = true;
+        let _ = ctx.run(ctrl_s, |ctx| app.render_ui(ctx));
+        let _ = click_text(&mut app, &ctx, size, "Next >");
+        let _ = click_text(&mut app, &ctx, size, "< Prev");
+        let _ = click_text(&mut app, &ctx, size, "Copy Path");
+        // Also inspect t-2 (workspace/index.html & sub/app.js)
+        app.inspector.selected_trial_id = Some("t-2".into());
+        for ftab in [inspector::InspectorFileTab::Workspace, inspector::InspectorFileTab::AllFiles] {
+            app.inspector.active_file_tab = ftab;
+            app.inspector.invalidate_file_cache();
+            let _ = ctx.run(
+                egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)), ..Default::default() },
+                |ctx| app.render_ui(ctx),
+            );
+        }
+        let _ = click_text(&mut app, &ctx, size, "index.html");
+        let _ = click_text(&mut app, &ctx, size, "sub/app.js");
+        for sf in [
+            inspector::StarFilter::All,
+            inspector::StarFilter::Unrated,
+            inspector::StarFilter::AtLeast(1),
+            inspector::StarFilter::AtLeast(2),
+            inspector::StarFilter::AtLeast(3),
+            inspector::StarFilter::AtLeast(4),
+            inspector::StarFilter::AtLeast(5),
+            inspector::StarFilter::AtLeast(9),
+        ] {
+            app.inspector.filter_star = sf;
+            assert!(!sf.label().is_empty());
+            let _ = sf.matches(0);
+            let _ = sf.matches(5);
+        }
+        app.inspector.filter_star = inspector::StarFilter::All;
+        app.inspector.filter_model = "qwen-default".into();
+        app.inspector.filter_engine = "llamacpp".into();
+        app.inspector.filter_harness = "direct".into();
+        app.inspector.filter_status = "succeeded".into();
+        let _ = ctx.run(
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)), ..Default::default() },
+            |ctx| app.render_ui(ctx),
+        );
+        app.inspector.filter_model = "all".into();
+        app.inspector.filter_engine = "all".into();
+        app.inspector.filter_harness = "all".into();
+        app.inspector.filter_status = "all".into();
+        app.inspector.filter_star = inspector::StarFilter::All;
+        for combo in ["Model: all", "Engine: all", "Harness: all", "Status: all", "All ratings"] {
+            let _ = click_text(&mut app, &ctx, size, combo);
+        }
+        app.inspector.filter_has_note = true;
+        app.inspector.search = "qwen".into();
+        let _ = ctx.run(
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)), ..Default::default() },
+            |ctx| app.render_ui(ctx),
+        );
+        app.inspector.reset_for_run();
+
+        // Models tab with all RawConfigKind variants + Ollama/vLLM/MLX/None recipes & source filters
+        app.snapshot.run_configs.insert(
+            ("qwen-default".into(), "ollama".into()),
+            bench_core::ModelRunConfig {
+                model_slug: "qwen-default".into(),
+                engine: "ollama".into(),
+                recorded_model_id: "qwen:default".into(),
+                recipe: Some(EngineRecipe::Ollama(bench_core::OllamaRecipe {
+                    num_ctx: Some(8192),
+                    spawn_isolated_server: true,
+                    models_dir: Some(tmp.join(".tmp-ollama")),
+                    ..Default::default()
+                })),
+                recipe_json: "{}".into(),
+                recipe_variant_count: 2,
+                observed_ctx_sizes: vec![4096, 8192],
+                ..Default::default()
+            },
+        );
+        app.snapshot.run_configs.insert(
+            ("qwen-custom".into(), "vllm".into()),
+            bench_core::ModelRunConfig {
+                model_slug: "qwen-custom".into(),
+                engine: "vllm".into(),
+                recorded_model_id: "org/qwen".into(),
+                recipe: Some(EngineRecipe::Vllm(bench_core::VllmRecipe { model: "org/qwen".into(), ..Default::default() })),
+                ..Default::default()
+            },
+        );
+        app.snapshot.run_configs.insert(
+            ("qwen-custom".into(), "mlx".into()),
+            bench_core::ModelRunConfig {
+                model_slug: "qwen-custom".into(),
+                engine: "mlx".into(),
+                recorded_model_id: "mlx/qwen".into(),
+                recipe: Some(EngineRecipe::Mlx(bench_core::MlxRecipe { model: "mlx/qwen".into(), ..Default::default() })),
+                ..Default::default()
+            },
+        );
+        app.snapshot.run_configs.insert(
+            ("qwen-custom".into(), "ollama".into()),
+            bench_core::ModelRunConfig {
+                model_slug: "qwen-custom".into(),
+                engine: "ollama".into(),
+                recorded_model_id: "qwen:custom".into(),
+                recipe: None,
+                ..Default::default()
+            },
+        );
+        for sf in [ModelSourceFilter::All, ModelSourceFilter::Ollama, ModelSourceFilter::LocalGguf, ModelSourceFilter::ExtHdd] {
+            app.mod_filter_source = sf;
+            assert!(!sf.label().is_empty());
+            app.active_tab = DashboardTab::Models;
+            let _ = ctx.run(
+                egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)), ..Default::default() },
+                |ctx| app.render_ui(ctx),
+            );
+        }
+        app.mod_filter_source = ModelSourceFilter::All;
+        let _ = click_text(&mut app, &ctx, size, "All sources");
+        if let Some(ref mut meta) = app.snapshot.meta {
+            if let Some(cm) = meta.catalog.iter_mut().find(|c| c.slug == "qwen-default") {
+                cm.ollama_modelfile_directives = vec!["PARAMETER temperature 0.6".into()];
+            }
+        }
+        let saved_lc = app.snapshot.run_configs.remove(&("qwen-custom".into(), "llamacpp".into()));
+        for (slug, eng) in [
+            ("qwen-custom", "vllm"),
+            ("qwen-custom", "mlx"),
+            ("qwen-custom", "ollama"),
+            ("qwen-custom", "llamacpp"),
+            ("qwen-default", "vllm"),
+            ("uncataloged-m", "ollama"),
+        ] {
+            app.open_model_config(slug.into(), Some(eng.into()));
+            let _ = ctx.run(
+                egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)), ..Default::default() },
+                |ctx| app.render_ui(ctx),
+            );
+        }
+        if let Some(rc) = saved_lc {
+            app.snapshot.run_configs.insert(("qwen-custom".into(), "llamacpp".into()), rc);
+        }
+        let _ = click_text(&mut app, &ctx, size, "Clone into Run Setup");
+        app.open_model_config("qwen-custom".into(), Some("llamacpp".into()));
+        app.mod_detail_tab = ModelDetailTab::RawConfig;
+        for rk in [RawConfigKind::RecipeJson, RawConfigKind::GpuConfigJson, RawConfigKind::ConfigToml] {
+            app.mod_raw_kind = rk;
+            app.mod_raw_cache_key = None;
+            let _ = ctx.run(
+                egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)), ..Default::default() },
+                |ctx| app.render_ui(ctx),
+            );
+        }
+        app.open_model_config("qwen-default".into(), Some("ollama".into()));
+        for mtab in [ModelDetailTab::RunConfig, ModelDetailTab::Paths, ModelDetailTab::SuiteRuns] {
+            app.mod_detail_tab = mtab;
+            let _ = ctx.run(
+                egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)), ..Default::default() },
+                |ctx| app.render_ui(ctx),
+            );
+        }
+
+        // Analytics sort/metric/scatter combos
+        app.active_tab = DashboardTab::Analytics;
+        for lbl in ["Suite: all", "Engine: all", "Status: all", "Decode", "Prefill", "TTFT", "VRAM", "tok/J", "Wall"] {
+            let _ = click_text(&mut app, &ctx, size, lbl);
+        }
+        for m in [
+            AnalyticsMetric::DecodeTps,
+            AnalyticsMetric::PrefillTps,
+            AnalyticsMetric::TtftMs,
+            AnalyticsMetric::ColdLoadMs,
+            AnalyticsMetric::PeakVramMib,
+            AnalyticsMetric::TokPerJoule,
+        ] {
+            app.an_metric = m;
+            let _ = ctx.run(
+                egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)), ..Default::default() },
+                |ctx| app.render_ui(ctx),
+            );
+        }
+        for sy in [ScatterYAxis::IfScore, ScatterYAxis::PeakVramGib] {
+            app.an_scatter_y = sy;
+            let _ = ctx.run(
+                egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)), ..Default::default() },
+                |ctx| app.render_ui(ctx),
+            );
+        }
+        for col in [
+            AnalyticsSortCol::Order,
+            AnalyticsSortCol::Model,
+            AnalyticsSortCol::Engine,
+            AnalyticsSortCol::Suite,
+            AnalyticsSortCol::Status,
+            AnalyticsSortCol::Decode,
+            AnalyticsSortCol::Prefill,
+            AnalyticsSortCol::Ttft,
+            AnalyticsSortCol::ColdLoad,
+            AnalyticsSortCol::Vram,
+            AnalyticsSortCol::TokPerJ,
+            AnalyticsSortCol::Wall,
+        ] {
+            let mut refs: Vec<&SuiteJobRecord> = app.snapshot.jobs.iter().collect();
+            analytics::sort_jobs(&mut refs, col, true);
+            analytics::sort_jobs(&mut refs, col, false);
+        }
+
+        // Coding Agents tab: all verify ranks 0..=4, filter labels/matches, annotation, file preview
+        app.snapshot.coding.extend([
+            CodingVerificationRecord {
+                run_id: "rtx3090-test".into(),
+                job_key: "m3|llamacpp|circuit".into(),
+                harness: "opencode".into(),
+                model_slug: "m3".into(),
+                engine: "llamacpp".into(),
+                suite: "circuit".into(),
+                status: "succeeded".into(),
+                file_count: 1,
+                has_html: true,
+                js_syntax_ok: Some(true),
+                ..Default::default()
+            },
+            CodingVerificationRecord {
+                run_id: "rtx3090-test".into(),
+                job_key: "m2|ollama|circuit".into(),
+                harness: "zed".into(),
+                model_slug: "m2".into(),
+                engine: "ollama".into(),
+                suite: "circuit".into(),
+                status: "partial".into(),
+                file_count: 1,
+                has_html: true,
+                js_syntax_ok: Some(false),
+                ..Default::default()
+            },
+            CodingVerificationRecord {
+                run_id: "rtx3090-test".into(),
+                job_key: "m1|ollama|solar".into(),
+                harness: "zed".into(),
+                model_slug: "m1".into(),
+                engine: "ollama".into(),
+                suite: "solar".into(),
+                status: "succeeded".into(),
+                file_count: 1,
+                ..Default::default()
+            },
+            CodingVerificationRecord {
+                run_id: "rtx3090-test".into(),
+                job_key: "m0|llamacpp|solar".into(),
+                harness: "opencode".into(),
+                model_slug: "m0".into(),
+                engine: "llamacpp".into(),
+                suite: "solar".into(),
+                status: "failed".into(),
+                ..Default::default()
+            },
+        ]);
+        for f in [
+            CodingVerifyFilter::All,
+            CodingVerifyFilter::VerifyPass,
+            CodingVerifyFilter::HtmlJsOk,
+            CodingVerifyFilter::HasFiles,
+            CodingVerifyFilter::EmptyOrFailed,
+        ] {
+            assert!(!f.label().is_empty());
+            for c in &app.snapshot.coding {
+                let _ = f.matches(c);
+            }
+        }
+        let cod_ann_key = bench_core::canonical_annotation_key(
+            "rtx3090-test",
+            &app.snapshot.run_dir,
+            "models/qwen-default/llamacpp/rtx3090/opencode/circuit",
+        );
+        app.snapshot.annotations.insert(
+            cod_ann_key,
+            bench_core::ResultAnnotation {
+                run_id: "rtx3090-test".into(),
+                target_key: "models/qwen-default/llamacpp/rtx3090/opencode/circuit".into(),
+                target_kind: "coding".into(),
+                stars: 4,
+                note: "Nice circuit".into(),
+                tags: "good".into(),
+                updated_at: "2026-12-15T00:00:00Z".into(),
+            },
+        );
+        app.active_tab = DashboardTab::CodingAgents;
+        for combo in ["Project: all", "Harness: all", "Engine: all", "All outcomes", "Stars: any"] {
+            let _ = click_text(&mut app, &ctx, size, combo);
+        }
+        let _ = click_text(&mut app, &ctx, size, "Files");
+        app.cod_selected_key = Some(("qwen-default|llamacpp|circuit".into(), "opencode".into()));
+        app.cod_selected_file = Some("index.html".into());
+        let _ = ctx.run(
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)), ..Default::default() },
+            |ctx| app.render_ui(ctx),
+        );
+        app.cod_filter_min_stars = 1;
+        let _ = ctx.run(
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)), ..Default::default() },
+            |ctx| app.render_ui(ctx),
+        );
+        app.cod_filter_min_stars = 0;
+
+        // Instruction Following tab: EN pass, VI fail, thinking-exhausted, filters & sort columns
+        app.active_tab = DashboardTab::InstructionFollowing;
+        let _ = click_text(&mut app, &ctx, size, "Engine: all");
+        app.if_selected_key = Some(("qwen-default".into(), "llamacpp".into()));
+        app.if_items = vec![
+            IfEvalItemRecord {
+                run_id: "rtx3090-test".into(),
+                model_slug: "qwen-default".into(),
+                engine: "llamacpp".into(),
+                prompt_id: "if_en_01".into(),
+                title: "EN Pass".into(),
+                language: "en".into(),
+                passed: true,
+                summary: "ok".into(),
+                checks: vec![],
+                completion_tokens: 40,
+                reasoning_tokens_est: 0,
+                stop_reason: "stop".into(),
+                response_chars: 120,
+            },
+            IfEvalItemRecord {
+                run_id: "rtx3090-test".into(),
+                model_slug: "qwen-default".into(),
+                engine: "llamacpp".into(),
+                prompt_id: "if_vi_01".into(),
+                title: "VI Thinking".into(),
+                language: "vi".into(),
+                passed: false,
+                summary: "capped".into(),
+                checks: vec![],
+                completion_tokens: 4096,
+                reasoning_tokens_est: 4096,
+                stop_reason: "length".into(),
+                response_chars: 0,
+            },
+        ];
+        app.if_selected_prompt_id = Some("if_vi_01".into());
+        for lf in [IfLangFilter::All, IfLangFilter::En, IfLangFilter::Vi] {
+            app.if_lang_filter = lf;
+            let _ = ctx.run(
+                egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)), ..Default::default() },
+                |ctx| app.render_ui(ctx),
+            );
+        }
+        app.if_lang_filter = IfLangFilter::All;
+        for vf in [IfVerdictFilter::All, IfVerdictFilter::Pass, IfVerdictFilter::Fail, IfVerdictFilter::ThinkingCapped] {
+            app.if_verdict_filter = vf;
+            let _ = ctx.run(
+                egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)), ..Default::default() },
+                |ctx| app.render_ui(ctx),
+            );
+        }
+        app.if_verdict_filter = IfVerdictFilter::All;
+        for sc in [
+            IfSortCol::Model,
+            IfSortCol::Engine,
+            IfSortCol::Total,
+            IfSortCol::En,
+            IfSortCol::Vi,
+            IfSortCol::FinishedPct,
+            IfSortCol::Exhausted,
+            IfSortCol::Decode,
+        ] {
+            app.if_sort_col = sc;
+            let _ = ctx.run(
+                egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)), ..Default::default() },
+                |ctx| app.render_ui(ctx),
+            );
+        }
+
+        // Compare, Hardware, Overview tabs
+        app.active_tab = DashboardTab::Compare;
+        for cm in [CompareMode::DefaultVsCustom, CompareMode::LlamaCppVsOllama] {
+            app.cmp_mode = cm;
+            app.cmp_show_unchanged = true;
+            let _ = ctx.run(
+                egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)), ..Default::default() },
+                |ctx| app.render_ui(ctx),
+            );
+            app.cmp_show_unchanged = false;
+            let _ = ctx.run(
+                egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)), ..Default::default() },
+                |ctx| app.render_ui(ctx),
+            );
+        }
+        app.active_tab = DashboardTab::Hardware;
+        let _ = click_text(&mut app, &ctx, size, "200W");
+        let _ = click_text(&mut app, &ctx, size, "Copy sudo");
+        app.active_tab = DashboardTab::Overview;
+        let _ = click_text(&mut app, &ctx, size, "Incompatible");
+        let _ = click_text(&mut app, &ctx, size, "Copy");
+
+        // Theme formatting helpers & interactive star_rating_widget click/hover
+        assert_eq!(theme::format_stars_ascii(3), "[***--] 3/5");
+        assert_eq!(theme::status_color("partial"), theme::ACCENT_AMBER);
+        assert_eq!(theme::status_color("failed"), theme::ACCENT_RED);
+        assert_eq!(theme::status_color("skipped"), theme::ACCENT_SLATE);
+        assert_eq!(theme::status_color("other"), theme::TEXT_MUTED);
+        assert_eq!(theme::engine_color("vllm"), theme::ACCENT_BLUE);
+        assert_eq!(theme::fmt_duration(0.0), "-");
+        assert_eq!(theme::fmt_duration(3700.0), "1h 1m");
+        assert_eq!(theme::fmt_tps(0.0), "-");
+        assert_eq!(theme::fmt_ms(0.0), "-");
+        assert_eq!(theme::fmt_ms(1500.0), "1.50s");
+        assert_eq!(theme::fmt_vram_mib(0.0), "-");
+        assert_eq!(theme::fmt_vram_mib(8192.0), "8192 MiB");
+        assert_eq!(theme::fmt_iso_short(""), "-");
+        assert_eq!(theme::fmt_iso_short("short"), "short");
+        assert_eq!(theme::sort_indicator(true, false), " ^");
+        let ext_info = bench_core::ModelPathInfo {
+            source_kind: "ext_gguf".into(),
+            primary_path: "/models/x.gguf".into(),
+            rel_path: None,
+            mmproj_path: Some("/models/mm.gguf".into()),
+            draft_path: Some("/models/d.gguf".into()),
+            is_ollama_only: false,
+        };
+        assert_eq!(theme::source_color(&ext_info), theme::ACCENT_AMBER);
+        assert!(theme::model_path_tooltip(&ext_info).contains("draft:"));
+        let mut rating = 3u8;
+        let star_pos = egui::pos2(60.0, 20.0);
+        for ev in [
+            vec![egui::Event::PointerMoved(star_pos)],
+            vec![
+                egui::Event::PointerMoved(star_pos),
+                egui::Event::PointerButton { pos: star_pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+            ],
+            vec![
+                egui::Event::PointerMoved(star_pos),
+                egui::Event::PointerButton { pos: star_pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+            ],
+        ] {
+            let mut inp = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 100.0))),
+                ..Default::default()
+            };
+            inp.events = ev;
+            let _ = ctx.run(inp, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    if let Some(new_r) = theme::star_rating_widget(ui, rating, false, true) {
+                        rating = new_r;
+                    }
+                });
+            });
+        }
+        assert!(rating <= 5);
+
+        // Exercise step_frame (auto_refresh + exit_after_frames)
+        app.auto_refresh = true;
+        app.refresh_secs = 0;
+        app.exit_after_frames = Some(1);
+        app.frames_rendered = 0;
+        let _ = ctx.run(
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)), ..Default::default() },
+            |ctx| app.step_frame(ctx),
+        );
+        assert_eq!(app.frames_rendered, 1);
+        app.exit_after_frames = None;
+        let _ = ctx.run(
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)), ..Default::default() },
+            |ctx| app.step_frame(ctx),
+        );
+
+        // Exercise start_gui_benchmark happy path with a local mock Ollama server
+        if let Some(rt) = app.rt.clone() {
+            let mock_url: String = rt.block_on(async {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                tokio::spawn(async move {
+                    while let Ok((mut sock, _)) = listener.accept().await {
+                        tokio::spawn(async move {
+                            let mut buf = vec![0u8; 8192];
+                            let n = sock.read(&mut buf).await.unwrap_or(0);
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            let body = if req.starts_with("POST /api/chat") {
+                                "{\"model\":\"mock:1b\",\"message\":{\"role\":\"assistant\",\"content\":\"ok\"},\"done\":true,\"prompt_eval_count\":4,\"eval_count\":1,\"prompt_eval_duration\":1000000,\"eval_duration\":1000000,\"load_duration\":1000000,\"total_duration\":3000000,\"done_reason\":\"stop\"}\n"
+                            } else {
+                                "{}"
+                            };
+                            let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        });
+                    }
+                });
+                format!("http://{}", addr)
+            });
+            app.setup.is_running = false;
+            app.setup.ollama_url = mock_url;
+            app.setup.ollama_isolated = false;
+            app.setup.ollama_flush = false;
+            app.setup.selected_ollama_models.clear();
+            app.setup.selected_ollama_models.insert("mock:1b".into());
+            app.setup.selected_saved_ids.clear();
+            app.setup.selected_gpu_profiles.clear();
+            app.setup.custom_gpu_spec.clear();
+            app.setup.task_mode = setup::TaskSourceMode::InlinePrompt;
+            app.setup.inline_prompt = "Say ok".into();
+            app.setup.cooldown_ms = 0;
+            app.setup.warmup_runs = 0;
+            app.setup.iterations = 1;
+            app.setup.run_name = "gui-mock-run".into();
+            app.setup.selected_harnesses.clear();
+            app.setup.selected_harnesses.insert("direct".into());
+            app.start_gui_benchmark();
+            app.start_gui_benchmark(); // already-running guard
+            let _ = ctx.run(
+                egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)), ..Default::default() },
+                |ctx| app.step_frame(ctx),
+            );
+            for _ in 0..100 {
+                std::thread::sleep(Duration::from_millis(25));
+                app.drain_messages();
+                if !app.setup.is_running {
+                    break;
+                }
+            }
+            assert!(!app.setup.is_running, "mock GUI benchmark should finish: {}", app.setup.active_banner);
+        }
+
+        // Trigger on_exit cleanly
+        app.setup.is_running = true;
+        app.on_exit(None);
+        assert!(app.setup.cancel_flag.load(Ordering::Relaxed));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     /// Live end-to-end GUI functional test driven entirely by environment variables

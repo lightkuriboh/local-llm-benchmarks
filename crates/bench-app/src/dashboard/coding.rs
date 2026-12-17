@@ -475,3 +475,34 @@ fn verify_rank(c: &CodingVerificationRecord) -> u8 {
         0
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn test_find_html_entry_and_verify_rank() {
+        let ws = Path::new("/ws");
+        assert_eq!(
+            find_html_entry(ws, &["app.js".into(), "INDEX.HTML".into()]),
+            ws.join("INDEX.HTML")
+        );
+        assert_eq!(
+            find_html_entry(ws, &["dist/index.html".into()]),
+            ws.join("dist/index.html")
+        );
+        assert_eq!(find_html_entry(ws, &[]), ws.join("index.html"));
+
+        let mut r = CodingVerificationRecord::default();
+        assert_eq!(verify_rank(&r), 0);
+        r.file_count = 1;
+        assert_eq!(verify_rank(&r), 1);
+        r.has_html = true;
+        assert_eq!(verify_rank(&r), 2);
+        r.js_syntax_ok = Some(true);
+        assert_eq!(verify_rank(&r), 3);
+        r.verify_script_ok = Some(true);
+        assert_eq!(verify_rank(&r), 4);
+    }
+}

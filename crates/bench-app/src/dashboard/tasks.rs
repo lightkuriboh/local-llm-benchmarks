@@ -1243,3 +1243,18 @@ fn unique_prompt_id(existing: &[PromptItem], base: &str) -> String {
         n += 1;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_unique_prompt_id_collision() {
+        let items = vec![
+            PromptItem { id: "p".into(), ..Default::default() },
+            PromptItem { id: "p_2".into(), ..Default::default() },
+        ];
+        assert_eq!(unique_prompt_id(&items, "p"), "p_3");
+        assert_eq!(unique_prompt_id(&items, "fresh"), "fresh");
+    }
+}

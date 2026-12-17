@@ -1296,3 +1296,379 @@ async fn run_cli_command(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn spawn_mock_ollama() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16384];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let (ctype, body) = if first.contains("GET /api/tags") {
+                        ("application/json", r#"{"models":[{"name":"mock:0.5b","size":123,"details":{"parameter_size":"0.5B","quantization_level":"Q8_0"}}]}"#.to_string())
+                    } else if first.contains("POST /api/chat") {
+                        let line1 = r#"{"model":"mock:0.5b","message":{"role":"assistant","content":"Hello!"},"done":false}"#;
+                        let line2 = r#"{"model":"mock:0.5b","message":{"role":"assistant","content":""},"done":true,"prompt_eval_count":5,"eval_count":2,"prompt_eval_duration":10000000,"eval_duration":20000000,"load_duration":5000000,"total_duration":35000000,"done_reason":"stop"}"#;
+                        ("application/x-ndjson", format!("{}\n{}\n", line1, line2))
+                    } else if first.contains("POST /api/show") {
+                        ("application/json", r#"{"modelfile":"FROM mock"}"#.to_string())
+                    } else {
+                        ("application/json", "{}".to_string())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        ctype, body.len(), body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        format!("http://{}", addr)
+    }
+
+    #[tokio::test]
+    async fn test_cli_subcommands_end_to_end() {
+        let tmp = std::env::temp_dir().join(format!(
+            "llm_bench_cli_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let store = BenchmarkStore::open(tmp.join("benchmarks.db")).unwrap();
+        let url = spawn_mock_ollama().await;
+
+        // Parse & run Hw, Models, Sync (empty), Runs (empty)
+        run_cli_command(Commands::Hw, store.clone(), tmp.clone(), url.clone()).await.unwrap();
+        run_cli_command(Commands::Models, store.clone(), tmp.clone(), url.clone()).await.unwrap();
+        run_cli_command(Commands::Sync { run_id: None }, store.clone(), tmp.clone(), url.clone()).await.unwrap();
+        run_cli_command(Commands::Runs { limit: 10 }, store.clone(), tmp.clone(), url.clone()).await.unwrap();
+
+        // ImportDataset (CSV -> save + out_toml + preview)
+        let csv_in = tmp.join("ds.csv");
+        std::fs::write(&csv_in, "id,prompt\np1,Say hi\n").unwrap();
+        let out_toml = tmp.join("ds.toml");
+        run_cli_command(
+            Commands::ImportDataset {
+                file: csv_in.clone(),
+                name: Some("CLI DS".into()),
+                save: true,
+                out_toml: Some(out_toml.clone()),
+            },
+            store.clone(),
+            tmp.clone(),
+            url.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(out_toml.is_file());
+        run_cli_command(
+            Commands::ImportDataset {
+                file: out_toml.clone(),
+                name: None,
+                save: false,
+                out_toml: None,
+            },
+            store.clone(),
+            tmp.clone(),
+            url.clone(),
+        )
+        .await
+        .unwrap();
+
+        // Run benchmark via CLI against mock Ollama (via Cli::try_parse_from)
+        let export_csv = tmp.join("out.csv");
+        let export_json = tmp.join("out.json");
+        let parsed = Cli::try_parse_from([
+            "llm-bench",
+            "--data-dir",
+            &tmp.to_string_lossy(),
+            "--ollama-url",
+            &url,
+            "run",
+            "--name",
+            "cli-smoke",
+            "--run-id",
+            "cli-r1",
+            "--engine",
+            "ollama",
+            "--model",
+            "mock:0.5b",
+            "--prompt",
+            "Hello",
+            "--max-tokens",
+            "16",
+            "--cooldown-ms",
+            "0",
+            "--export-csv",
+            &export_csv.to_string_lossy(),
+            "--export-json",
+            &export_json.to_string_lossy(),
+        ])
+        .unwrap();
+        run_cli_command(parsed.command.unwrap(), store.clone(), tmp.clone(), url.clone())
+            .await
+            .unwrap();
+        assert!(export_csv.is_file() && export_json.is_file());
+
+        // Runs, Show, Export, ModelPaths, ShowConfig (normal + raw), Sync (specific run_id)
+        run_cli_command(Commands::Runs { limit: 10 }, store.clone(), tmp.clone(), url.clone()).await.unwrap();
+        run_cli_command(Commands::Show { run_id: "cli-r1".into() }, store.clone(), tmp.clone(), url.clone()).await.unwrap();
+        run_cli_command(
+            Commands::Export {
+                run_id: "cli-r1".into(),
+                csv: Some(tmp.join("e2.csv")),
+                json: Some(tmp.join("e2.json")),
+            },
+            store.clone(),
+            tmp.clone(),
+            url.clone(),
+        )
+        .await
+        .unwrap();
+        run_cli_command(Commands::ModelPaths { run_id: Some("cli-r1".into()) }, store.clone(), tmp.clone(), url.clone()).await.unwrap();
+        run_cli_command(
+            Commands::ShowConfig {
+                model: "mock:0.5b".into(),
+                engine: Some("ollama".into()),
+                run_id: Some("cli-r1".into()),
+                raw: false,
+            },
+            store.clone(),
+            tmp.clone(),
+            url.clone(),
+        )
+        .await
+        .unwrap();
+        run_cli_command(
+            Commands::ShowConfig {
+                model: "mock".into(),
+                engine: None,
+                run_id: Some("cli-r1".into()),
+                raw: true,
+            },
+            store.clone(),
+            tmp.clone(),
+            url.clone(),
+        )
+        .await
+        .unwrap();
+        run_cli_command(Commands::Sync { run_id: Some("cli-r1".into()) }, store.clone(), tmp.clone(), url.clone()).await.unwrap();
+
+        // Annotate + Annotations (list + export CSV/JSON) + clear
+        let ann_csv = tmp.join("ann.csv");
+        let ann_json = tmp.join("ann.json");
+        run_cli_command(
+            Commands::Annotate {
+                run_id: "cli-r1".into(),
+                target_key: "run".into(),
+                stars: Some(5),
+                note: Some("Great".into()),
+                tags: Some("keeper".into()),
+                kind: Some("run".into()),
+            },
+            store.clone(),
+            tmp.clone(),
+            url.clone(),
+        )
+        .await
+        .unwrap();
+        run_cli_command(
+            Commands::Annotations {
+                run_id: "cli-r1".into(),
+                min_stars: Some(4),
+                export_csv: Some(ann_csv.clone()),
+                export_json: Some(ann_json.clone()),
+            },
+            store.clone(),
+            tmp.clone(),
+            url.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(ann_csv.is_file() && ann_json.is_file());
+
+        // Exercise --prompts-file, --output-layout flat, --gpu-preset default/bad, unknown layout, missing show-config
+        let pf_parsed = Cli::try_parse_from([
+            "llm-bench", "--data-dir", &tmp.to_string_lossy(), "--ollama-url", &url,
+            "run", "--model", "mock:0.5b", "--prompts-file", &out_toml.to_string_lossy(),
+            "--output-layout", "flat", "--run-id", "cli-r2", "--cooldown-ms", "0", "--num-ctx", "4096",
+        ]).unwrap();
+        run_cli_command(pf_parsed.command.unwrap(), store.clone(), tmp.clone(), url.clone()).await.unwrap();
+        let bad_layout = Cli::try_parse_from(["llm-bench", "run", "--model", "m", "--output-layout", "nope"]).unwrap();
+        assert!(run_cli_command(bad_layout.command.unwrap(), store.clone(), tmp.clone(), url.clone()).await.is_err());
+        let bad_preset = Cli::try_parse_from(["llm-bench", "run", "--model", "m", "--gpu-preset", "nope"]).unwrap();
+        assert!(run_cli_command(bad_preset.command.unwrap(), store.clone(), tmp.clone(), url.clone()).await.is_err());
+        let bad_eng = Cli::try_parse_from(["llm-bench", "run", "--engine", "bogus", "--model", "m"]).unwrap();
+        assert!(run_cli_command(bad_eng.command.unwrap(), store.clone(), tmp.clone(), url.clone()).await.is_err());
+        let bad_h = Cli::try_parse_from(["llm-bench", "run", "--model", "m", "--harness", "no_such_h"]).unwrap();
+        assert!(run_cli_command(bad_h.command.unwrap(), store.clone(), tmp.clone(), url.clone()).await.is_err());
+        assert!(run_cli_command(Commands::Show { run_id: "missing-run".into() }, store.clone(), tmp.clone(), url.clone()).await.is_ok());
+        assert!(run_cli_command(
+            Commands::ShowConfig { model: "no_such_model".into(), engine: None, run_id: Some("cli-r1".into()), raw: false },
+            store.clone(), tmp.clone(), url.clone(),
+        ).await.is_err());
+        let _ = run_cli_command(Commands::ModelPaths { run_id: None }, store.clone(), tmp.clone(), url.clone()).await;
+
+        // Exercise recipes-file, llamacpp/vllm/mlx target builders, and gpu-preset/gpu-config expansion
+        // (using an unknown harness so it terminates before spawning external engine processes)
+        let recipes_toml = tmp.join("recipes.toml");
+        #[derive(serde::Serialize)]
+        struct Rf {
+            targets: Vec<ModelTarget>,
+        }
+        let target_toml = toml::to_string(&Rf {
+            targets: vec![ModelTarget::ollama("mock:0.5b", "c1")],
+        })
+        .unwrap();
+        std::fs::write(&recipes_toml, target_toml).unwrap();
+        for extra_args in [
+            vec!["--recipes-file", recipes_toml.to_str().unwrap(), "--gpu-preset", "default", "--gpu-config", "auto"],
+            vec!["--gpu-preset", "tuning", "--engine", "llamacpp", "--model", "demo:1b", "--llama-ctk", "q8_0", "--llama-ctv", "q8_0"],
+            vec!["--engine", "llamacpp", "--model", "/nonexistent/model.gguf"],
+            vec!["--engine", "vllm", "--model", "org/model"],
+            vec!["--engine", "mlx", "--model", "mlx-community/model"],
+        ] {
+            let mut argv = vec!["llm-bench", "run", "--harness", "no_such_h"];
+            argv.extend(extra_args);
+            let p = Cli::try_parse_from(argv).unwrap();
+            let err = run_cli_command(p.command.unwrap(), store.clone(), tmp.clone(), url.clone())
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("no_such_h") || err.to_string().contains("harness") || err.to_string().contains("Unknown"), "unexpected err: {}", err);
+        }
+
+        // Exercise ShowConfig with missing engine recipe, run_id: None auto-pick, catalog metadata & ambiguity
+        let run_meta_dir = tmp.join("runs/cli-meta");
+        std::fs::create_dir_all(&run_meta_dir).unwrap();
+        std::fs::write(
+            run_meta_dir.join("master_progress.json"),
+            r#"{"run_id":"cli-meta","total_planned_jobs":0,"jobs":{}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            run_meta_dir.join("reproducibility_master.json"),
+            r#"{
+                "models": [
+                    {
+                        "slug": "cat-alpha",
+                        "display_name": "Cat Alpha",
+                        "source_kind": "local_gguf",
+                        "gguf_rel_path": "dir/alpha.gguf",
+                        "mmproj_rel_path": "dir/alpha-mm.gguf",
+                        "draft_rel_path": "dir/alpha-draft.gguf",
+                        "engines": ["llamacpp"],
+                        "architecture": "qwen2",
+                        "quantization": "Q4_K_M",
+                        "ctx_size": 16384,
+                        "kv_cache_type": "q8_0",
+                        "readme_notes": "Use temp 0.6"
+                    },
+                    {
+                        "slug": "cat-alpha-2",
+                        "display_name": "Cat Alpha 2",
+                        "source_kind": "ollama_existing",
+                        "ollama_tag": "alpha:2",
+                        "engines": ["ollama"]
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+        run_cli_command(Commands::Sync { run_id: None }, store.clone(), tmp.clone(), url.clone()).await.unwrap();
+        run_cli_command(Commands::ModelPaths { run_id: Some("cli-meta".into()) }, store.clone(), tmp.clone(), url.clone()).await.unwrap();
+        run_cli_command(
+            Commands::ShowConfig {
+                model: "cat-alpha".into(),
+                engine: None,
+                run_id: Some("cli-meta".into()),
+                raw: false,
+            },
+            store.clone(),
+            tmp.clone(),
+            url.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(run_cli_command(
+            Commands::ShowConfig {
+                model: "cat-".into(),
+                engine: None,
+                run_id: Some("cli-meta".into()),
+                raw: false,
+            },
+            store.clone(),
+            tmp.clone(),
+            url.clone(),
+        )
+        .await
+        .is_err());
+        let _ = run_cli_command(
+            Commands::ShowConfig {
+                model: "mock:0.5b".into(),
+                engine: None,
+                run_id: None,
+                raw: false,
+            },
+            store.clone(),
+            tmp.clone(),
+            url.clone(),
+        )
+        .await;
+        run_cli_command(
+            Commands::ShowConfig {
+                model: "mock:0.5b".into(),
+                engine: Some("llamacpp".into()),
+                run_id: Some("cli-r1".into()),
+                raw: false,
+            },
+            store.clone(),
+            tmp.clone(),
+            url.clone(),
+        )
+        .await
+        .unwrap();
+
+        run_cli_command(
+            Commands::Annotate {
+                run_id: "cli-r1".into(),
+                target_key: "run".into(),
+                stars: Some(0),
+                note: Some(String::new()),
+                tags: Some(String::new()),
+                kind: None,
+            },
+            store.clone(),
+            tmp.clone(),
+            url.clone(),
+        )
+        .await
+        .unwrap();
+        run_cli_command(
+            Commands::Annotations {
+                run_id: "cli-r1".into(),
+                min_stars: None,
+                export_csv: None,
+                export_json: None,
+            },
+            store.clone(),
+            tmp.clone(),
+            url.clone(),
+        )
+        .await
+        .unwrap();
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

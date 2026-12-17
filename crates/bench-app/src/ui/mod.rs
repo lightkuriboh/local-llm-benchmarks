@@ -665,6 +665,12 @@ impl eframe::App for BenchDesktopApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.render_ui(ctx);
+    }
+}
+
+impl BenchDesktopApp {
+    pub(crate) fn render_ui(&mut self, ctx: &egui::Context) {
         self.drain_runner_events();
         self.drain_discovery_events();
         self.drain_live_hardware();
@@ -771,5 +777,376 @@ mod tests {
         }
         assert!(buf.len() <= 24_000);
         assert!(buf.len() >= 15_900);
+    }
+
+    fn click_legacy_text(
+        app: &mut BenchDesktopApp,
+        ctx: &egui::Context,
+        size: egui::Vec2,
+        needle: &str,
+    ) -> bool {
+        fn find(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<egui::Pos2> {
+            fn walk(s: &egui::Shape, needle: &str) -> Option<egui::Pos2> {
+                match s {
+                    egui::Shape::Text(ts) if ts.galley.text().contains(needle) => {
+                        Some(ts.visual_bounding_rect().center())
+                    }
+                    egui::Shape::Vec(v) => v.iter().find_map(|x| walk(x, needle)),
+                    _ => None,
+                }
+            }
+            shapes.iter().find_map(|cs| walk(&cs.shape, needle))
+        }
+        let base = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            ..Default::default()
+        };
+        let out = ctx.run(base.clone(), |ctx| app.render_ui(ctx));
+        let Some(pos) = find(&out.shapes, needle) else {
+            return false;
+        };
+        for pressed in [true, false] {
+            let mut inp = base.clone();
+            inp.events.push(egui::Event::PointerMoved(pos));
+            inp.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let _ = ctx.run(inp, |ctx| app.render_ui(ctx));
+        }
+        let _ = ctx.run(base, |ctx| app.render_ui(ctx));
+        true
+    }
+
+    #[test]
+    fn test_legacy_ui_headless_all_tabs_empty_and_populated() {
+        use bench_core::{GpuSnapshot, TelemetrySummary, TrialMetrics, TrialStatus};
+        use eframe::App as _;
+        let tmp = std::env::temp_dir().join(format!(
+            "llm_bench_legacy_ui_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let store = BenchmarkStore::open(tmp.join("bench.db")).unwrap();
+        let rt = Arc::new(tokio::runtime::Runtime::new().unwrap());
+        let monitor = Arc::new(HardwareMonitor::new());
+        let mut app = BenchDesktopApp::new(
+            rt,
+            store.clone(),
+            monitor,
+            tmp.clone(),
+            "http://127.0.0.1:9".into(),
+        );
+        let ctx = egui::Context::default();
+        apply_dark_engineering_theme(&ctx);
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1400.0, 900.0),
+            )),
+            ..Default::default()
+        };
+
+        let all_tabs = [
+            ActiveTab::Runner,
+            ActiveTab::Results,
+            ActiveTab::Inspector,
+            ActiveTab::Config,
+            ActiveTab::Hardware,
+        ];
+        // 1. Empty across all 5 tabs
+        for tab in all_tabs {
+            app.active_tab = tab;
+            let _ = ctx.run(raw.clone(), |ctx| app.render_ui(ctx));
+        }
+
+        // 2. Populate DB with a run, trial, artifacts, telemetry samples, saved target & MCP server
+        let out_dir = tmp.join("runs/r1/out");
+        let ws_dir = out_dir.join("workspace");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        std::fs::write(out_dir.join("response.md"), "Hello response").unwrap();
+        std::fs::write(out_dir.join("prompt.md"), "Hello prompt").unwrap();
+        std::fs::write(out_dir.join("metadata.json"), "{}").unwrap();
+        std::fs::write(out_dir.join("proxy_trace.jsonl"), "{}\n").unwrap();
+        std::fs::write(out_dir.join("harness.log"), "ok\n").unwrap();
+        std::fs::write(ws_dir.join("main.rs"), "fn main() {}\n").unwrap();
+
+        let gpu = GpuSnapshot {
+            index: 0,
+            uuid: None,
+            pci_bus_id: None,
+            name: "Test GPU".into(),
+            vendor: "NVIDIA".into(),
+            vram_used_mib: 4096.0,
+            vram_total_mib: 16384.0,
+            gpu_util_pct: 80.0,
+            mem_util_pct: 50.0,
+            power_watts: Some(150.0),
+            temp_celsius: Some(60.0),
+            gpu_clock_mhz: Some(1800),
+            mem_clock_mhz: Some(7000),
+        };
+        let run = BenchmarkRun {
+            id: "r1".into(),
+            name: "Run 1".into(),
+            suite_name: "Suite".into(),
+            created_at: chrono::Utc::now(),
+            finished_at: Some(chrono::Utc::now()),
+            status: "completed".into(),
+            system_prompt_hash: "h".into(),
+            output_root_dir: tmp.join("runs/r1"),
+            environment: app.env_snapshot.clone(),
+            notes: "note".into(),
+        };
+        store.insert_run(&run).unwrap();
+        let trial = TrialResult {
+            id: "t1".into(),
+            run_id: "r1".into(),
+            engine: bench_core::EngineKind::Ollama,
+            model_id: "demo:1b".into(),
+            config_name: "default".into(),
+            harness_name: "direct".into(),
+            prompt_id: "p1".into(),
+            prompt_title: "Prompt 1".into(),
+            iteration: 1,
+            is_warmup: false,
+            status: TrialStatus::Succeeded,
+            error_message: None,
+            started_at: chrono::Utc::now(),
+            finished_at: chrono::Utc::now(),
+            metrics: TrialMetrics {
+                decode_tps: 100.0,
+                prefill_tps: 2000.0,
+                ttft_ms: 40.0,
+                decode_duration_ms: 1000.0,
+                prefill_duration_ms: 20.0,
+                e2e_duration_ms: 1050.0,
+                completion_tokens: 100,
+                prompt_tokens: 40,
+                tokens_per_joule: Some(0.5),
+                ..Default::default()
+            },
+            telemetry: TelemetrySummary {
+                total_vram_peak_mib: 4096.0,
+                total_energy_joules: Some(200.0),
+                ..Default::default()
+            },
+            output_dir: out_dir,
+            workspace_dir: ws_dir,
+            files_created: vec!["main.rs".into()],
+            output_bytes_written: 13,
+            response_preview: "Hello response".into(),
+            recipe_json: "{}".into(),
+            gpu_config: None,
+        };
+        let sample = TelemetrySample {
+            timestamp_ms: 1000,
+            elapsed_ms: 500.0,
+            cpu_util_pct: 20.0,
+            ram_used_mib: 8000.0,
+            ram_total_mib: 32000.0,
+            swap_used_mib: 0.0,
+            gpus: vec![gpu],
+        };
+        store.insert_trial(&trial, std::slice::from_ref(&sample)).unwrap();
+        app.live_hw_history.push_back(sample);
+        app.saved_targets.push(ModelTarget::ollama("demo:1b", "c1"));
+        app.discovered_models.push(DiscoveredModel {
+            engine: bench_core::EngineKind::Ollama,
+            model_id: "demo:1b".into(),
+            size_bytes: 1_000_000_000,
+            parameter_size: Some("1B".into()),
+            quantization: Some("Q8_0".into()),
+            family: Some("llama".into()),
+            gguf_path: None,
+        });
+        app.mcp_servers.push(McpServerConfig {
+            name: "m1".into(),
+            command: "echo".into(),
+            args: vec!["hi".into()],
+            env: Default::default(),
+            enabled: true,
+        });
+        app.refresh_runs();
+
+        for tab in all_tabs {
+            app.active_tab = tab;
+            let _ = ctx.run(raw.clone(), |ctx| app.render_ui(ctx));
+        }
+        app.active_tab = ActiveTab::Results;
+        for metric in [
+            ChartMetric::DecodeTps,
+            ChartMetric::PrefillTps,
+            ChartMetric::TtftMs,
+            ChartMetric::TokensPerJoule,
+            ChartMetric::PeakVramMib,
+        ] {
+            app.chart_metric = metric;
+            let _ = ctx.run(raw.clone(), |ctx| app.render_ui(ctx));
+        }
+        app.active_tab = ActiveTab::Inspector;
+        app.inspector_selected_ws_file = Some("main.rs".into());
+        for ftab in [
+            InspectorFileTab::Response,
+            InspectorFileTab::Prompt,
+            InspectorFileTab::Metadata,
+            InspectorFileTab::ProxyTrace,
+            InspectorFileTab::HarnessLog,
+            InspectorFileTab::WorkspaceFiles,
+        ] {
+            app.inspector_tab = ftab;
+            app.invalidate_inspector_cache();
+            let _ = ctx.run(raw.clone(), |ctx| app.render_ui(ctx));
+        }
+
+        // Exercise validation branches in start_benchmark
+        app.custom_gpu_spec = "invalid_spec".into();
+        app.start_benchmark();
+        assert!(app.active_banner.contains("Invalid custom GPU spec"));
+        app.custom_gpu_spec.clear();
+        app.start_benchmark();
+        assert!(app.active_banner.contains("Select at least one"));
+        app.selected_ollama_models.insert("demo:1b".into());
+        app.suite.prompts.clear();
+        app.start_benchmark();
+        assert!(app.active_banner.contains("Add at least one prompt"));
+
+        // Exercise runner & discovery event draining + log ring cap + on_exit
+        let (etx, erx) = mpsc::unbounded_channel();
+        app.event_rx = Some(erx);
+        app.is_running = true;
+        etx.send(RunnerEvent::RunStarted { run_id: "r1".into(), total_steps: 1 }).unwrap();
+        etx.send(RunnerEvent::Status { message: "working".into() }).unwrap();
+        etx.send(RunnerEvent::TrialStarted {
+            step_index: 1,
+            total_steps: 1,
+            model_id: "demo:1b".into(),
+            config_name: "default".into(),
+            harness_name: "direct".into(),
+            prompt_title: "P1".into(),
+            is_warmup: true,
+        }).unwrap();
+        etx.send(RunnerEvent::StreamDelta { text: "tok ".into() }).unwrap();
+        etx.send(RunnerEvent::TrialCompleted { trial: Box::new(trial) }).unwrap();
+        etx.send(RunnerEvent::RunFinished { run_id: "r1".into(), status: "completed".into() }).unwrap();
+        app.drain_runner_events();
+        assert!(!app.is_running);
+
+        let (dtx, drx) = mpsc::unbounded_channel();
+        app.discovery_rx = Some(drx);
+        dtx.send(Err("offline".into())).unwrap();
+        app.drain_discovery_events();
+        assert!(app.discovery_status.contains("offline"));
+
+        for i in 0..210 {
+            app.push_log(format!("line {}", i));
+        }
+        assert_eq!(app.event_log.len(), 200);
+
+        // Exercise interactive clicks in Config, Runner, and Results tabs (never Open Folder)
+        let big = egui::vec2(1600.0, 1400.0);
+        app.active_tab = ActiveTab::Config;
+        app.draft_llama_name = "u-cfg".into();
+        app.draft_llama_model_label = "u-model".into();
+        app.draft_llama.model_source = "ollama://demo:1b".into();
+        app.draft_llama.tensor_split = Some("   ".into());
+        app.draft_mcp_name = "u-mcp".into();
+        app.draft_mcp_cmd = "echo".into();
+        app.draft_mcp_args = "ok".into();
+        app.zed_acp_agents.push("codex".into());
+        for lbl in ["Save llama.cpp Recipe", "+ Add", "direct —", "🗑"] {
+            let _ = click_legacy_text(&mut app, &ctx, big, lbl);
+        }
+
+        app.active_tab = ActiveTab::Runner;
+        if let Some(first) = app.discovered_models.first_mut() {
+            first.gguf_path = Some(tmp.join("demo.gguf"));
+        }
+        for lbl in ["+ llama.cpp", "Load Built-in Trial Suite", "+ Add Prompt", "System Prompt Template", "demo:1b", "🗑"] {
+            let _ = click_legacy_text(&mut app, &ctx, big, lbl);
+        }
+        app.is_running = true;
+        let _ = click_legacy_text(&mut app, &ctx, big, "Cancel");
+        app.is_running = false;
+
+        app.active_tab = ActiveTab::Results;
+        for lbl in ["Reload", "Export CSV", "Export JSON"] {
+            let _ = click_legacy_text(&mut app, &ctx, big, lbl);
+        }
+        // Empty trials branch with non-empty runs
+        app.selected_run_trials.clear();
+        let _ = ctx.run(raw.clone(), |ctx| app.render_ui(ctx));
+
+        let (dtx_ok, drx_ok) = mpsc::unbounded_channel();
+        app.discovery_rx = Some(drx_ok);
+        dtx_ok.send(Ok(vec![])).unwrap();
+        app.drain_discovery_events();
+
+        // Exercise start_benchmark happy path against a tiny mock Ollama server
+        let mock_url: String = app.rt.block_on(async {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 8192];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let body = if req.starts_with("POST /api/chat") {
+                            "{\"model\":\"mock:1b\",\"message\":{\"role\":\"assistant\",\"content\":\"ok\"},\"done\":true,\"prompt_eval_count\":3,\"eval_count\":1,\"prompt_eval_duration\":1000000,\"eval_duration\":1000000,\"load_duration\":1000000,\"total_duration\":3000000,\"done_reason\":\"stop\"}\n"
+                        } else {
+                            "{}"
+                        };
+                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+            format!("http://{}", addr)
+        });
+        app.ollama_url = mock_url.clone();
+        app.selected_ollama_models.clear();
+        app.selected_ollama_models.insert("mock:1b".into());
+        let mut saved_ol = ModelTarget::ollama("mock:1b", "saved-ol");
+        if let bench_core::EngineRecipe::Ollama(ref mut r) = saved_ol.recipe {
+            r.base_url = mock_url;
+        }
+        let sid = saved_ol.id.clone();
+        app.saved_targets = vec![saved_ol];
+        app.selected_recipe_ids.clear();
+        app.selected_recipe_ids.insert(sid);
+        app.selected_gpu_profiles.clear();
+        app.custom_gpu_spec = "auto".into();
+        app.mcp_servers.clear();
+        app.iterations = 1;
+        app.warmup_runs = 0;
+        app.cooldown_ms = 0;
+        app.suite.prompts = vec![bench_core::PromptItem {
+            id: "p1".into(),
+            title: "P1".into(),
+            prompt: "hi".into(),
+            ..Default::default()
+        }];
+        app.start_benchmark();
+        for _ in 0..80 {
+            std::thread::sleep(Duration::from_millis(20));
+            app.drain_runner_events();
+            if !app.is_running {
+                break;
+            }
+        }
+        assert!(!app.is_running);
+
+        app.is_running = true;
+        app.on_exit(None);
+        assert!(app.cancel_flag.load(Ordering::Relaxed));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

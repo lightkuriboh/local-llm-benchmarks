@@ -2157,5 +2157,66 @@ mod tests {
         assert_eq!(merged_plan.mcp_servers.len(), 1);
         assert_eq!(merged_plan.mcp_servers[0].name, "demo-mcp");
         assert_eq!(merged_total, 6); // 1 model * 1 gpu * 1 harness * 2 prompts * 3 iters
+        assert!(s.render_cli_command(Path::new(".")).contains("multi-suite"));
+
+        // Additional SetupState edge cases: draft builder, sampling errors, CLI rendering, truncation
+        s.draft_gguf_path.clear();
+        assert!(s.build_draft_target().is_err());
+        s.draft_gguf_path = "/models/my model.gguf".into();
+        s.draft_mmproj_path = "/models/mm.gguf".into();
+        s.draft_spec_path = "/models/draft.gguf".into();
+        s.draft_label.clear();
+        s.draft_config_name.clear();
+        s.draft_engine = DraftEngineChoice::LlamaCpp;
+        let t_lc = s.build_draft_target().unwrap();
+        assert_eq!(t_lc.model_id, "my model");
+        s.draft_engine = DraftEngineChoice::OllamaImport;
+        s.ollama_modelfile_directives = "RENDERER gemma4\n".into();
+        let t_ol = s.build_draft_target().unwrap();
+        assert!(matches!(t_ol.recipe, EngineRecipe::Ollama(_)));
+
+        s.top_k_str = "bad".into();
+        assert!(s.sampling_params().is_err());
+        s.top_k_str.clear();
+        s.min_p_str = "bad".into();
+        assert!(s.sampling_params().is_err());
+        s.min_p_str.clear();
+        s.seed_str = "bad".into();
+        assert!(s.sampling_params().is_err());
+        s.seed_str = "42".into();
+
+        s.selected_ollama_models.clear();
+        s.selected_ollama_as_llama.insert("m:1b".into());
+        assert!(s.render_cli_command(Path::new(".")).contains("ollama://m:1b"));
+        s.selected_ollama_as_llama.clear();
+        s.saved_targets.push(t_lc.clone());
+        s.selected_saved_ids.insert(t_lc.id.clone());
+        s.selected_gpu_profiles.clear();
+        s.selected_gpu_profiles.insert("cpu-only".into());
+        s.custom_gpu_spec = "auto".into();
+        s.task_mode = TaskSourceMode::CustomToml;
+        s.custom_toml_path = "a b'c.toml".into();
+        s.custom_toml_suite = None;
+        assert!(s.build_plan(&gpus).is_err());
+        let cmd2 = s.render_cli_command(Path::new("."));
+        assert!(cmd2.contains("--gpu-config cpu") && cmd2.contains("--prompts-file"));
+        s.task_mode = TaskSourceMode::Preset;
+        s.selected_preset_ids.clear();
+        assert!(s.build_plan(&gpus).is_err());
+        s.task_mode = TaskSourceMode::InlinePrompt;
+        s.inline_prompt.clear();
+        assert!(s.build_plan(&gpus).is_err());
+        s.inline_prompt = "ok".into();
+        s.selected_harnesses.clear();
+        assert!(s.build_plan(&gpus).is_err());
+
+        for _ in 0..310 {
+            s.push_log("x".into());
+        }
+        assert_eq!(s.event_log.len(), 300);
+        for _ in 0..3000 {
+            s.append_stream("a—🚀中");
+        }
+        assert!(s.live_stream_buf.len() <= 24_000);
     }
 }
