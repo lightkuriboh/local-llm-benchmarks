@@ -1,10 +1,13 @@
-use crate::models::{BenchmarkRun, HardwareEnvironment};
+use crate::models::{
+    BenchmarkRun, EngineRecipe, GpuRunConfig, GpuSelectionMode, HardwareEnvironment,
+    LlamaCppRecipe, OllamaRecipe,
+};
 use crate::storage::BenchmarkStore;
 use anyhow::{Context, Result};
 use chrono::Utc;
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Deserializer, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -57,13 +60,83 @@ pub struct CatalogModelInfo {
     #[serde(default)]
     pub use_engine_defaults: bool,
     #[serde(default)]
+    pub temperature: Option<f32>,
+    #[serde(default)]
+    pub top_p: Option<f32>,
+    #[serde(default)]
+    pub top_k: Option<u32>,
+    #[serde(default)]
+    pub min_p: Option<f32>,
+    #[serde(default)]
+    pub repeat_penalty: Option<f32>,
+    #[serde(default)]
+    pub presence_penalty: Option<f32>,
+    #[serde(default)]
     pub ctx_size: Option<u32>,
     #[serde(default)]
     pub kv_cache_type: Option<String>,
     #[serde(default)]
+    pub llama_extra_args: Vec<String>,
+    #[serde(default)]
+    pub ollama_modelfile_directives: Vec<String>,
+    #[serde(default)]
+    pub llama_fallback_no_draft: bool,
+    #[serde(default)]
     pub readme_notes: String,
     #[serde(default)]
     pub sort_order: usize,
+}
+
+impl CatalogModelInfo {
+    /// Concise single-line summary of catalog sampling overrides.
+    pub fn sampling_summary(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(t) = self.temperature {
+            parts.push(format!("T={}", format_compact_f32(t)));
+        }
+        if let Some(p) = self.top_p {
+            parts.push(format!("top_p={}", format_compact_f32(p)));
+        }
+        if let Some(k) = self.top_k {
+            parts.push(format!("top_k={}", k));
+        }
+        if let Some(mp) = self.min_p {
+            parts.push(format!("min_p={}", format_compact_f32(mp)));
+        }
+        if let Some(rp) = self.repeat_penalty {
+            parts.push(format!("rep={}", format_compact_f32(rp)));
+        }
+        if let Some(pp) = self.presence_penalty {
+            parts.push(format!("pp={}", format_compact_f32(pp)));
+        }
+        if parts.is_empty() {
+            if self.use_engine_defaults {
+                "engine defaults".into()
+            } else {
+                "-".into()
+            }
+        } else {
+            parts.join(" · ")
+        }
+    }
+
+    pub fn mode_label(&self) -> &'static str {
+        if self.use_engine_defaults {
+            "engine defaults"
+        } else {
+            "custom README"
+        }
+    }
+}
+
+fn format_compact_f32(v: f32) -> String {
+    let s = format!("{:.3}", v);
+    let s = s.trim_end_matches('0');
+    if let Some(stripped) = s.strip_suffix('.') {
+        format!("{}.0", stripped)
+    } else {
+        s.to_string()
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -443,6 +516,369 @@ impl ModelPathInfo {
     }
 }
 
+/// Extra run-level environment settings read from `reproducibility_master.json`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunEnvDetails {
+    pub node_version: String,
+    pub gpu_vram_mib: Option<u64>,
+    pub gpu_power_limit_w: String,
+    pub gpu_initial_temp_c: String,
+    pub project_timeout_secs: Option<u64>,
+    pub cooldown_ms: Option<u64>,
+    pub selected_suites: Vec<String>,
+}
+
+/// Recorded per-`(model_slug, engine)` runtime configuration extracted from `trial_results`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ModelRunConfig {
+    pub model_slug: String,
+    pub engine: String,
+    pub recorded_model_id: String,
+    pub config_name: String,
+    pub harnesses: Vec<String>,
+    pub trial_count: usize,
+    pub succeeded_count: usize,
+    pub recipe_variant_count: usize,
+    pub observed_ctx_sizes: Vec<u32>,
+    pub recipe: Option<EngineRecipe>,
+    pub gpu_config: Option<GpuRunConfig>,
+    pub recipe_json: String,
+    pub gpu_config_json: String,
+    pub config_toml_rel: Option<String>,
+}
+
+impl ModelRunConfig {
+    pub fn ctx_size(&self) -> Option<u32> {
+        match self.recipe.as_ref()? {
+            EngineRecipe::LlamaCpp(r) => Some(r.ctx_size),
+            EngineRecipe::Ollama(r) => r.num_ctx,
+            EngineRecipe::Vllm(r) => r.max_model_len,
+            EngineRecipe::Mlx(_) => None,
+        }
+    }
+
+    pub fn kv_cache_label(&self) -> String {
+        match self.recipe.as_ref() {
+            Some(EngineRecipe::LlamaCpp(r)) => match (&r.cache_type_k, &r.cache_type_v) {
+                (Some(k), Some(v)) if k == v => k.clone(),
+                (Some(k), Some(v)) => format!("{}/{}", k, v),
+                (Some(k), None) => k.clone(),
+                (None, Some(v)) => v.clone(),
+                (None, None) => "default".into(),
+            },
+            _ => self
+                .gpu_config
+                .as_ref()
+                .and_then(|g| g.kv_cache_type.clone())
+                .unwrap_or_else(|| "default".into()),
+        }
+    }
+
+    /// Concise single-line summary for tables and tooltips.
+    pub fn short_summary(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(ctx) = self.ctx_size() {
+            parts.push(format!("ctx={}", ctx));
+        }
+        match self.recipe.as_ref() {
+            Some(EngineRecipe::LlamaCpp(r)) => {
+                parts.push(format!("kv={}", self.kv_cache_label()));
+                parts.push(format!("fa={}", r.flash_attn));
+                parts.push(format!("ngl={}", r.n_gpu_layers));
+                if r.spec_draft_model.is_some()
+                    || r.extra_args.iter().any(|a| a == "--spec-type")
+                {
+                    parts.push("spec".into());
+                }
+            }
+            Some(EngineRecipe::Ollama(r)) => {
+                let kv = self.kv_cache_label();
+                if kv != "default" {
+                    parts.push(format!("kv={}", kv));
+                }
+                if r.spawn_isolated_server {
+                    parts.push("isolated".into());
+                }
+            }
+            _ => {}
+        }
+        if let Some(g) = &self.gpu_config {
+            let gpus = match g.mode {
+                GpuSelectionMode::CpuOnly => "CPU".to_string(),
+                GpuSelectionMode::Auto => "GPU=auto".to_string(),
+                GpuSelectionMode::Single | GpuSelectionMode::Multi => {
+                    let ids: Vec<String> = g.gpu_indices.iter().map(|i| i.to_string()).collect();
+                    if g.profile_name.is_empty() {
+                        format!("GPU=[{}]", ids.join(","))
+                    } else {
+                        format!("GPU=[{}] ({})", ids.join(","), g.profile_name)
+                    }
+                }
+            };
+            parts.push(gpus);
+        }
+        if parts.is_empty() {
+            "-".into()
+        } else {
+            parts.join(" · ")
+        }
+    }
+
+    pub fn pretty_recipe_json(&self) -> String {
+        pretty_json_or_raw(&self.recipe_json)
+    }
+
+    pub fn pretty_gpu_config_json(&self) -> String {
+        pretty_json_or_raw(&self.gpu_config_json)
+    }
+
+    /// Build a copyable shell command/snippet reproducing this engine run configuration.
+    pub fn render_reproduce_command(
+        &self,
+        catalog: Option<&CatalogModelInfo>,
+        path_info: Option<&ModelPathInfo>,
+    ) -> String {
+        match self.recipe.as_ref() {
+            Some(EngineRecipe::LlamaCpp(r)) => {
+                let model_display = path_info
+                    .filter(|p| !p.is_ollama_only)
+                    .map(|p| p.primary_path.as_str());
+                render_llama_server_command(r, self.gpu_config.as_ref(), model_display)
+            }
+            Some(EngineRecipe::Ollama(r)) => {
+                let tag = catalog
+                    .and_then(|c| c.ollama_tag.as_deref())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(self.recorded_model_id.as_str());
+                let directives = catalog
+                    .map(|c| c.ollama_modelfile_directives.as_slice())
+                    .unwrap_or(&[]);
+                render_ollama_reproduce_snippet(
+                    r,
+                    self.gpu_config.as_ref(),
+                    tag,
+                    path_info,
+                    directives,
+                )
+            }
+            Some(EngineRecipe::Vllm(r)) => {
+                format!("vllm serve {}", shell_quote(&r.model))
+            }
+            Some(EngineRecipe::Mlx(r)) => {
+                format!("mlx_lm.server --model {}", shell_quote(&r.model))
+            }
+            None => "(no recorded engine recipe JSON)".into(),
+        }
+    }
+}
+
+fn pretty_json_or_raw(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "{}" {
+        return "{}".into();
+    }
+    serde_json::from_str::<serde_json::Value>(trimmed)
+        .ok()
+        .and_then(|v| serde_json::to_string_pretty(&v).ok())
+        .unwrap_or_else(|| raw.to_string())
+}
+
+fn shell_quote(s: &str) -> String {
+    if s.is_empty() {
+        return "''".into();
+    }
+    let safe = s
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"-_./:=@,+".contains(&b));
+    if safe {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+fn gpu_env_prefix(gpu: Option<&GpuRunConfig>) -> Vec<String> {
+    let mut env = Vec::new();
+    let Some(g) = gpu else {
+        return env;
+    };
+    match g.mode {
+        GpuSelectionMode::Single | GpuSelectionMode::Multi => {
+            if !g.gpu_indices.is_empty() {
+                let ids: Vec<String> = g.gpu_indices.iter().map(|i| i.to_string()).collect();
+                env.push(format!("CUDA_VISIBLE_DEVICES={}", ids.join(",")));
+            }
+        }
+        GpuSelectionMode::CpuOnly => {
+            env.push("CUDA_VISIBLE_DEVICES=''".into());
+        }
+        GpuSelectionMode::Auto => {}
+    }
+    for (k, v) in &g.extra_env {
+        env.push(format!("{}={}", k, shell_quote(v)));
+    }
+    env
+}
+
+/// Render a shell-quoted `llama-server` command matching `bench-engines::llamacpp::build_llama_server_args`.
+pub fn render_llama_server_command(
+    recipe: &LlamaCppRecipe,
+    gpu: Option<&GpuRunConfig>,
+    model_override: Option<&str>,
+) -> String {
+    let mut parts = gpu_env_prefix(gpu);
+    let bin = recipe
+        .binary_path
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "llama-server".into());
+    parts.push(shell_quote(&bin));
+
+    let model = model_override
+        .filter(|s| !s.is_empty())
+        .unwrap_or(recipe.model_source.as_str());
+    parts.push("-m".into());
+    parts.push(shell_quote(model));
+    parts.push("--host".into());
+    parts.push("127.0.0.1".into());
+    parts.push("--port".into());
+    parts.push(if recipe.port == 0 {
+        "8080".into()
+    } else {
+        recipe.port.to_string()
+    });
+    parts.push("-ngl".into());
+    parts.push(recipe.n_gpu_layers.to_string());
+    parts.push("-c".into());
+    parts.push(recipe.ctx_size.to_string());
+    parts.push("-b".into());
+    parts.push(recipe.batch_size.to_string());
+    parts.push("-ub".into());
+    parts.push(recipe.ubatch_size.to_string());
+    parts.push("-fa".into());
+    parts.push(shell_quote(&recipe.flash_attn));
+
+    if let Some(ctk) = recipe.cache_type_k.as_deref().filter(|s| !s.trim().is_empty()) {
+        parts.push("-ctk".into());
+        parts.push(shell_quote(ctk));
+    }
+    if let Some(ctv) = recipe.cache_type_v.as_deref().filter(|s| !s.trim().is_empty()) {
+        parts.push("-ctv".into());
+        parts.push(shell_quote(ctv));
+    }
+    if let Some(mg) = recipe.main_gpu {
+        parts.push("--main-gpu".into());
+        parts.push(mg.to_string());
+    }
+    if let Some(mm) = &recipe.mmproj_path {
+        parts.push("--mmproj".into());
+        parts.push(shell_quote(&mm.to_string_lossy()));
+    }
+    if let Some(sm) = recipe.split_mode.as_deref().filter(|s| !s.trim().is_empty()) {
+        parts.push("--split-mode".into());
+        parts.push(shell_quote(sm));
+    }
+    if let Some(ts) = recipe.tensor_split.as_deref().filter(|s| !s.trim().is_empty()) {
+        parts.push("-ts".into());
+        parts.push(shell_quote(ts));
+    }
+    if let Some(t) = recipe.threads {
+        parts.push("-t".into());
+        parts.push(t.to_string());
+    }
+    if let Some(tb) = recipe.threads_batch {
+        parts.push("-tb".into());
+        parts.push(tb.to_string());
+    }
+    if let Some(lm) = recipe.load_mode.as_deref().filter(|s| !s.trim().is_empty()) {
+        parts.push("--load-mode".into());
+        parts.push(shell_quote(lm));
+    }
+    if recipe.jinja {
+        parts.push("--jinja".into());
+    } else {
+        parts.push("--no-jinja".into());
+    }
+    if recipe.no_warmup {
+        parts.push("--no-warmup".into());
+    }
+    if let Some(draft) = &recipe.spec_draft_model {
+        parts.push("-md".into());
+        parts.push(shell_quote(&draft.to_string_lossy()));
+    }
+    for extra in &recipe.extra_args {
+        parts.push(shell_quote(extra));
+    }
+    parts.join(" ")
+}
+
+/// Render a copyable Ollama reproduce command (plus ephemeral Modelfile when imported from a GGUF).
+pub fn render_ollama_reproduce_snippet(
+    recipe: &OllamaRecipe,
+    gpu: Option<&GpuRunConfig>,
+    model_tag: &str,
+    path_info: Option<&ModelPathInfo>,
+    directives: &[String],
+) -> String {
+    let mut lines = Vec::new();
+    let mut env = gpu_env_prefix(gpu);
+    if let Some(g) = gpu {
+        if g.flash_attention == Some(true) {
+            env.push("OLLAMA_FLASH_ATTENTION=1".into());
+        }
+        if let Some(kv) = g.kv_cache_type.as_deref().filter(|s| !s.is_empty()) {
+            env.push(format!("OLLAMA_KV_CACHE_TYPE={}", kv));
+        }
+        if let Some(np) = g.num_parallel {
+            env.push(format!("OLLAMA_NUM_PARALLEL={}", np));
+        }
+        if let Some(ov) = g.gpu_overhead_mib {
+            env.push(format!("OLLAMA_GPU_OVERHEAD={}", ov * 1024 * 1024));
+        }
+        if g.sched_spread == Some(true) {
+            env.push("OLLAMA_SCHED_SPREAD=1".into());
+        }
+    }
+    env.push("OLLAMA_NO_CLOUD=1".into());
+
+    if let Some(info) = path_info.filter(|p| !p.is_ollama_only) {
+        lines.push("# Modelfile (ephemeral GGUF import):".into());
+        lines.push(format!("FROM {}", info.primary_path));
+        if let Some(mm) = info.mmproj_path.as_deref() {
+            lines.push(format!("FROM {}", mm));
+        }
+        if let Some(ctx) = recipe.num_ctx {
+            lines.push(format!("PARAMETER num_ctx {}", ctx));
+        }
+        for d in directives {
+            lines.push(d.clone());
+        }
+        lines.push(String::new());
+    }
+
+    let prefix = if env.is_empty() {
+        String::new()
+    } else {
+        format!("{} ", env.join(" "))
+    };
+    lines.push(format!("{}ollama serve", prefix));
+    if let Some(ctx) = recipe.num_ctx {
+        lines.push(format!(
+            "ollama run {}  # num_ctx={} keep_alive={}",
+            shell_quote(model_tag),
+            ctx,
+            recipe.keep_alive
+        ));
+    } else {
+        lines.push(format!(
+            "ollama run {}  # keep_alive={}",
+            shell_quote(model_tag),
+            recipe.keep_alive
+        ));
+    }
+    lines.join("\n")
+}
+
 /// Immutable snapshot passed from background worker to the `egui` dashboard.
 #[derive(Debug, Clone, Default)]
 pub struct DashboardRunData {
@@ -450,11 +886,13 @@ pub struct DashboardRunData {
     pub run_dir: PathBuf,
     pub run_row: Option<BenchmarkRun>,
     pub meta: Option<SuiteRunMeta>,
+    pub run_env: RunEnvDetails,
     pub jobs: Vec<SuiteJobRecord>,
     pub coding: Vec<CodingVerificationRecord>,
     pub if_summaries: Vec<IfEvalSummaryRecord>,
     pub trial_index: Vec<TrialIndexRow>,
     pub model_paths: BTreeMap<String, ModelPathInfo>,
+    pub run_configs: BTreeMap<(String, String), ModelRunConfig>,
     pub log_tail: Vec<String>,
     pub loaded_at_utc: String,
 }
@@ -469,6 +907,38 @@ impl DashboardRunData {
             .get(slug)
             .map(|p| p.primary_path.as_str())
             .unwrap_or("-")
+    }
+
+    pub fn catalog_model(&self, slug: &str) -> Option<&CatalogModelInfo> {
+        self.meta
+            .as_ref()?
+            .catalog
+            .iter()
+            .find(|m| m.slug == slug)
+    }
+
+    pub fn run_config(&self, slug: &str, engine: &str) -> Option<&ModelRunConfig> {
+        self.run_configs.get(&(slug.to_string(), engine.to_string()))
+    }
+
+    pub fn engines_for_model(&self, slug: &str) -> Vec<String> {
+        let mut set = BTreeSet::new();
+        for (s, e) in self.run_configs.keys() {
+            if s == slug {
+                set.insert(e.clone());
+            }
+        }
+        for j in &self.jobs {
+            if j.model_slug == slug {
+                set.insert(j.engine.clone());
+            }
+        }
+        if let Some(cm) = self.catalog_model(slug) {
+            for e in &cm.engines {
+                set.insert(e.clone());
+            }
+        }
+        set.into_iter().collect()
     }
 }
 
@@ -642,12 +1112,47 @@ struct RawReproEnv {
     llama_server_version: String,
     #[serde(default)]
     ollama_version: String,
+    #[serde(default)]
+    node_version: String,
+    #[serde(default)]
+    project_timeout_secs: Option<u64>,
+    #[serde(default)]
+    cooldown_ms: Option<u64>,
+    #[serde(default)]
+    selected_suites: Vec<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 struct RawTargetGpu {
     #[serde(default)]
     name: String,
+    #[serde(default)]
+    vram_mib: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_string_or_vec")]
+    power_limit_w: String,
+    #[serde(default, deserialize_with = "deserialize_string_or_vec")]
+    temp_c: String,
+}
+
+fn load_run_env_details(run_dir: &Path) -> RunEnvDetails {
+    let path = run_dir.join("reproducibility_master.json");
+    let Ok(raw) = fs::read_to_string(path) else {
+        return RunEnvDetails::default();
+    };
+    let Ok(parsed) = serde_json::from_str::<RawReproMaster>(&raw) else {
+        return RunEnvDetails::default();
+    };
+    let e = parsed.environment;
+    let gpu = e.target_gpu.unwrap_or_default();
+    RunEnvDetails {
+        node_version: e.node_version,
+        gpu_vram_mib: gpu.vram_mib,
+        gpu_power_limit_w: gpu.power_limit_w,
+        gpu_initial_temp_c: gpu.temp_c,
+        project_timeout_secs: e.project_timeout_secs,
+        cooldown_ms: e.cooldown_ms,
+        selected_suites: e.selected_suites,
+    }
 }
 
 /// Returns `(mtime_nanos_since_epoch, byte_len)` for fast change detection.
@@ -1751,6 +2256,129 @@ impl BenchmarkStore {
         Ok(out)
     }
 
+    /// Load recorded per-`(model_slug, engine)` runtime recipes & GPU configs from `trial_results`.
+    pub fn load_run_configs(
+        &self,
+        run_id: &str,
+        run_dir: &Path,
+        catalog: &[CatalogModelInfo],
+    ) -> Result<BTreeMap<(String, String), ModelRunConfig>> {
+        let mut id_to_slug: HashMap<String, String> = HashMap::new();
+        for m in catalog {
+            id_to_slug.insert(m.slug.clone(), m.slug.clone());
+            if let Some(tag) = m.ollama_tag.as_deref() {
+                id_to_slug.insert(tag.to_string(), m.slug.clone());
+            }
+            id_to_slug.insert(format!("bench-{}:latest", m.slug), m.slug.clone());
+        }
+
+        #[derive(Default)]
+        struct Acc {
+            recorded_model_id: String,
+            config_name: String,
+            harnesses: BTreeSet<String>,
+            trial_count: usize,
+            succeeded_count: usize,
+            distinct_recipes: BTreeSet<String>,
+            observed_ctx: BTreeSet<u32>,
+            latest_recipe_json: String,
+            latest_gpu_json: String,
+        }
+        let mut accs: BTreeMap<(String, String), Acc> = BTreeMap::new();
+        {
+            let conn = self.lock_conn()?;
+            let mut stmt = conn.prepare(
+                "SELECT model_id, engine, config_name, harness_name, status, recipe_json, gpu_config_json
+                 FROM trial_results
+                 WHERE run_id = ?1
+                 ORDER BY started_at ASC",
+            )?;
+            let rows = stmt.query_map(params![run_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                ))
+            })?;
+            for r in rows {
+                let (model_id, engine, config_name, harness_name, status_raw, recipe_json, gpu_json) =
+                    r?;
+                let slug = id_to_slug
+                    .get(&model_id)
+                    .cloned()
+                    .unwrap_or_else(|| model_id.clone());
+                let entry = accs.entry((slug, engine)).or_default();
+                entry.trial_count += 1;
+                if status_raw.trim_matches('"').eq_ignore_ascii_case("succeeded") {
+                    entry.succeeded_count += 1;
+                }
+                if !harness_name.is_empty() {
+                    entry.harnesses.insert(harness_name);
+                }
+                if !recipe_json.trim().is_empty() {
+                    entry.distinct_recipes.insert(recipe_json.clone());
+                    if let Ok(parsed) = serde_json::from_str::<EngineRecipe>(&recipe_json) {
+                        let ctx = match &parsed {
+                            EngineRecipe::LlamaCpp(x) => Some(x.ctx_size),
+                            EngineRecipe::Ollama(x) => x.num_ctx,
+                            EngineRecipe::Vllm(x) => x.max_model_len,
+                            EngineRecipe::Mlx(_) => None,
+                        };
+                        if let Some(c) = ctx {
+                            entry.observed_ctx.insert(c);
+                        }
+                    }
+                    entry.latest_recipe_json = recipe_json;
+                }
+                if !gpu_json.trim().is_empty() {
+                    entry.latest_gpu_json = gpu_json;
+                }
+                entry.recorded_model_id = model_id;
+                entry.config_name = config_name;
+            }
+        }
+
+        let mut out = BTreeMap::new();
+        for ((slug, engine), acc) in accs {
+            let recipe = serde_json::from_str::<EngineRecipe>(&acc.latest_recipe_json).ok();
+            let gpu_config = if acc.latest_gpu_json.trim().is_empty() {
+                None
+            } else {
+                serde_json::from_str::<GpuRunConfig>(&acc.latest_gpu_json).ok()
+            };
+            let rel_toml = format!("configs/{}__{}.toml", slug, engine);
+            let config_toml_rel = if run_dir.join(&rel_toml).is_file() {
+                Some(rel_toml)
+            } else {
+                None
+            };
+            out.insert(
+                (slug.clone(), engine.clone()),
+                ModelRunConfig {
+                    model_slug: slug,
+                    engine,
+                    recorded_model_id: acc.recorded_model_id,
+                    config_name: acc.config_name,
+                    harnesses: acc.harnesses.into_iter().collect(),
+                    trial_count: acc.trial_count,
+                    succeeded_count: acc.succeeded_count,
+                    recipe_variant_count: acc.distinct_recipes.len(),
+                    observed_ctx_sizes: acc.observed_ctx.into_iter().collect(),
+                    recipe,
+                    gpu_config,
+                    recipe_json: acc.latest_recipe_json,
+                    gpu_config_json: acc.latest_gpu_json,
+                    config_toml_rel,
+                },
+            );
+        }
+        Ok(out)
+    }
+
     /// Load a complete dashboard snapshot for `run_id` using lightweight SQL queries plus log tail.
     pub fn load_dashboard_snapshot(
         &self,
@@ -1764,20 +2392,24 @@ impl BenchmarkStore {
         let coding = self.get_coding_verifications(run_id)?;
         let if_summaries = self.get_if_eval_summaries(run_id)?;
         let trial_index = self.list_trial_index(run_id, 5000)?;
+        let run_dir = data_dir.join("runs").join(run_id);
+        let run_env = load_run_env_details(&run_dir);
         let catalog = meta.as_ref().map(|m| m.catalog.as_slice()).unwrap_or(&[]);
         let model_paths = self.resolve_run_model_paths(data_dir, run_id, catalog, &jobs)?;
-        let run_dir = data_dir.join("runs").join(run_id);
+        let run_configs = self.load_run_configs(run_id, &run_dir, catalog)?;
         let log_tail = read_log_tail(&run_dir.join("master.log"), log_tail_lines);
         Ok(DashboardRunData {
             run_id: run_id.to_string(),
             run_dir,
             run_row,
             meta,
+            run_env,
             jobs,
             coding,
             if_summaries,
             trial_index,
             model_paths,
+            run_configs,
             log_tail,
             loaded_at_utc: Utc::now().format("%H:%M:%S UTC").to_string(),
         })
@@ -2130,5 +2762,74 @@ mod tests {
         );
         assert_eq!(snap.model_path_display("ext-m"), "/tmp/fake_ext/dir/e.gguf");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_run_config_loading_and_reproduce_commands() {
+        let recipe = LlamaCppRecipe {
+            model_source: "/models/my model.gguf".into(),
+            mmproj_path: Some(PathBuf::from("/models/mmproj.gguf")),
+            spec_draft_model: Some(PathBuf::from("/models/draft.gguf")),
+            n_gpu_layers: 99,
+            ctx_size: 49152,
+            batch_size: 2048,
+            ubatch_size: 512,
+            flash_attn: "on".into(),
+            cache_type_k: Some("q8_0".into()),
+            cache_type_v: Some("q8_0".into()),
+            jinja: true,
+            no_warmup: true,
+            extra_args: vec!["--spec-type".into(), "draft-mtp".into()],
+            ..Default::default()
+        };
+        let gpu = GpuRunConfig {
+            profile_name: "rtx3090".into(),
+            mode: GpuSelectionMode::Single,
+            gpu_indices: vec![1],
+            flash_attention: Some(true),
+            kv_cache_type: Some("q8_0".into()),
+            num_parallel: Some(1),
+            gpu_overhead_mib: Some(256),
+            ..Default::default()
+        };
+        let cmd = render_llama_server_command(&recipe, Some(&gpu), None);
+        assert!(cmd.starts_with("CUDA_VISIBLE_DEVICES=1 llama-server -m '/models/my model.gguf'"));
+        assert!(cmd.contains("-c 49152"));
+        assert!(cmd.contains("-ctk q8_0 -ctv q8_0"));
+        assert!(cmd.contains("-md /models/draft.gguf"));
+        assert!(cmd.contains("--spec-type draft-mtp"));
+
+        let ol_recipe = OllamaRecipe {
+            num_ctx: Some(32768),
+            spawn_isolated_server: true,
+            ..Default::default()
+        };
+        let pinfo = ModelPathInfo {
+            primary_path: "/models/a.gguf".into(),
+            is_ollama_only: false,
+            source_kind: "local_gguf".into(),
+            ..Default::default()
+        };
+        let snip = render_ollama_reproduce_snippet(
+            &ol_recipe,
+            Some(&gpu),
+            "bench-a:latest",
+            Some(&pinfo),
+            &["RENDERER gemma4".into()],
+        );
+        assert!(snip.contains("FROM /models/a.gguf"));
+        assert!(snip.contains("RENDERER gemma4"));
+        assert!(snip.contains("OLLAMA_KV_CACHE_TYPE=q8_0"));
+        assert!(snip.contains("ollama run bench-a:latest"));
+
+        let cm = CatalogModelInfo {
+            slug: "a".into(),
+            temperature: Some(0.6),
+            top_p: Some(0.95),
+            top_k: Some(20),
+            min_p: Some(0.0),
+            ..Default::default()
+        };
+        assert_eq!(cm.sampling_summary(), "T=0.6 · top_p=0.95 · top_k=20 · min_p=0.0");
     }
 }
