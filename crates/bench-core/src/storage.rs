@@ -82,7 +82,7 @@ impl BenchmarkStore {
         &self.db_path
     }
 
-    fn lock_conn(&self) -> Result<MutexGuard<'_, Connection>> {
+    pub(crate) fn lock_conn(&self) -> Result<MutexGuard<'_, Connection>> {
         self.conn
             .lock()
             .map_err(|e| anyhow!("SQLite connection mutex poisoned: {}", e))
@@ -150,6 +150,114 @@ impl BenchmarkStore {
                 updated_at TEXT NOT NULL,
                 PRIMARY KEY (kind, name)
             );
+
+            CREATE TABLE IF NOT EXISTS suite_runs_meta (
+                run_id TEXT PRIMARY KEY,
+                total_planned_jobs INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL DEFAULT '',
+                target_gpu_name TEXT NOT NULL DEFAULT '',
+                llama_server_version TEXT NOT NULL DEFAULT '',
+                ollama_version TEXT NOT NULL DEFAULT '',
+                catalog_json TEXT NOT NULL DEFAULT '[]',
+                incompatible_json TEXT NOT NULL DEFAULT '[]',
+                synced_at TEXT NOT NULL DEFAULT ''
+            );
+
+            CREATE TABLE IF NOT EXISTS suite_jobs (
+                run_id TEXT NOT NULL,
+                job_key TEXT NOT NULL,
+                model_slug TEXT NOT NULL,
+                display_name TEXT NOT NULL DEFAULT '',
+                tier TEXT NOT NULL DEFAULT 'unknown',
+                sort_order INTEGER NOT NULL DEFAULT 9999,
+                engine TEXT NOT NULL,
+                suite TEXT NOT NULL,
+                status TEXT NOT NULL,
+                wall_s REAL NOT NULL DEFAULT 0.0,
+                decode_tps REAL NOT NULL DEFAULT 0.0,
+                prefill_tps REAL NOT NULL DEFAULT 0.0,
+                ttft_ms REAL NOT NULL DEFAULT 0.0,
+                cold_load_ms REAL NOT NULL DEFAULT 0.0,
+                peak_vram_mib REAL NOT NULL DEFAULT 0.0,
+                tok_per_joule REAL,
+                non_sel_vram_delta REAL,
+                trials_succeeded INTEGER NOT NULL DEFAULT 0,
+                trials_attempted INTEGER NOT NULL DEFAULT 0,
+                fallback_no_draft INTEGER NOT NULL DEFAULT 0,
+                error_message TEXT NOT NULL DEFAULT '',
+                finished_at TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (run_id, job_key)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_suite_jobs_suite ON suite_jobs(run_id, suite);
+            CREATE INDEX IF NOT EXISTS idx_suite_jobs_model ON suite_jobs(run_id, model_slug, engine);
+
+            CREATE TABLE IF NOT EXISTS coding_verifications (
+                run_id TEXT NOT NULL,
+                job_key TEXT NOT NULL,
+                harness TEXT NOT NULL,
+                model_slug TEXT NOT NULL,
+                tier TEXT NOT NULL DEFAULT 'unknown',
+                sort_order INTEGER NOT NULL DEFAULT 9999,
+                engine TEXT NOT NULL,
+                suite TEXT NOT NULL,
+                status TEXT NOT NULL,
+                wall_s REAL NOT NULL DEFAULT 0.0,
+                decode_tps REAL NOT NULL DEFAULT 0.0,
+                prefill_tps REAL NOT NULL DEFAULT 0.0,
+                file_count INTEGER NOT NULL DEFAULT 0,
+                has_html INTEGER NOT NULL DEFAULT 0,
+                js_syntax_ok INTEGER,
+                verify_script_ok INTEGER,
+                verify_summary TEXT NOT NULL DEFAULT '',
+                rel_workspace TEXT NOT NULL DEFAULT '',
+                files_json TEXT NOT NULL DEFAULT '[]',
+                PRIMARY KEY (run_id, job_key, harness)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_coding_run_suite ON coding_verifications(run_id, suite);
+
+            CREATE TABLE IF NOT EXISTS if_eval_summaries (
+                run_id TEXT NOT NULL,
+                model_slug TEXT NOT NULL,
+                engine TEXT NOT NULL,
+                tier TEXT NOT NULL DEFAULT 'unknown',
+                sort_order INTEGER NOT NULL DEFAULT 9999,
+                model_slug_fs TEXT NOT NULL DEFAULT '',
+                total_passed INTEGER NOT NULL DEFAULT 0,
+                total_prompts INTEGER NOT NULL DEFAULT 0,
+                en_passed INTEGER NOT NULL DEFAULT 0,
+                en_total INTEGER NOT NULL DEFAULT 0,
+                vi_passed INTEGER NOT NULL DEFAULT 0,
+                vi_total INTEGER NOT NULL DEFAULT 0,
+                pass_rate_pct REAL NOT NULL DEFAULT 0.0,
+                thinking_exhausted_count INTEGER NOT NULL DEFAULT 0,
+                finished_only_passed INTEGER NOT NULL DEFAULT 0,
+                finished_only_total INTEGER NOT NULL DEFAULT 0,
+                decode_tps REAL NOT NULL DEFAULT 0.0,
+                rel_qa_md TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (run_id, model_slug, engine)
+            );
+
+            CREATE TABLE IF NOT EXISTS if_eval_items (
+                run_id TEXT NOT NULL,
+                model_slug TEXT NOT NULL,
+                engine TEXT NOT NULL,
+                prompt_id TEXT NOT NULL,
+                title TEXT NOT NULL DEFAULT '',
+                language TEXT NOT NULL DEFAULT 'en',
+                passed INTEGER NOT NULL DEFAULT 0,
+                summary TEXT NOT NULL DEFAULT '',
+                checks_json TEXT NOT NULL DEFAULT '[]',
+                completion_tokens INTEGER NOT NULL DEFAULT 0,
+                reasoning_tokens_est INTEGER NOT NULL DEFAULT 0,
+                stop_reason TEXT NOT NULL DEFAULT '',
+                response_chars INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (run_id, model_slug, engine, prompt_id)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_if_items_lookup ON if_eval_items(run_id, model_slug, engine);
             ",
         )?;
         // Backwards-compatible additive migration for existing SQLite databases

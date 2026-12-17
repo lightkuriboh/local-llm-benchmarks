@@ -1,0 +1,1589 @@
+use crate::models::{BenchmarkRun, HardwareEnvironment};
+use crate::storage::BenchmarkStore;
+use anyhow::{Context, Result};
+use chrono::Utc;
+use rusqlite::{params, OptionalExtension};
+use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+/// Metadata for an orchestrator suite run synced from `master_progress.json`
+/// and `reproducibility_master.json`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct SuiteRunMeta {
+    pub run_id: String,
+    pub total_planned_jobs: u32,
+    pub created_at: String,
+    pub updated_at: String,
+    pub target_gpu_name: String,
+    pub llama_server_version: String,
+    pub ollama_version: String,
+    pub catalog: Vec<CatalogModelInfo>,
+    pub incompatible: Vec<IncompatibleModelRecord>,
+    pub synced_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct CatalogModelInfo {
+    #[serde(default)]
+    pub slug: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub tier: String,
+    #[serde(default)]
+    pub source_kind: String,
+    #[serde(default)]
+    pub approx_vram_gb: Option<f64>,
+    #[serde(default)]
+    pub supports_vision: bool,
+    #[serde(default)]
+    pub engines: Vec<String>,
+    #[serde(default)]
+    pub architecture: String,
+    #[serde(default)]
+    pub quantization: String,
+    #[serde(default)]
+    pub use_engine_defaults: bool,
+    #[serde(default)]
+    pub ctx_size: Option<u32>,
+    #[serde(default)]
+    pub kv_cache_type: Option<String>,
+    #[serde(default)]
+    pub readme_notes: String,
+    #[serde(default)]
+    pub sort_order: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct IncompatibleModelRecord {
+    #[serde(default)]
+    pub folder_or_name: String,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default, deserialize_with = "deserialize_string_or_vec")]
+    pub detected_files: String,
+    #[serde(default)]
+    pub remediation: String,
+}
+
+fn deserialize_string_or_vec<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    match val {
+        None | Some(serde_json::Value::Null) => Ok(String::new()),
+        Some(serde_json::Value::String(s)) => Ok(s),
+        Some(serde_json::Value::Array(arr)) => {
+            let parts: Vec<String> = arr
+                .into_iter()
+                .map(|v| match v {
+                    serde_json::Value::String(s) => s,
+                    other => other.to_string(),
+                })
+                .collect();
+            Ok(parts.join(", "))
+        }
+        Some(other) => Ok(other.to_string()),
+    }
+}
+
+/// Normalized per-`(model, engine, suite)` job record.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct SuiteJobRecord {
+    pub run_id: String,
+    pub job_key: String,
+    pub model_slug: String,
+    pub display_name: String,
+    pub tier: String,
+    pub sort_order: usize,
+    pub engine: String,
+    pub suite: String,
+    pub status: String,
+    pub wall_s: f64,
+    pub decode_tps: f64,
+    pub prefill_tps: f64,
+    pub ttft_ms: f64,
+    pub cold_load_ms: f64,
+    pub peak_vram_mib: f64,
+    pub tok_per_joule: Option<f64>,
+    pub non_sel_vram_delta: Option<f64>,
+    pub trials_succeeded: u32,
+    pub trials_attempted: u32,
+    pub fallback_no_draft: bool,
+    pub error_message: String,
+    pub finished_at: String,
+}
+
+/// Normalized agentic coding verification record.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct CodingVerificationRecord {
+    pub run_id: String,
+    pub job_key: String,
+    pub harness: String,
+    pub model_slug: String,
+    pub tier: String,
+    pub sort_order: usize,
+    pub engine: String,
+    pub suite: String,
+    pub status: String,
+    pub wall_s: f64,
+    pub decode_tps: f64,
+    pub prefill_tps: f64,
+    pub file_count: usize,
+    pub has_html: bool,
+    pub js_syntax_ok: Option<bool>,
+    pub verify_script_ok: Option<bool>,
+    pub verify_summary: String,
+    pub rel_workspace: String,
+    pub files: Vec<String>,
+}
+
+/// Aggregate EN/VI instruction-following summary per `(model, engine)`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct IfEvalSummaryRecord {
+    pub run_id: String,
+    pub model_slug: String,
+    pub engine: String,
+    pub tier: String,
+    pub sort_order: usize,
+    pub model_slug_fs: String,
+    pub total_passed: u32,
+    pub total_prompts: u32,
+    pub en_passed: u32,
+    pub en_total: u32,
+    pub vi_passed: u32,
+    pub vi_total: u32,
+    pub pass_rate_pct: f64,
+    pub thinking_exhausted_count: u32,
+    pub finished_only_passed: u32,
+    pub finished_only_total: u32,
+    pub decode_tps: f64,
+    pub rel_qa_md: String,
+}
+
+impl IfEvalSummaryRecord {
+    pub fn finished_only_pct(&self) -> f64 {
+        if self.finished_only_total == 0 {
+            0.0
+        } else {
+            (self.finished_only_passed as f64) * 100.0 / (self.finished_only_total as f64)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct IfCheckDetail {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub detail: String,
+}
+
+/// Per-prompt instruction-following verification record.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct IfEvalItemRecord {
+    pub run_id: String,
+    pub model_slug: String,
+    pub engine: String,
+    pub prompt_id: String,
+    pub title: String,
+    pub language: String,
+    pub passed: bool,
+    pub summary: String,
+    pub checks: Vec<IfCheckDetail>,
+    pub completion_tokens: u32,
+    pub reasoning_tokens_est: u32,
+    pub stop_reason: String,
+    pub response_chars: u32,
+}
+
+impl IfEvalItemRecord {
+    /// Returns true when the model hit the token budget inside `<think>` reasoning
+    /// with no final answer emitted.
+    pub fn is_thinking_exhausted(&self) -> bool {
+        if self.passed {
+            return false;
+        }
+        (self.response_chars == 0
+            && self.stop_reason.eq_ignore_ascii_case("length")
+            && self.reasoning_tokens_est > 0)
+            || self.summary.to_ascii_lowercase().contains("exhausted")
+    }
+}
+
+/// Lightweight trial row for the Historical Telemetry Replay picker (avoids deserializing full JSON blobs).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct TrialIndexRow {
+    pub id: String,
+    pub engine: String,
+    pub model_id: String,
+    pub harness_name: String,
+    pub prompt_id: String,
+    pub status: String,
+    pub started_at: String,
+    pub output_dir: String,
+    pub decode_tps: f64,
+    pub prefill_tps: f64,
+    pub ttft_ms: f64,
+}
+
+/// Lightweight entry for the dashboard run selector dropdown.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct RunListEntry {
+    pub run_id: String,
+    pub name: String,
+    pub status: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub recorded_jobs: usize,
+    pub total_planned_jobs: u32,
+    pub trial_count: usize,
+}
+
+/// Report returned by syncing a single run directory into SQLite.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct SyncReport {
+    pub run_id: String,
+    pub jobs_upserted: usize,
+    pub coding_upserted: usize,
+    pub if_summaries_upserted: usize,
+    pub if_items_upserted: usize,
+    pub skipped_no_progress: bool,
+}
+
+/// Immutable snapshot passed from background worker to the `egui` dashboard.
+#[derive(Debug, Clone, Default)]
+pub struct DashboardRunData {
+    pub run_id: String,
+    pub run_dir: PathBuf,
+    pub run_row: Option<BenchmarkRun>,
+    pub meta: Option<SuiteRunMeta>,
+    pub jobs: Vec<SuiteJobRecord>,
+    pub coding: Vec<CodingVerificationRecord>,
+    pub if_summaries: Vec<IfEvalSummaryRecord>,
+    pub trial_index: Vec<TrialIndexRow>,
+    pub log_tail: Vec<String>,
+    pub loaded_at_utc: String,
+}
+
+// --- Raw orchestrator JSON deserialization types ---
+
+#[derive(Debug, Deserialize)]
+struct RawMasterProgress {
+    #[serde(default)]
+    run_id: String,
+    #[serde(default)]
+    created_at: String,
+    #[serde(default)]
+    updated_at: String,
+    #[serde(default)]
+    total_planned_jobs: u32,
+    #[serde(default)]
+    jobs: BTreeMap<String, RawJobEntry>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawJobEntry {
+    #[serde(default)]
+    job_key: String,
+    #[serde(default)]
+    model_slug: String,
+    #[serde(default)]
+    engine: String,
+    #[serde(default)]
+    suite: String,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    wall_s: f64,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    error_message: Option<String>,
+    #[serde(default)]
+    fallback_no_draft: bool,
+    #[serde(default)]
+    finished_at: String,
+    #[serde(default)]
+    metrics: Option<RawJobMetrics>,
+    #[serde(default)]
+    harness_results: BTreeMap<String, RawHarnessResult>,
+    #[serde(default)]
+    if_eval: Option<RawIfEvalSummary>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawJobMetrics {
+    #[serde(default)]
+    decode_tps: Option<f64>,
+    #[serde(default)]
+    prefill_tps: Option<f64>,
+    #[serde(default)]
+    ttft_ms: Option<f64>,
+    #[serde(default)]
+    cold_load_ms: Option<f64>,
+    #[serde(default)]
+    peak_vram_mib: Option<f64>,
+    #[serde(default)]
+    tok_per_joule: Option<f64>,
+    #[serde(default)]
+    non_sel_vram_delta: Option<f64>,
+    #[serde(default)]
+    trials_succeeded: Option<u32>,
+    #[serde(default)]
+    trials_attempted: Option<u32>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawHarnessResult {
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    wall_s: f64,
+    #[serde(default)]
+    decode_tps: Option<f64>,
+    #[serde(default)]
+    prefill_tps: Option<f64>,
+    #[serde(default)]
+    rel_workspace: String,
+    #[serde(default)]
+    verify_summary: String,
+    #[serde(default)]
+    verification: Option<RawHarnessVerification>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawHarnessVerification {
+    #[serde(default)]
+    files: Vec<String>,
+    #[serde(default)]
+    js_syntax_ok: Option<bool>,
+    #[serde(default)]
+    verify_script_ok: Option<bool>,
+    #[serde(default)]
+    summary: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawIfEvalSummary {
+    #[serde(default)]
+    model_slug_fs: String,
+    #[serde(default)]
+    total_passed: u32,
+    #[serde(default)]
+    total_prompts: u32,
+    #[serde(default)]
+    en_passed: u32,
+    #[serde(default)]
+    en_total: u32,
+    #[serde(default)]
+    vi_passed: u32,
+    #[serde(default)]
+    vi_total: u32,
+    #[serde(default)]
+    pass_rate_pct: f64,
+    #[serde(default)]
+    rel_qa_md: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawIfEvalFile {
+    #[serde(default)]
+    model_slug_fs: String,
+    #[serde(default)]
+    per_prompt: Vec<RawIfEvalItem>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawIfEvalItem {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    language: String,
+    #[serde(default)]
+    passed: bool,
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    checks: Vec<IfCheckDetail>,
+    #[serde(default)]
+    completion_tokens: Option<u32>,
+    #[serde(default)]
+    reasoning_tokens_est: Option<u32>,
+    #[serde(default)]
+    stop_reason: Option<String>,
+    #[serde(default)]
+    response_chars: Option<u32>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawReproMaster {
+    #[serde(default)]
+    environment: RawReproEnv,
+    #[serde(default)]
+    models: Vec<CatalogModelInfo>,
+    #[serde(default)]
+    incompatible_or_excluded: Vec<IncompatibleModelRecord>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawReproEnv {
+    #[serde(default)]
+    target_gpu: Option<RawTargetGpu>,
+    #[serde(default)]
+    llama_server_version: String,
+    #[serde(default)]
+    ollama_version: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawTargetGpu {
+    #[serde(default)]
+    name: String,
+}
+
+/// Returns `(mtime_nanos_since_epoch, byte_len)` for fast change detection.
+pub fn file_fingerprint(path: &Path) -> Option<(u128, u64)> {
+    let meta = fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some((mtime, meta.len()))
+}
+
+/// Read the last `max_lines` of a UTF-8 log file efficiently (seeking at most 256 KiB from EOF).
+/// Handles partial/invalid UTF-8 bytes safely via `from_utf8_lossy`.
+pub fn read_log_tail(path: &Path, max_lines: usize) -> Vec<String> {
+    if max_lines == 0 {
+        return Vec::new();
+    }
+    let mut file = match File::open(path) {
+        Ok(f) => f,
+        Err(_) => return Vec::new(),
+    };
+    const MAX_WINDOW: u64 = 256 * 1024;
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let truncated = len > MAX_WINDOW;
+    if truncated && file.seek(SeekFrom::End(-(MAX_WINDOW as i64))).is_err() {
+        return Vec::new();
+    }
+    let mut buf = Vec::new();
+    if file.read_to_end(&mut buf).is_err() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let mut lines: Vec<&str> = text.lines().collect();
+    if truncated && !lines.is_empty() {
+        // Drop potentially sliced first partial line
+        lines.remove(0);
+    }
+    let start = lines.len().saturating_sub(max_lines);
+    lines[start..].iter().map(|s| (*s).to_string()).collect()
+}
+
+/// Safely read a UTF-8 text file up to `max_bytes`, appending a truncation notice when exceeded.
+pub fn read_text_file_capped(path: &Path, max_bytes: usize) -> Result<String> {
+    let mut file = File::open(path)
+        .with_context(|| format!("Failed to open {}", path.display()))?;
+    let total_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut buf = Vec::with_capacity((total_len as usize).min(max_bytes));
+    file.by_ref()
+        .take(max_bytes as u64)
+        .read_to_end(&mut buf)?;
+    let mut text = String::from_utf8_lossy(&buf).into_owned();
+    if total_len > max_bytes as u64 {
+        text.push_str(&format!(
+            "\n\n... [truncated: showing first {} of {} bytes] ...",
+            max_bytes, total_len
+        ));
+    }
+    Ok(text)
+}
+
+/// Atomically and idempotently ingest a single orchestrator run directory into SQLite.
+/// Returns `skipped_no_progress = true` when `master_progress.json` does not exist.
+pub fn sync_run_dir_to_store(store: &BenchmarkStore, run_dir: &Path) -> Result<SyncReport> {
+    let fallback_run_id = run_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("unknown")
+        .to_string();
+
+    let progress_path = run_dir.join("master_progress.json");
+    if !progress_path.is_file() {
+        return Ok(SyncReport {
+            run_id: fallback_run_id,
+            skipped_no_progress: true,
+            ..Default::default()
+        });
+    }
+
+    let progress_raw = fs::read_to_string(&progress_path)
+        .with_context(|| format!("Failed reading {}", progress_path.display()))?;
+    let progress: RawMasterProgress = serde_json::from_str(&progress_raw)
+        .with_context(|| format!("Failed parsing {}", progress_path.display()))?;
+
+    let run_id = if progress.run_id.trim().is_empty() {
+        fallback_run_id
+    } else {
+        progress.run_id.clone()
+    };
+
+    // Optional reproducibility metadata
+    let repro_path = run_dir.join("reproducibility_master.json");
+    let repro: RawReproMaster = if repro_path.is_file() {
+        match fs::read_to_string(&repro_path).and_then(|s| {
+            serde_json::from_str::<RawReproMaster>(&s)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+        }) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!(
+                    "Ignoring unreadable reproducibility_master.json for '{}': {}",
+                    run_id,
+                    e
+                );
+                RawReproMaster::default()
+            }
+        }
+    } else {
+        RawReproMaster::default()
+    };
+
+    let mut catalog: Vec<CatalogModelInfo> = repro.models;
+    let mut catalog_lookup: HashMap<String, (String, String, usize)> = HashMap::new();
+    for (idx, m) in catalog.iter_mut().enumerate() {
+        m.sort_order = idx;
+        let disp = if m.display_name.is_empty() {
+            m.slug.clone()
+        } else {
+            m.display_name.clone()
+        };
+        let tier = if m.tier.is_empty() {
+            "unknown".to_string()
+        } else {
+            m.tier.clone()
+        };
+        catalog_lookup.insert(m.slug.clone(), (disp, tier, idx));
+    }
+
+    let target_gpu_name = repro
+        .environment
+        .target_gpu
+        .map(|g| g.name)
+        .unwrap_or_default();
+    let catalog_json = serde_json::to_string(&catalog)?;
+    let incompatible_json = serde_json::to_string(&repro.incompatible_or_excluded)?;
+    let synced_at = Utc::now().to_rfc3339();
+
+    let mut jobs: Vec<SuiteJobRecord> = Vec::with_capacity(progress.jobs.len());
+    let mut coding: Vec<CodingVerificationRecord> = Vec::new();
+    let mut if_summaries: Vec<IfEvalSummaryRecord> = Vec::new();
+    let mut if_items: Vec<IfEvalItemRecord> = Vec::new();
+
+    for (map_key, raw) in progress.jobs {
+        let job_key = if raw.job_key.is_empty() {
+            map_key
+        } else {
+            raw.job_key
+        };
+        let (model_slug, engine, suite) = if !raw.model_slug.is_empty()
+            && !raw.engine.is_empty()
+            && !raw.suite.is_empty()
+        {
+            (raw.model_slug, raw.engine, raw.suite)
+        } else {
+            let parts: Vec<&str> = job_key.split('|').collect();
+            (
+                parts.first().copied().unwrap_or("").to_string(),
+                parts.get(1).copied().unwrap_or("").to_string(),
+                parts.get(2).copied().unwrap_or("").to_string(),
+            )
+        };
+
+        let (display_name, tier, sort_order) = catalog_lookup
+            .get(&model_slug)
+            .cloned()
+            .unwrap_or_else(|| (model_slug.clone(), "unknown".to_string(), 9999));
+
+        let m = raw.metrics.unwrap_or_default();
+        let decode_tps = m.decode_tps.unwrap_or(0.0);
+        let error_message = raw
+            .error
+            .or(raw.error_message)
+            .unwrap_or_default();
+
+        jobs.push(SuiteJobRecord {
+            run_id: run_id.clone(),
+            job_key: job_key.clone(),
+            model_slug: model_slug.clone(),
+            display_name,
+            tier: tier.clone(),
+            sort_order,
+            engine: engine.clone(),
+            suite: suite.clone(),
+            status: raw.status,
+            wall_s: raw.wall_s,
+            decode_tps,
+            prefill_tps: m.prefill_tps.unwrap_or(0.0),
+            ttft_ms: m.ttft_ms.unwrap_or(0.0),
+            cold_load_ms: m.cold_load_ms.unwrap_or(0.0),
+            peak_vram_mib: m.peak_vram_mib.unwrap_or(0.0),
+            tok_per_joule: m.tok_per_joule,
+            non_sel_vram_delta: m.non_sel_vram_delta,
+            trials_succeeded: m.trials_succeeded.unwrap_or(0),
+            trials_attempted: m.trials_attempted.unwrap_or(0),
+            fallback_no_draft: raw.fallback_no_draft,
+            error_message,
+            finished_at: raw.finished_at,
+        });
+
+        for (harness, hr) in raw.harness_results {
+            let ver = hr.verification.unwrap_or_default();
+            let verify_summary = if !hr.verify_summary.is_empty() {
+                hr.verify_summary
+            } else {
+                ver.summary
+            };
+            let has_html = ver.files.iter().any(|f| {
+                let lower = f.to_ascii_lowercase();
+                lower == "index.html" || lower.ends_with("/index.html")
+            }) || verify_summary.contains("HTML_OK");
+            let file_count = ver.files.len();
+            coding.push(CodingVerificationRecord {
+                run_id: run_id.clone(),
+                job_key: job_key.clone(),
+                harness,
+                model_slug: model_slug.clone(),
+                tier: tier.clone(),
+                sort_order,
+                engine: engine.clone(),
+                suite: suite.clone(),
+                status: hr.status,
+                wall_s: hr.wall_s,
+                decode_tps: hr.decode_tps.unwrap_or(0.0),
+                prefill_tps: hr.prefill_tps.unwrap_or(0.0),
+                file_count,
+                has_html,
+                js_syntax_ok: ver.js_syntax_ok,
+                verify_script_ok: ver.verify_script_ok,
+                verify_summary,
+                rel_workspace: hr.rel_workspace,
+                files: ver.files,
+            });
+        }
+
+        if let Some(ie) = raw.if_eval {
+            let mut model_slug_fs = ie.model_slug_fs.clone();
+            let mut thinking_exhausted_count = 0_u32;
+            let mut loaded_items: Vec<IfEvalItemRecord> = Vec::new();
+
+            if !ie.rel_qa_md.trim().is_empty() {
+                let eval_json_path = run_dir
+                    .join(&ie.rel_qa_md)
+                    .with_file_name("instruction_following_eval.json");
+                if eval_json_path.is_file() {
+                    if let Ok(raw_str) = fs::read_to_string(&eval_json_path) {
+                        if let Ok(parsed) = serde_json::from_str::<RawIfEvalFile>(&raw_str) {
+                            if model_slug_fs.is_empty() {
+                                model_slug_fs = parsed.model_slug_fs;
+                            }
+                            for item in parsed.per_prompt {
+                                let rec = IfEvalItemRecord {
+                                    run_id: run_id.clone(),
+                                    model_slug: model_slug.clone(),
+                                    engine: engine.clone(),
+                                    prompt_id: item.id,
+                                    title: item.title,
+                                    language: if item.language.is_empty() {
+                                        "en".to_string()
+                                    } else {
+                                        item.language.to_ascii_lowercase()
+                                    },
+                                    passed: item.passed,
+                                    summary: item.summary,
+                                    checks: item.checks,
+                                    completion_tokens: item.completion_tokens.unwrap_or(0),
+                                    reasoning_tokens_est: item.reasoning_tokens_est.unwrap_or(0),
+                                    stop_reason: item.stop_reason.unwrap_or_default(),
+                                    response_chars: item.response_chars.unwrap_or(0),
+                                };
+                                if rec.is_thinking_exhausted() {
+                                    thinking_exhausted_count += 1;
+                                }
+                                loaded_items.push(rec);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let finished_only_total = if !loaded_items.is_empty() {
+                loaded_items
+                    .iter()
+                    .filter(|i| !i.is_thinking_exhausted())
+                    .count() as u32
+            } else {
+                ie.total_prompts.saturating_sub(thinking_exhausted_count)
+            };
+            let finished_only_passed = if !loaded_items.is_empty() {
+                loaded_items
+                    .iter()
+                    .filter(|i| i.passed && !i.is_thinking_exhausted())
+                    .count() as u32
+            } else {
+                ie.total_passed
+            };
+
+            if_summaries.push(IfEvalSummaryRecord {
+                run_id: run_id.clone(),
+                model_slug,
+                engine,
+                tier,
+                sort_order,
+                model_slug_fs,
+                total_passed: ie.total_passed,
+                total_prompts: ie.total_prompts,
+                en_passed: ie.en_passed,
+                en_total: ie.en_total,
+                vi_passed: ie.vi_passed,
+                vi_total: ie.vi_total,
+                pass_rate_pct: ie.pass_rate_pct,
+                thinking_exhausted_count,
+                finished_only_passed,
+                finished_only_total,
+                decode_tps,
+                rel_qa_md: ie.rel_qa_md,
+            });
+            if_items.extend(loaded_items);
+        }
+    }
+
+    // Write everything atomically in a single SQLite transaction
+    let mut conn = store.lock_conn()?;
+    let tx = conn.transaction()?;
+
+    // Ensure a parent `benchmark_runs` row exists without overwriting an active runner row
+    let placeholder_env = HardwareEnvironment {
+        os_name: std::env::consts::OS.to_string(),
+        os_version: String::new(),
+        kernel_version: String::new(),
+        arch: std::env::consts::ARCH.to_string(),
+        cpu_brand: String::new(),
+        cpu_cores_logical: 0,
+        ram_total_mib: 0.0,
+        gpus: Vec::new(),
+        telemetry_backend: "synced".to_string(),
+    };
+    let created_for_run = if progress.created_at.is_empty() {
+        synced_at.clone()
+    } else {
+        progress.created_at.clone()
+    };
+    let inferred_status = if progress.total_planned_jobs > 0
+        && jobs.len() >= progress.total_planned_jobs as usize
+    {
+        "completed"
+    } else {
+        "running"
+    };
+    tx.execute(
+        "INSERT OR IGNORE INTO benchmark_runs
+         (id, name, suite_name, created_at, finished_at, status, system_prompt_hash, output_root_dir, environment_json, notes)
+         VALUES (?1, ?2, ?3, ?4, NULL, ?5, '', ?6, ?7, 'synced from master_progress.json')",
+        params![
+            run_id,
+            format!("Suite Run ({})", run_id),
+            "suite",
+            created_for_run,
+            inferred_status,
+            run_dir.to_string_lossy().to_string(),
+            serde_json::to_string(&placeholder_env)?,
+        ],
+    )?;
+
+    tx.execute(
+        "INSERT INTO suite_runs_meta
+         (run_id, total_planned_jobs, created_at, updated_at, target_gpu_name,
+          llama_server_version, ollama_version, catalog_json, incompatible_json, synced_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+         ON CONFLICT(run_id) DO UPDATE SET
+           total_planned_jobs = excluded.total_planned_jobs,
+           created_at = excluded.created_at,
+           updated_at = excluded.updated_at,
+           target_gpu_name = excluded.target_gpu_name,
+           llama_server_version = excluded.llama_server_version,
+           ollama_version = excluded.ollama_version,
+           catalog_json = excluded.catalog_json,
+           incompatible_json = excluded.incompatible_json,
+           synced_at = excluded.synced_at",
+        params![
+            run_id,
+            progress.total_planned_jobs as i64,
+            progress.created_at,
+            progress.updated_at,
+            target_gpu_name,
+            repro.environment.llama_server_version,
+            repro.environment.ollama_version,
+            catalog_json,
+            incompatible_json,
+            synced_at,
+        ],
+    )?;
+
+    {
+        let mut stmt = tx.prepare(
+            "INSERT INTO suite_jobs
+             (run_id, job_key, model_slug, display_name, tier, sort_order, engine, suite, status,
+              wall_s, decode_tps, prefill_tps, ttft_ms, cold_load_ms, peak_vram_mib,
+              tok_per_joule, non_sel_vram_delta, trials_succeeded, trials_attempted,
+              fallback_no_draft, error_message, finished_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
+             ON CONFLICT(run_id, job_key) DO UPDATE SET
+               model_slug = excluded.model_slug,
+               display_name = excluded.display_name,
+               tier = excluded.tier,
+               sort_order = excluded.sort_order,
+               engine = excluded.engine,
+               suite = excluded.suite,
+               status = excluded.status,
+               wall_s = excluded.wall_s,
+               decode_tps = excluded.decode_tps,
+               prefill_tps = excluded.prefill_tps,
+               ttft_ms = excluded.ttft_ms,
+               cold_load_ms = excluded.cold_load_ms,
+               peak_vram_mib = excluded.peak_vram_mib,
+               tok_per_joule = excluded.tok_per_joule,
+               non_sel_vram_delta = excluded.non_sel_vram_delta,
+               trials_succeeded = excluded.trials_succeeded,
+               trials_attempted = excluded.trials_attempted,
+               fallback_no_draft = excluded.fallback_no_draft,
+               error_message = excluded.error_message,
+               finished_at = excluded.finished_at",
+        )?;
+        for j in &jobs {
+            stmt.execute(params![
+                j.run_id,
+                j.job_key,
+                j.model_slug,
+                j.display_name,
+                j.tier,
+                j.sort_order as i64,
+                j.engine,
+                j.suite,
+                j.status,
+                j.wall_s,
+                j.decode_tps,
+                j.prefill_tps,
+                j.ttft_ms,
+                j.cold_load_ms,
+                j.peak_vram_mib,
+                j.tok_per_joule,
+                j.non_sel_vram_delta,
+                j.trials_succeeded as i64,
+                j.trials_attempted as i64,
+                if j.fallback_no_draft { 1 } else { 0 },
+                j.error_message,
+                j.finished_at,
+            ])?;
+        }
+    }
+
+    {
+        let mut stmt = tx.prepare(
+            "INSERT INTO coding_verifications
+             (run_id, job_key, harness, model_slug, tier, sort_order, engine, suite, status,
+              wall_s, decode_tps, prefill_tps, file_count, has_html, js_syntax_ok,
+              verify_script_ok, verify_summary, rel_workspace, files_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+             ON CONFLICT(run_id, job_key, harness) DO UPDATE SET
+               model_slug = excluded.model_slug,
+               tier = excluded.tier,
+               sort_order = excluded.sort_order,
+               engine = excluded.engine,
+               suite = excluded.suite,
+               status = excluded.status,
+               wall_s = excluded.wall_s,
+               decode_tps = excluded.decode_tps,
+               prefill_tps = excluded.prefill_tps,
+               file_count = excluded.file_count,
+               has_html = excluded.has_html,
+               js_syntax_ok = excluded.js_syntax_ok,
+               verify_script_ok = excluded.verify_script_ok,
+               verify_summary = excluded.verify_summary,
+               rel_workspace = excluded.rel_workspace,
+               files_json = excluded.files_json",
+        )?;
+        for c in &coding {
+            stmt.execute(params![
+                c.run_id,
+                c.job_key,
+                c.harness,
+                c.model_slug,
+                c.tier,
+                c.sort_order as i64,
+                c.engine,
+                c.suite,
+                c.status,
+                c.wall_s,
+                c.decode_tps,
+                c.prefill_tps,
+                c.file_count as i64,
+                if c.has_html { 1 } else { 0 },
+                c.js_syntax_ok.map(|b| if b { 1_i64 } else { 0_i64 }),
+                c.verify_script_ok.map(|b| if b { 1_i64 } else { 0_i64 }),
+                c.verify_summary,
+                c.rel_workspace,
+                serde_json::to_string(&c.files)?,
+            ])?;
+        }
+    }
+
+    {
+        let mut stmt = tx.prepare(
+            "INSERT INTO if_eval_summaries
+             (run_id, model_slug, engine, tier, sort_order, model_slug_fs,
+              total_passed, total_prompts, en_passed, en_total, vi_passed, vi_total,
+              pass_rate_pct, thinking_exhausted_count, finished_only_passed,
+              finished_only_total, decode_tps, rel_qa_md)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+             ON CONFLICT(run_id, model_slug, engine) DO UPDATE SET
+               tier = excluded.tier,
+               sort_order = excluded.sort_order,
+               model_slug_fs = excluded.model_slug_fs,
+               total_passed = excluded.total_passed,
+               total_prompts = excluded.total_prompts,
+               en_passed = excluded.en_passed,
+               en_total = excluded.en_total,
+               vi_passed = excluded.vi_passed,
+               vi_total = excluded.vi_total,
+               pass_rate_pct = excluded.pass_rate_pct,
+               thinking_exhausted_count = excluded.thinking_exhausted_count,
+               finished_only_passed = excluded.finished_only_passed,
+               finished_only_total = excluded.finished_only_total,
+               decode_tps = excluded.decode_tps,
+               rel_qa_md = excluded.rel_qa_md",
+        )?;
+        for s in &if_summaries {
+            stmt.execute(params![
+                s.run_id,
+                s.model_slug,
+                s.engine,
+                s.tier,
+                s.sort_order as i64,
+                s.model_slug_fs,
+                s.total_passed as i64,
+                s.total_prompts as i64,
+                s.en_passed as i64,
+                s.en_total as i64,
+                s.vi_passed as i64,
+                s.vi_total as i64,
+                s.pass_rate_pct,
+                s.thinking_exhausted_count as i64,
+                s.finished_only_passed as i64,
+                s.finished_only_total as i64,
+                s.decode_tps,
+                s.rel_qa_md,
+            ])?;
+        }
+    }
+
+    {
+        let mut stmt = tx.prepare(
+            "INSERT INTO if_eval_items
+             (run_id, model_slug, engine, prompt_id, title, language, passed, summary,
+              checks_json, completion_tokens, reasoning_tokens_est, stop_reason, response_chars)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             ON CONFLICT(run_id, model_slug, engine, prompt_id) DO UPDATE SET
+               title = excluded.title,
+               language = excluded.language,
+               passed = excluded.passed,
+               summary = excluded.summary,
+               checks_json = excluded.checks_json,
+               completion_tokens = excluded.completion_tokens,
+               reasoning_tokens_est = excluded.reasoning_tokens_est,
+               stop_reason = excluded.stop_reason,
+               response_chars = excluded.response_chars",
+        )?;
+        for item in &if_items {
+            stmt.execute(params![
+                item.run_id,
+                item.model_slug,
+                item.engine,
+                item.prompt_id,
+                item.title,
+                item.language,
+                if item.passed { 1 } else { 0 },
+                item.summary,
+                serde_json::to_string(&item.checks)?,
+                item.completion_tokens as i64,
+                item.reasoning_tokens_est as i64,
+                item.stop_reason,
+                item.response_chars as i64,
+            ])?;
+        }
+    }
+
+    tx.commit()?;
+
+    Ok(SyncReport {
+        run_id,
+        jobs_upserted: jobs.len(),
+        coding_upserted: coding.len(),
+        if_summaries_upserted: if_summaries.len(),
+        if_items_upserted: if_items.len(),
+        skipped_no_progress: false,
+    })
+}
+
+/// Sync all subdirectories under `<data_dir>/runs/` that contain `master_progress.json`.
+pub fn sync_all_runs_in_data_dir(
+    store: &BenchmarkStore,
+    data_dir: &Path,
+) -> Result<Vec<SyncReport>> {
+    let runs_dir = data_dir.join("runs");
+    if !runs_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut dirs: Vec<PathBuf> = fs::read_dir(&runs_dir)?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort();
+
+    let mut reports = Vec::new();
+    for dir in dirs {
+        match sync_run_dir_to_store(store, &dir) {
+            Ok(rep) if !rep.skipped_no_progress => reports.push(rep),
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!("Failed syncing run directory {}: {}", dir.display(), e);
+            }
+        }
+    }
+    Ok(reports)
+}
+
+impl BenchmarkStore {
+    pub fn list_suite_run_metas(&self) -> Result<Vec<SuiteRunMeta>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT run_id, total_planned_jobs, created_at, updated_at, target_gpu_name,
+                    llama_server_version, ollama_version, catalog_json, incompatible_json, synced_at
+             FROM suite_runs_meta
+             ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map([], parse_suite_run_meta)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_suite_run_meta(&self, run_id: &str) -> Result<Option<SuiteRunMeta>> {
+        let conn = self.lock_conn()?;
+        let row = conn
+            .query_row(
+                "SELECT run_id, total_planned_jobs, created_at, updated_at, target_gpu_name,
+                        llama_server_version, ollama_version, catalog_json, incompatible_json, synced_at
+                 FROM suite_runs_meta
+                 WHERE run_id = ?1",
+                params![run_id],
+                parse_suite_run_meta,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// List all runs combining `benchmark_runs` and `suite_runs_meta` with live job/trial counts,
+    /// ordered most recently created first.
+    pub fn list_run_entries(&self) -> Result<Vec<RunListEntry>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT
+                r.id,
+                r.name,
+                r.status,
+                r.created_at,
+                COALESCE(m.updated_at, r.finished_at, r.created_at) AS updated_at,
+                (SELECT COUNT(*) FROM suite_jobs j WHERE j.run_id = r.id) AS recorded_jobs,
+                COALESCE(m.total_planned_jobs, 0) AS total_planned_jobs,
+                (SELECT COUNT(*) FROM trial_results t WHERE t.run_id = r.id) AS trial_count
+             FROM benchmark_runs r
+             LEFT JOIN suite_runs_meta m ON m.run_id = r.id
+             ORDER BY r.created_at DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(RunListEntry {
+                run_id: row.get(0)?,
+                name: row.get(1)?,
+                status: row.get(2)?,
+                created_at: row.get(3)?,
+                updated_at: row.get(4)?,
+                recorded_jobs: row.get::<_, i64>(5)?.max(0) as usize,
+                total_planned_jobs: row.get::<_, i64>(6)?.max(0) as u32,
+                trial_count: row.get::<_, i64>(7)?.max(0) as usize,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_suite_jobs(&self, run_id: &str) -> Result<Vec<SuiteJobRecord>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT run_id, job_key, model_slug, display_name, tier, sort_order, engine, suite, status,
+                    wall_s, decode_tps, prefill_tps, ttft_ms, cold_load_ms, peak_vram_mib,
+                    tok_per_joule, non_sel_vram_delta, trials_succeeded, trials_attempted,
+                    fallback_no_draft, error_message, finished_at
+             FROM suite_jobs
+             WHERE run_id = ?1
+             ORDER BY sort_order ASC, model_slug ASC, engine ASC, suite ASC",
+        )?;
+        let rows = stmt.query_map(params![run_id], |row| {
+            Ok(SuiteJobRecord {
+                run_id: row.get(0)?,
+                job_key: row.get(1)?,
+                model_slug: row.get(2)?,
+                display_name: row.get(3)?,
+                tier: row.get(4)?,
+                sort_order: row.get::<_, i64>(5)?.max(0) as usize,
+                engine: row.get(6)?,
+                suite: row.get(7)?,
+                status: row.get(8)?,
+                wall_s: row.get(9)?,
+                decode_tps: row.get(10)?,
+                prefill_tps: row.get(11)?,
+                ttft_ms: row.get(12)?,
+                cold_load_ms: row.get(13)?,
+                peak_vram_mib: row.get(14)?,
+                tok_per_joule: row.get(15)?,
+                non_sel_vram_delta: row.get(16)?,
+                trials_succeeded: row.get::<_, i64>(17)?.max(0) as u32,
+                trials_attempted: row.get::<_, i64>(18)?.max(0) as u32,
+                fallback_no_draft: row.get::<_, i64>(19)? != 0,
+                error_message: row.get(20)?,
+                finished_at: row.get(21)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_coding_verifications(&self, run_id: &str) -> Result<Vec<CodingVerificationRecord>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT run_id, job_key, harness, model_slug, tier, sort_order, engine, suite, status,
+                    wall_s, decode_tps, prefill_tps, file_count, has_html, js_syntax_ok,
+                    verify_script_ok, verify_summary, rel_workspace, files_json
+             FROM coding_verifications
+             WHERE run_id = ?1
+             ORDER BY sort_order ASC, model_slug ASC, suite ASC, engine ASC, harness ASC",
+        )?;
+        let rows = stmt.query_map(params![run_id], |row| {
+            let files_json: String = row.get(18)?;
+            let files: Vec<String> = serde_json::from_str(&files_json).unwrap_or_default();
+            Ok(CodingVerificationRecord {
+                run_id: row.get(0)?,
+                job_key: row.get(1)?,
+                harness: row.get(2)?,
+                model_slug: row.get(3)?,
+                tier: row.get(4)?,
+                sort_order: row.get::<_, i64>(5)?.max(0) as usize,
+                engine: row.get(6)?,
+                suite: row.get(7)?,
+                status: row.get(8)?,
+                wall_s: row.get(9)?,
+                decode_tps: row.get(10)?,
+                prefill_tps: row.get(11)?,
+                file_count: row.get::<_, i64>(12)?.max(0) as usize,
+                has_html: row.get::<_, i64>(13)? != 0,
+                js_syntax_ok: row.get::<_, Option<i64>>(14)?.map(|v| v != 0),
+                verify_script_ok: row.get::<_, Option<i64>>(15)?.map(|v| v != 0),
+                verify_summary: row.get(16)?,
+                rel_workspace: row.get(17)?,
+                files,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_if_eval_summaries(&self, run_id: &str) -> Result<Vec<IfEvalSummaryRecord>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT run_id, model_slug, engine, tier, sort_order, model_slug_fs,
+                    total_passed, total_prompts, en_passed, en_total, vi_passed, vi_total,
+                    pass_rate_pct, thinking_exhausted_count, finished_only_passed,
+                    finished_only_total, decode_tps, rel_qa_md
+             FROM if_eval_summaries
+             WHERE run_id = ?1
+             ORDER BY total_passed DESC, decode_tps DESC, model_slug ASC",
+        )?;
+        let rows = stmt.query_map(params![run_id], |row| {
+            Ok(IfEvalSummaryRecord {
+                run_id: row.get(0)?,
+                model_slug: row.get(1)?,
+                engine: row.get(2)?,
+                tier: row.get(3)?,
+                sort_order: row.get::<_, i64>(4)?.max(0) as usize,
+                model_slug_fs: row.get(5)?,
+                total_passed: row.get::<_, i64>(6)?.max(0) as u32,
+                total_prompts: row.get::<_, i64>(7)?.max(0) as u32,
+                en_passed: row.get::<_, i64>(8)?.max(0) as u32,
+                en_total: row.get::<_, i64>(9)?.max(0) as u32,
+                vi_passed: row.get::<_, i64>(10)?.max(0) as u32,
+                vi_total: row.get::<_, i64>(11)?.max(0) as u32,
+                pass_rate_pct: row.get(12)?,
+                thinking_exhausted_count: row.get::<_, i64>(13)?.max(0) as u32,
+                finished_only_passed: row.get::<_, i64>(14)?.max(0) as u32,
+                finished_only_total: row.get::<_, i64>(15)?.max(0) as u32,
+                decode_tps: row.get(16)?,
+                rel_qa_md: row.get(17)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_if_eval_items(
+        &self,
+        run_id: &str,
+        model_slug: &str,
+        engine: &str,
+    ) -> Result<Vec<IfEvalItemRecord>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT run_id, model_slug, engine, prompt_id, title, language, passed, summary,
+                    checks_json, completion_tokens, reasoning_tokens_est, stop_reason, response_chars
+             FROM if_eval_items
+             WHERE run_id = ?1 AND model_slug = ?2 AND engine = ?3
+             ORDER BY prompt_id ASC",
+        )?;
+        let rows = stmt.query_map(params![run_id, model_slug, engine], |row| {
+            let checks_json: String = row.get(8)?;
+            let checks: Vec<IfCheckDetail> = serde_json::from_str(&checks_json).unwrap_or_default();
+            Ok(IfEvalItemRecord {
+                run_id: row.get(0)?,
+                model_slug: row.get(1)?,
+                engine: row.get(2)?,
+                prompt_id: row.get(3)?,
+                title: row.get(4)?,
+                language: row.get(5)?,
+                passed: row.get::<_, i64>(6)? != 0,
+                summary: row.get(7)?,
+                checks,
+                completion_tokens: row.get::<_, i64>(9)?.max(0) as u32,
+                reasoning_tokens_est: row.get::<_, i64>(10)?.max(0) as u32,
+                stop_reason: row.get(11)?,
+                response_chars: row.get::<_, i64>(12)?.max(0) as u32,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Lightweight index of `trial_results` for telemetry replay selection (ordered newest first).
+    pub fn list_trial_index(&self, run_id: &str, limit: usize) -> Result<Vec<TrialIndexRow>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, engine, model_id, harness_name, prompt_id, status, started_at, output_dir,
+                    COALESCE(CAST(json_extract(metrics_json, '$.decode_tps') AS REAL), 0.0),
+                    COALESCE(CAST(json_extract(metrics_json, '$.prefill_tps') AS REAL), 0.0),
+                    COALESCE(CAST(json_extract(metrics_json, '$.ttft_ms') AS REAL), 0.0)
+             FROM trial_results
+             WHERE run_id = ?1
+             ORDER BY started_at DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(
+            params![run_id, limit.min(i64::MAX as usize) as i64],
+            |row| {
+                let raw_status: String = row.get(5)?;
+                Ok(TrialIndexRow {
+                    id: row.get(0)?,
+                    engine: row.get(1)?,
+                    model_id: row.get(2)?,
+                    harness_name: row.get(3)?,
+                    prompt_id: row.get(4)?,
+                    status: raw_status.trim_matches('"').to_string(),
+                    started_at: row.get(6)?,
+                    output_dir: row.get(7)?,
+                    decode_tps: row.get(8)?,
+                    prefill_tps: row.get(9)?,
+                    ttft_ms: row.get(10)?,
+                })
+            },
+        )?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Load a complete dashboard snapshot for `run_id` using lightweight SQL queries plus log tail.
+    pub fn load_dashboard_snapshot(
+        &self,
+        data_dir: &Path,
+        run_id: &str,
+        log_tail_lines: usize,
+    ) -> Result<DashboardRunData> {
+        let run_row = self.get_run(run_id)?;
+        let meta = self.get_suite_run_meta(run_id)?;
+        let jobs = self.get_suite_jobs(run_id)?;
+        let coding = self.get_coding_verifications(run_id)?;
+        let if_summaries = self.get_if_eval_summaries(run_id)?;
+        let trial_index = self.list_trial_index(run_id, 5000)?;
+        let run_dir = data_dir.join("runs").join(run_id);
+        let log_tail = read_log_tail(&run_dir.join("master.log"), log_tail_lines);
+        Ok(DashboardRunData {
+            run_id: run_id.to_string(),
+            run_dir,
+            run_row,
+            meta,
+            jobs,
+            coding,
+            if_summaries,
+            trial_index,
+            log_tail,
+            loaded_at_utc: Utc::now().format("%H:%M:%S UTC").to_string(),
+        })
+    }
+}
+
+fn parse_suite_run_meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<SuiteRunMeta> {
+    let catalog_json: String = row.get(7)?;
+    let incompatible_json: String = row.get(8)?;
+    Ok(SuiteRunMeta {
+        run_id: row.get(0)?,
+        total_planned_jobs: row.get::<_, i64>(1)?.max(0) as u32,
+        created_at: row.get(2)?,
+        updated_at: row.get(3)?,
+        target_gpu_name: row.get(4)?,
+        llama_server_version: row.get(5)?,
+        ollama_version: row.get(6)?,
+        catalog: serde_json::from_str(&catalog_json).unwrap_or_default(),
+        incompatible: serde_json::from_str(&incompatible_json).unwrap_or_default(),
+        synced_at: row.get(9)?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("llm_bench_ingest_{}_{}", tag, uuid::Uuid::new_v4()));
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn test_sync_roundtrip_idempotency_and_thinking_exhausted() {
+        let root = temp_dir("roundtrip");
+        let run_dir = root.join("runs/demo-run");
+        let if_dir = run_dir.join("models/model-a/llamacpp/rtx3090/direct");
+        fs::create_dir_all(&if_dir).unwrap();
+
+        fs::write(
+            run_dir.join("reproducibility_master.json"),
+            r#"{
+              "environment": {
+                "target_gpu": { "name": "NVIDIA GeForce RTX 3090" },
+                "llama_server_version": "build-13026",
+                "ollama_version": "0.40.14"
+              },
+              "models": [
+                { "slug": "model-a", "display_name": "Model A", "tier": "tier1_standard", "approx_vram_gb": 5.5, "engines": ["llamacpp"] }
+              ],
+              "incompatible_or_excluded": [
+                { "folder_or_name": "broken-model", "reason": "missing shard", "detected_files": "shard1.gguf", "remediation": "re-download" }
+              ]
+            }"#,
+        )
+        .unwrap();
+
+        fs::write(
+            if_dir.join("instruction_following_eval.json"),
+            r#"{
+              "model_slug_fs": "model-a",
+              "engine": "llamacpp",
+              "per_prompt": [
+                { "id": "if_en_01", "title": "JSON", "language": "en", "passed": true, "summary": "PASS", "checks": [{"name":"json","ok":true,"detail":"ok"}], "completion_tokens": 42, "reasoning_tokens_est": 10, "stop_reason": "stop", "response_chars": 120 },
+                { "id": "if_en_02", "title": "Lipogram", "language": "en", "passed": false, "summary": "FAIL (empty content: exhausted 2048 tokens in thinking)", "checks": [{"name":"non_empty","ok":false,"detail":"empty"}], "completion_tokens": 2048, "reasoning_tokens_est": 1800, "stop_reason": "length", "response_chars": 0 },
+                { "id": "if_vi_01", "title": "Tiếng Việt", "language": "vi", "passed": false, "summary": "FAIL (word count)", "checks": [{"name":"words","ok":false,"detail":"got 12"}], "completion_tokens": 30, "reasoning_tokens_est": 0, "stop_reason": "stop", "response_chars": 85 }
+              ]
+            }"#,
+        )
+        .unwrap();
+
+        fs::write(
+            run_dir.join("master_progress.json"),
+            r#"{
+              "run_id": "demo-run",
+              "created_at": "2026-12-15T00:00:00Z",
+              "updated_at": "2026-12-15T01:00:00Z",
+              "total_planned_jobs": 4,
+              "jobs": {
+                "model-a|llamacpp|if_eval": {
+                  "model_slug": "model-a",
+                  "engine": "llamacpp",
+                  "suite": "if_eval",
+                  "status": "succeeded",
+                  "wall_s": 12.5,
+                  "metrics": { "decode_tps": 95.2, "prefill_tps": 3200.0, "ttft_ms": 48.0, "cold_load_ms": 1800.0, "peak_vram_mib": 6400.0, "tok_per_joule": 0.45, "non_sel_vram_delta": 0.0, "trials_succeeded": 3, "trials_attempted": 3 },
+                  "if_eval": { "model_slug_fs": "model-a", "total_passed": 1, "total_prompts": 3, "en_passed": 1, "en_total": 2, "vi_passed": 0, "vi_total": 1, "pass_rate_pct": 33.3, "rel_qa_md": "models/model-a/llamacpp/rtx3090/direct/instruction_following_qa.md" }
+                },
+                "model-a|llamacpp|circuit": {
+                  "model_slug": "model-a",
+                  "engine": "llamacpp",
+                  "suite": "circuit",
+                  "status": "succeeded",
+                  "wall_s": 88.0,
+                  "metrics": { "decode_tps": 80.0, "trials_succeeded": 1, "trials_attempted": 1 },
+                  "harness_results": {
+                    "opencode": {
+                      "status": "succeeded",
+                      "wall_s": 40.0,
+                      "decode_tps": 81.5,
+                      "rel_workspace": "models/model-a/llamacpp/rtx3090/opencode/circuit/workspace",
+                      "verify_summary": "3 files | HTML_OK | JS_OK | VERIFY_PASS",
+                      "verification": { "files": ["index.html", "sim.js", "verify.js"], "js_syntax_ok": true, "verify_script_ok": true }
+                    }
+                  }
+                },
+                "model-a|ollama|text": {
+                  "model_slug": "model-a",
+                  "engine": "ollama",
+                  "suite": "text",
+                  "status": "skipped",
+                  "error": "Skipped due to crash"
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+
+        fs::write(run_dir.join("master.log"), "line1\nline2\nline3\n").unwrap();
+
+        let store = BenchmarkStore::open(root.join("benchmarks.db")).unwrap();
+        let rep1 = sync_run_dir_to_store(&store, &run_dir).unwrap();
+        assert_eq!(rep1.run_id, "demo-run");
+        assert_eq!(rep1.jobs_upserted, 3);
+        assert_eq!(rep1.coding_upserted, 1);
+        assert_eq!(rep1.if_summaries_upserted, 1);
+        assert_eq!(rep1.if_items_upserted, 3);
+        assert!(!rep1.skipped_no_progress);
+
+        // Repeat sync must be completely idempotent
+        let rep2 = sync_all_runs_in_data_dir(&store, &root).unwrap();
+        assert_eq!(rep2.len(), 1);
+        assert_eq!(rep2[0].jobs_upserted, 3);
+
+        let snap = store.load_dashboard_snapshot(&root, "demo-run", 10).unwrap();
+        assert_eq!(snap.jobs.len(), 3);
+        assert_eq!(snap.coding.len(), 1);
+        assert!(snap.coding[0].has_html);
+        assert_eq!(snap.coding[0].verify_script_ok, Some(true));
+        assert_eq!(snap.coding[0].file_count, 3);
+        assert_eq!(snap.log_tail, vec!["line1", "line2", "line3"]);
+
+        let meta = snap.meta.unwrap();
+        assert_eq!(meta.total_planned_jobs, 4);
+        assert_eq!(meta.target_gpu_name, "NVIDIA GeForce RTX 3090");
+        assert_eq!(meta.incompatible.len(), 1);
+        assert_eq!(meta.incompatible[0].detected_files, "shard1.gguf");
+
+        let sum = &snap.if_summaries[0];
+        assert_eq!(sum.thinking_exhausted_count, 1);
+        assert_eq!(sum.finished_only_passed, 1);
+        assert_eq!(sum.finished_only_total, 2);
+        assert!((sum.finished_only_pct() - 50.0).abs() < 0.01);
+
+        let items = store
+            .get_if_eval_items("demo-run", "model-a", "llamacpp")
+            .unwrap();
+        assert_eq!(items.len(), 3);
+        assert!(!items[0].is_thinking_exhausted());
+        assert!(items[1].is_thinking_exhausted());
+        assert!(!items[2].is_thinking_exhausted());
+        assert_eq!(items[2].title, "Tiếng Việt");
+
+        let entries = store.list_run_entries().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].recorded_jobs, 3);
+        assert_eq!(entries[0].total_planned_jobs, 4);
+        assert_eq!(entries[0].status, "running");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_read_log_tail_and_capped_text() {
+        let root = temp_dir("logtail");
+        let log = root.join("test.log");
+        let content: String = (0..500).map(|i| format!("row-{:03}\n", i)).collect();
+        fs::write(&log, content).unwrap();
+
+        let tail = read_log_tail(&log, 5);
+        assert_eq!(tail, vec!["row-495", "row-496", "row-497", "row-498", "row-499"]);
+
+        // Large file (> 256 KiB) skips partial first line cleanly
+        let big = root.join("big.log");
+        let big_content = "x".repeat(300 * 1024) + "\npenultimate\nlast\n";
+        fs::write(&big, big_content).unwrap();
+        let big_tail = read_log_tail(&big, 2);
+        assert_eq!(big_tail, vec!["penultimate", "last"]);
+
+        // Missing file returns empty
+        assert!(read_log_tail(&root.join("nope.log"), 10).is_empty());
+
+        // Capped text read
+        let capped = read_text_file_capped(&log, 20).unwrap();
+        assert!(capped.contains("[truncated:"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_skip_dir_without_master_progress() {
+        let root = temp_dir("skip");
+        let empty_run = root.join("runs/plain-cli-run");
+        fs::create_dir_all(&empty_run).unwrap();
+        let store = BenchmarkStore::open(root.join("benchmarks.db")).unwrap();
+        let rep = sync_run_dir_to_store(&store, &empty_run).unwrap();
+        assert!(rep.skipped_no_progress);
+        assert_eq!(rep.jobs_upserted, 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+}

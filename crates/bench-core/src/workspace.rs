@@ -43,6 +43,24 @@ pub fn default_data_dir() -> PathBuf {
     PathBuf::from("./.llm-bench-data")
 }
 
+/// Resolve the data directory for monitoring/dashboard tools:
+/// explicit CLI flag -> `LLM_BENCH_DATA_DIR` -> local `./benchmark-outputs` (if present) -> XDG default.
+pub fn resolve_dashboard_data_dir(explicit: Option<&Path>) -> PathBuf {
+    if let Some(p) = explicit {
+        return p.to_path_buf();
+    }
+    if let Ok(custom) = std::env::var("LLM_BENCH_DATA_DIR") {
+        if !custom.trim().is_empty() {
+            return PathBuf::from(custom);
+        }
+    }
+    let local_out = PathBuf::from("./benchmark-outputs");
+    if local_out.join("benchmarks.db").is_file() || local_out.join("runs").is_dir() {
+        return local_out;
+    }
+    default_data_dir()
+}
+
 /// Sanitize a string into a cross-platform filesystem-safe slug (capped to stay safe on Windows MAX_PATH).
 pub fn slugify(input: &str, max_len: usize) -> String {
     let mut out = String::with_capacity(input.len().min(max_len));
