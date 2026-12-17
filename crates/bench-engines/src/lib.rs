@@ -662,5 +662,43 @@ mod tests {
         assert_eq!(image_mime_type(Path::new("anim.webp")), "image/webp");
         assert_eq!(image_mime_type(Path::new("raw.bin")), "application/octet-stream");
     }
+
+    #[tokio::test]
+    async fn test_llamacpp_gpu_config_prepare_error_and_process_helpers() {
+        use bench_core::{GpuRunConfig, LlamaCppRecipe};
+        assert!(loopback_http_client(5).is_ok());
+
+        let mut target = ModelTarget::llamacpp(
+            "missing:1b",
+            "cpu-q8",
+            LlamaCppRecipe {
+                model_source: "/nonexistent/model.gguf".into(),
+                ..Default::default()
+            },
+        );
+        target.gpu_config = Some(GpuRunConfig {
+            profile_name: "cpu-q8".into(),
+            mode: GpuSelectionMode::CpuOnly,
+            gpu_indices: vec![],
+            gpu_uuids: vec![],
+            main_gpu: Some(0),
+            split_mode: Some("layer".into()),
+            tensor_split: Some("1,1".into()),
+            flash_attention: Some(false),
+            kv_cache_type: Some("q8_0".into()),
+            ..Default::default()
+        });
+        assert!(ActiveEngineSession::prepare(&target).await.is_err());
+
+        #[cfg(unix)]
+        {
+            let mut cmd = Command::new("sleep");
+            cmd.arg("10");
+            configure_process_group(&mut cmd);
+            let mut child = cmd.spawn().unwrap();
+            start_kill_process_group(&mut child);
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+        }
+    }
 }
 

@@ -168,11 +168,15 @@ impl GpuTelemetryBackend for AmdSysfsBackend {
     }
 
     fn sample_gpus(&self) -> Vec<GpuSnapshot> {
-        let mut gpus = Vec::new();
-        let drm_dir = Path::new("/sys/class/drm");
-        let Ok(entries) = fs::read_dir(drm_dir) else {
-            return gpus;
-        };
+        scan_amd_drm_dir(Path::new("/sys/class/drm"))
+    }
+}
+
+fn scan_amd_drm_dir(drm_dir: &Path) -> Vec<GpuSnapshot> {
+    let mut gpus = Vec::new();
+    let Ok(entries) = fs::read_dir(drm_dir) else {
+        return gpus;
+    };
 
         // Collect and sort numeric `card<N>` entries deterministically so multi-GPU indices never shuffle
         let mut cards: Vec<(u32, String, std::path::PathBuf)> = entries
@@ -229,7 +233,6 @@ impl GpuTelemetryBackend for AmdSysfsBackend {
             });
         }
         gpus
-    }
 }
 
 fn read_amd_hwmon(device_dir: &Path) -> (Option<f32>, Option<f32>) {
@@ -283,6 +286,52 @@ mod tests {
         let amd = AmdSysfsBackend;
         assert_eq!(amd.backend_name(), "linux-amd-sysfs");
         let _ = amd.sample_gpus();
+    }
+
+    #[test]
+    fn test_scan_amd_drm_dir_and_hwmon() {
+        let tmp = std::env::temp_dir().join(format!(
+            "llm_bench_amd_sysfs_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        assert!(scan_amd_drm_dir(&tmp.join("missing")).is_empty());
+        assert_eq!(read_amd_hwmon(&tmp.join("missing")), (None, None));
+
+        // card0: power1_average + temp1_input
+        let c0_hw = tmp.join("card0/device/hwmon/hwmon0");
+        fs::create_dir_all(&c0_hw).unwrap();
+        fs::write(tmp.join("card0/device/mem_info_vram_used"), "1073741824\n").unwrap();
+        fs::write(tmp.join("card0/device/mem_info_vram_total"), "8589934592\n").unwrap();
+        fs::write(tmp.join("card0/device/gpu_busy_percent"), "42\n").unwrap();
+        fs::write(c0_hw.join("power1_average"), "125500000\n").unwrap();
+        fs::write(c0_hw.join("temp1_input"), "63000\n").unwrap();
+
+        // card1: power1_input fallback, no temp
+        let c1_hw = tmp.join("card1/device/hwmon/hwmon1");
+        fs::create_dir_all(&c1_hw).unwrap();
+        fs::write(tmp.join("card1/device/mem_info_vram_used"), "524288000\n").unwrap();
+        fs::write(tmp.join("card1/device/mem_info_vram_total"), "4294967296\n").unwrap();
+        fs::write(c1_hw.join("power1_input"), "75000000\n").unwrap();
+
+        // card2: missing VRAM files (skipped); renderD128 ignored
+        fs::create_dir_all(tmp.join("card2/device")).unwrap();
+        fs::create_dir_all(tmp.join("renderD128")).unwrap();
+
+        let gpus = scan_amd_drm_dir(&tmp);
+        assert_eq!(gpus.len(), 2);
+        assert_eq!(gpus[0].index, 0);
+        assert!((gpus[0].vram_used_mib - 1024.0).abs() < 0.01);
+        assert!((gpus[0].vram_total_mib - 8192.0).abs() < 0.01);
+        assert_eq!(gpus[0].gpu_util_pct, 42.0);
+        assert!((gpus[0].power_watts.unwrap() - 125.5).abs() < 0.01);
+        assert!((gpus[0].temp_celsius.unwrap() - 63.0).abs() < 0.01);
+        assert!((gpus[1].power_watts.unwrap() - 75.0).abs() < 0.01);
+        assert_eq!(gpus[1].temp_celsius, None);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
 

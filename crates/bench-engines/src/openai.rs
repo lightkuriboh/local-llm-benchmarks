@@ -571,6 +571,58 @@ mod tests {
             .as_str()
             .unwrap()
             .starts_with("data:image/png;base64,"));
+
+        // Sampling flags (llamacpp & non-llamacpp) + tool_calls formatting + missing image error
+        let msgs_tc = vec![
+            ChatMessage {
+                role: "assistant".into(),
+                content: String::new(),
+                tool_call_id: None,
+                tool_calls: Some(vec![crate::ToolCallRequest {
+                    id: "tc1".into(),
+                    name: "echo".into(),
+                    arguments: json!({"x": 1}),
+                }]),
+                images: vec![],
+            },
+            ChatMessage {
+                role: "tool".into(),
+                content: "ok".into(),
+                tool_call_id: Some("tc1".into()),
+                tool_calls: None,
+                images: vec![],
+            },
+        ];
+        let sampling = SamplingParams {
+            temperature: 0.5,
+            top_p: 0.9,
+            top_k: Some(40),
+            min_p: Some(0.05),
+            seed: Some(7),
+            repeat_penalty: Some(1.1),
+            presence_penalty: Some(0.2),
+            max_tokens: 32,
+        };
+        for is_lc in [true, false] {
+            let _ = stream_openai_chat(&base, "m", &msgs_tc, &sampling, &[], None, is_lc, |_| {})
+                .await
+                .unwrap();
+        }
+        let sent2: Value = serde_json::from_str(&captured.lock().unwrap()).unwrap();
+        assert_eq!(sent2["top_k"], 40);
+        assert_eq!(sent2["repetition_penalty"], json!(1.1_f32));
+        assert_eq!(sent2["messages"][0]["tool_calls"][0]["function"]["name"], "echo");
+
+        let bad_img = vec![ChatMessage {
+            role: "user".into(),
+            content: "hi".into(),
+            tool_call_id: None,
+            tool_calls: None,
+            images: vec![std::path::PathBuf::from("/nonexistent/img.png")],
+        }];
+        assert!(stream_openai_chat(&base, "m", &bad_img, &sampling, &[], None, false, |_| {})
+            .await
+            .is_err());
     }
 }
 

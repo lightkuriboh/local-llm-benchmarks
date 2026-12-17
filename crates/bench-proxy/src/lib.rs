@@ -576,6 +576,12 @@ async fn record_turn(
                                 trace_path.display(),
                                 e
                             );
+                        } else if let Err(e) = file.flush().await {
+                            tracing::warn!(
+                                "Failed flushing proxy trace to {}: {}",
+                                trace_path.display(),
+                                e
+                            );
                         }
                     }
                     Err(e) => {
@@ -1414,6 +1420,121 @@ mod tests {
         assert_eq!(t4[0].tool_calls_count, 1);
 
         proxy.shutdown().await;
+    }
+
+    #[test]
+    fn test_turn_parser_non_streaming_and_prompt_chars() {
+        assert_eq!(extract_prompt_text_chars(&json!({})), None);
+        assert_eq!(extract_prompt_text_chars(&json!({"system": "abc"})), Some(3));
+        assert_eq!(
+            extract_prompt_text_chars(&json!({
+                "system": [{"type": "text", "text": "ab"}],
+                "messages": [{"role": "user", "content": [{"type": "text", "text": "cde"}]}],
+                "input": [{"role": "user", "content": "fg"}],
+                "prompt": "hij"
+            })),
+            Some(10)
+        );
+        assert_eq!(extract_prompt_text_chars(&json!({"input": "hello"})), Some(5));
+
+        let now = Instant::now();
+        // Anthropic non-streaming
+        let mut p_anth = TurnParser::new(now, 10, InferenceProtocol::AnthropicMessages);
+        p_anth.ingest_non_streaming(
+            &json!({
+                "content": [
+                    {"type": "thinking", "thinking": "hmm"},
+                    {"type": "text", "text": "ans"},
+                    {"type": "tool_use", "id": "t1", "name": "ls", "input": {}},
+                    {"type": "other"}
+                ],
+                "stop_reason": "tool_use",
+                "usage": {
+                    "input_tokens": 10,
+                    "cache_read_input_tokens": 5,
+                    "cache_creation_input_tokens": 2,
+                    "output_tokens": 7
+                }
+            }),
+            50.0,
+        );
+        assert_eq!(p_anth.content, "ans");
+        assert_eq!(p_anth.reasoning, "hmm");
+        assert_eq!(p_anth.tool_calls_count, 1);
+        assert_eq!(p_anth.prompt_tokens, Some(17));
+        assert_eq!(p_anth.cached_prompt_tokens, 5);
+        assert_eq!(p_anth.completion_tokens, Some(7));
+        assert_eq!(p_anth.stop_reason.as_deref(), Some("tool_use"));
+        assert!(p_anth.ingest_anthropic_frame(&json!({
+            "type": "content_block_delta",
+            "delta": {"type": "thinking_delta", "thinking": "more"}
+        })));
+        assert!(p_anth.ingest_anthropic_frame(&json!({
+            "type": "content_block_delta",
+            "delta": {"type": "input_json_delta", "partial_json": "{}"}
+        })));
+        assert!(!p_anth.ingest_anthropic_frame(&json!({"type": "ping"})));
+
+        // OpenAI Responses non-streaming & streaming edge frames
+        let mut p_resp = TurnParser::new(now, 10, InferenceProtocol::OpenAiResponses);
+        p_resp.ingest_non_streaming(
+            &json!({
+                "output": [
+                    {"type": "function_call", "name": "run"},
+                    {"type": "message", "content": [{"type": "output_text", "text": "done"}]},
+                    {"type": "other"}
+                ],
+                "status": "completed",
+                "usage": {"input_tokens": 12, "output_tokens": 4}
+            }),
+            25.0,
+        );
+        assert_eq!(p_resp.tool_calls_count, 1);
+        assert_eq!(p_resp.content, "done");
+        assert_eq!(p_resp.stop_reason.as_deref(), Some("completed"));
+        assert!(p_resp.ingest_openai_responses_frame(&json!({
+            "type": "response.reasoning.delta",
+            "delta": "step"
+        })));
+        assert!(p_resp.ingest_openai_responses_frame(&json!({
+            "type": "response.function_call_arguments.delta",
+            "delta": "{"
+        })));
+        assert!(!p_resp.ingest_openai_responses_frame(&json!({"type": "unknown"})));
+
+        // OpenAI Chat non-streaming & streaming edge frames
+        let mut p_chat = TurnParser::new(now, 10, InferenceProtocol::OpenAiChat);
+        p_chat.ingest_non_streaming(
+            &json!({
+                "choices": [{
+                    "message": {
+                        "content": "hi",
+                        "reasoning_content": "plan",
+                        "tool_calls": [{"id": "1", "function": {"name": "f"}}]
+                    },
+                    "finish_reason": "tool_calls"
+                }]
+            }),
+            30.0,
+        );
+        assert_eq!(p_chat.content, "hi");
+        assert_eq!(p_chat.reasoning, "plan");
+        assert_eq!(p_chat.tool_calls_count, 1);
+        assert_eq!(p_chat.stop_reason.as_deref(), Some("tool_calls"));
+        assert!(p_chat.ingest_openai_chat_frame(&json!({
+            "choices": [{"delta": {"reasoning_content": "r", "tool_calls": [{"function": {"name": "g"}}]}}]
+        })));
+        assert!(p_chat.ingest_openai_chat_frame(&json!({
+            "choices": [{"text": "legacy"}]
+        })));
+        let mut p_legacy = TurnParser::new(now, 10, InferenceProtocol::OpenAiChat);
+        p_legacy.ingest_non_streaming(&json!({"choices": [{"text": "old"}]}), 10.0);
+        assert_eq!(p_legacy.content, "old");
+
+        // Ollama non-streaming branch
+        let mut p_ol = TurnParser::new(now, 10, InferenceProtocol::Ollama);
+        p_ol.ingest_non_streaming(&json!({"message": {"content": "yo"}, "done": true}), 10.0);
+        assert_eq!(p_ol.content, "yo");
     }
 }
 

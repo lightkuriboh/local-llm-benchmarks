@@ -1375,5 +1375,46 @@ with socketserver.TCPServer((host, int(port)), H) as httpd:
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[tokio::test]
+    async fn test_ollama_modelfile_and_start_error_paths() {
+        let mf = build_temporary_modelfile(
+            Path::new("/m/a.gguf"),
+            Some(Path::new("/m/mm.gguf")),
+            &["  PARAMETER temp 0.2 ".into(), "   ".into()],
+        );
+        assert!(mf.contains("FROM /m/a.gguf\nFROM /m/mm.gguf\nPARAMETER temp 0.2\n"));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "llm_bench_ollama_err_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let fake_gguf = tmp.join("a.gguf");
+        std::fs::write(&fake_gguf, b"GGUF").unwrap();
+        let fake_bin = PathBuf::from("/bin/true");
+
+        let r_missing_gguf = OllamaRecipe {
+            binary_path: Some(fake_bin.clone()),
+            import_gguf_path: Some(tmp.join("missing.gguf")),
+            ..Default::default()
+        };
+        assert!(OllamaSession::start(&r_missing_gguf, "m").await.is_err());
+
+        let r_missing_mm = OllamaRecipe {
+            binary_path: Some(fake_bin),
+            import_gguf_path: Some(fake_gguf),
+            import_mmproj_path: Some(tmp.join("missing_mm.gguf")),
+            ..Default::default()
+        };
+        assert!(OllamaSession::start(&r_missing_mm, "m").await.is_err());
+
+        let _ = find_ollama_binary(Some(Path::new("/nonexistent/ollama")));
+        assert_eq!(find_ollama_models_dir(Some(&tmp)), Some(tmp.clone()));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
 

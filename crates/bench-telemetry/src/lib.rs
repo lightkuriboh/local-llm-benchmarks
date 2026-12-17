@@ -491,6 +491,7 @@ mod tests {
         assert!(validate_power_limit_watts(&limits[1], 99).is_err());
         assert!(validate_power_limit_watts(&limits[1], 401).is_err());
         assert_eq!(limits[1].sudo_command(250), "sudo nvidia-smi -i 1 -pl 250");
+        assert!(set_gpu_power_limit(999, 100).is_err());
     }
 
     #[tokio::test]

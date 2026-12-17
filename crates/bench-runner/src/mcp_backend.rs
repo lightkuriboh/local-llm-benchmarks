@@ -678,3 +678,108 @@ impl McpBenchmarkBackend for RunnerMcpBackend {
         }))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bench_core::BenchmarkStore;
+    use bench_telemetry::HardwareMonitor;
+
+    #[tokio::test]
+    async fn test_read_capped_text_and_mcp_validation_branches() {
+        let tmp = std::env::temp_dir().join(format!(
+            "llm_bench_mcp_be_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        assert_eq!(read_capped_text(&tmp.join("missing.txt")).await, None);
+        let small = tmp.join("small.txt");
+        std::fs::write(&small, "hello").unwrap();
+        assert_eq!(read_capped_text(&small).await.as_deref(), Some("hello"));
+
+        let big = tmp.join("big.txt");
+        let chunk = "é🚀"; // 2 + 4 = 6 bytes, exercises char boundary back-off
+        let content = chunk.repeat((MAX_INSPECT_FILE_BYTES / chunk.len()) + 100);
+        std::fs::write(&big, &content).unwrap();
+        let capped = read_capped_text(&big).await.unwrap();
+        assert!(capped.contains("[truncated to "));
+
+        let store = BenchmarkStore::open(tmp.join("bench.db")).unwrap();
+        let suite = bench_core::starter_prompt_suite("saved-s", "Saved");
+        store.save_config("prompt_suite", &suite.id, &suite).unwrap();
+        let monitor = Arc::new(HardwareMonitor::new());
+        let runner = Arc::new(BenchmarkRunner::new(store, monitor, tmp.clone()));
+        let be = RunnerMcpBackend::new(runner, "http://127.0.0.1:9");
+
+        // Missing models / prompts
+        assert!(be.run_benchmark(json!({"models": [], "prompts": ["hi"]})).await.is_err());
+        assert!(be.run_benchmark(json!({"models": ["m"]})).await.is_err());
+        // Bad gpu_preset & gpu_configs
+        assert!(be
+            .run_benchmark(json!({"models": ["m"], "prompts": ["hi"], "gpu_preset": "nope"}))
+            .await
+            .is_err());
+        assert!(be
+            .run_benchmark(json!({"models": ["m"], "prompts": ["hi"], "gpu_configs": ["bad_spec"]}))
+            .await
+            .is_err());
+        // Unknown suite_id
+        assert!(be
+            .run_benchmark(json!({"models": ["m"], "suite_id": "missing-suite"}))
+            .await
+            .is_err());
+        // Exercise llamacpp/vllm/mlx/gpu_preset/suite_id/ctx_size/mmproj/images/run_id target builders
+        for payload in [
+            json!({
+                "engine": "ollama",
+                "models": ["m"],
+                "suite_id": "saved-s",
+                "run_id": "custom-r",
+                "ctx_size": 2048,
+                "mmproj": "/tmp/mm.gguf",
+                "gpu_preset": "default",
+                "harness": "no_such_h"
+            }),
+            json!({
+                "engine": "llamacpp",
+                "models": ["demo:1b", "/tmp/a.gguf"],
+                "prompts": ["hi"],
+                "images": ["/tmp/i.png"],
+                "ctx_size": 1024,
+                "mmproj": "/tmp/mm.gguf",
+                "gpu_preset": "tuning",
+                "harness": "no_such_h"
+            }),
+            json!({"engine": "vllm", "models": ["org/m"], "prompts": ["hi"], "harness": "no_such_h"}),
+            json!({"engine": "mlx", "models": ["mlx/m"], "prompts": ["hi"], "harness": "no_such_h"}),
+        ] {
+            let err = be.run_benchmark(payload).await.unwrap_err();
+            assert!(err.to_string().contains("Unknown harness"), "got: {}", err);
+        }
+
+        // import_dataset & annotate_result validation + out_toml
+        assert!(be.import_dataset(json!({})).await.is_err());
+        let csv_p = tmp.join("in.csv");
+        let toml_out = tmp.join("out.toml");
+        std::fs::write(&csv_p, "id,prompt\np1,hello\n").unwrap();
+        let imp = be
+            .import_dataset(json!({
+                "file": csv_p.to_string_lossy(),
+                "name": "Named",
+                "save": false,
+                "out_toml": toml_out.to_string_lossy()
+            }))
+            .await
+            .unwrap();
+        assert_eq!(imp["saved_to_sqlite"], false);
+        assert!(toml_out.is_file());
+        assert!(be.annotate_result(json!({})).await.is_err());
+        assert!(be.annotate_result(json!({"run_id": "r1"})).await.is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
