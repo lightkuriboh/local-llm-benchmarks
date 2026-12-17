@@ -4,7 +4,8 @@ mod ui;
 use anyhow::{anyhow, Result};
 use bench_app::dashboard::{launch_dashboard, DashboardConfig};
 use bench_core::{
-    aggregate_trials, default_data_dir, default_gpu_configs_for_hardware,
+    aggregate_trials, canonical_annotation_key, default_data_dir,
+    default_gpu_configs_for_hardware, export_suite_toml, import_dataset_file,
     resolve_dashboard_data_dir, sync_all_runs_in_data_dir, sync_run_dir_to_store,
     tuning_gpu_configs_for_hardware, BenchmarkPlan, BenchmarkStore, EngineRecipe, GpuRunConfig,
     HarnessConfig, LlamaCppRecipe, ModelTarget, PromptItem, PromptSuite, SamplingParams,
@@ -220,6 +221,53 @@ enum Commands {
         #[arg(long)]
         json: Option<PathBuf>,
     },
+    /// Rate (0-5 stars) and annotate a run or result folder in SQLite
+    Annotate {
+        /// Benchmark run ID
+        run_id: String,
+        /// Target key ("run", relative "models/...", or full path inside the run folder)
+        target_key: String,
+        /// Star rating (0..=5; 0 clears stars, and empty note+tags removes the annotation row)
+        #[arg(long, value_parser = clap::value_parser!(u8).range(0..=5))]
+        stars: Option<u8>,
+        /// Inspection note text (preserves existing note when omitted)
+        #[arg(long)]
+        note: Option<String>,
+        /// Comma-separated tags (preserves existing tags when omitted)
+        #[arg(long)]
+        tags: Option<String>,
+        /// Target kind (trial, run, coding)
+        #[arg(long)]
+        kind: Option<String>,
+    },
+    /// List or export inspection ratings & notes for a benchmark run
+    Annotations {
+        /// Benchmark run ID
+        run_id: String,
+        /// Filter to annotations with at least N stars (1..=5)
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=5))]
+        min_stars: Option<u8>,
+        /// Export filtered annotations to CSV
+        #[arg(long)]
+        export_csv: Option<PathBuf>,
+        /// Export filtered annotations to JSON
+        #[arg(long)]
+        export_json: Option<PathBuf>,
+    },
+    /// Import a dataset (.toml, .jsonl, .json, .csv, .tsv) into a PromptSuite
+    ImportDataset {
+        /// Input dataset file path
+        file: PathBuf,
+        /// Optional override for the imported suite name (and slugified ID)
+        #[arg(long)]
+        name: Option<String>,
+        /// Save the imported suite into SQLite (visible in Tasks Studio & Run Setup)
+        #[arg(long, default_value_t = false)]
+        save: bool,
+        /// Atomically write the imported suite to a TOML file
+        #[arg(long)]
+        out_toml: Option<PathBuf>,
+    },
     /// Run built-in MCP (Model Context Protocol) JSON-RPC 2.0 server over stdio
     McpServe,
 }
@@ -256,7 +304,10 @@ fn main() -> Result<()> {
         | Commands::ModelPaths { .. }
         | Commands::ShowConfig { .. }
         | Commands::Runs { .. }
-        | Commands::Show { .. } => resolve_dashboard_data_dir(cli.data_dir.as_deref()),
+        | Commands::Show { .. }
+        | Commands::Annotate { .. }
+        | Commands::Annotations { .. }
+        | Commands::ImportDataset { .. } => resolve_dashboard_data_dir(cli.data_dir.as_deref()),
         _ => cli.data_dir.unwrap_or_else(default_data_dir),
     };
     std::fs::create_dir_all(&data_dir)?;
@@ -1109,6 +1160,130 @@ async fn run_cli_command(
             if let Some(p) = json {
                 store.export_run_json(&run_id, &p)?;
                 println!("Exported JSON to {}", p.display());
+            }
+        }
+        Commands::Annotate {
+            run_id,
+            target_key,
+            stars,
+            note,
+            tags,
+            kind,
+        } => {
+            let run_dir = data_dir.join("runs").join(&run_id);
+            let key = canonical_annotation_key(&run_id, &run_dir, &target_key);
+            let existing = store
+                .list_result_annotations_map(&run_id)?
+                .remove(&key);
+            let final_stars = stars
+                .or_else(|| existing.as_ref().map(|a| a.stars))
+                .unwrap_or(0);
+            let final_note = note
+                .or_else(|| existing.as_ref().map(|a| a.note.clone()))
+                .unwrap_or_default();
+            let final_tags = tags
+                .or_else(|| existing.as_ref().map(|a| a.tags.clone()))
+                .unwrap_or_default();
+            let final_kind = kind
+                .or_else(|| existing.as_ref().map(|a| a.target_kind.clone()))
+                .unwrap_or_else(|| if key == "run" { "run".into() } else { "trial".into() });
+            match store.upsert_result_annotation(
+                &run_id,
+                &key,
+                &final_kind,
+                final_stars,
+                &final_note,
+                &final_tags,
+            )? {
+                Some(ann) => {
+                    let bar = format!(
+                        "[{}{}] {}/5",
+                        "*".repeat(ann.stars as usize),
+                        "-".repeat(5 - ann.stars as usize),
+                        ann.stars
+                    );
+                    println!(
+                        "Saved annotation: run={} key={} kind={} stars={} tags={:?} note={:?}",
+                        ann.run_id, ann.target_key, ann.target_kind, bar, ann.tags, ann.note
+                    );
+                }
+                None => {
+                    println!("Cleared empty annotation: run={} key={}", run_id, key);
+                }
+            }
+        }
+        Commands::Annotations {
+            run_id,
+            min_stars,
+            export_csv,
+            export_json,
+        } => {
+            if let Some(p) = &export_csv {
+                let n = store.export_annotations_csv(&run_id, p, min_stars)?;
+                println!("Exported {} annotation(s) to {}", n, p.display());
+            }
+            if let Some(p) = &export_json {
+                let n = store.export_annotations_json(&run_id, p, min_stars)?;
+                println!("Exported {} annotation(s) to {}", n, p.display());
+            }
+            let rows = store.list_result_annotations(&run_id, min_stars)?;
+            if rows.is_empty() {
+                println!("No annotations found for run '{}'.", run_id);
+            } else {
+                println!(
+                    "Annotations for '{}' ({} row{}):",
+                    run_id,
+                    rows.len(),
+                    if rows.len() == 1 { "" } else { "s" }
+                );
+                for r in rows {
+                    let bar = format!(
+                        "[{}{}] {}/5",
+                        "*".repeat(r.stars as usize),
+                        "-".repeat(5 - r.stars as usize),
+                        r.stars
+                    );
+                    let tags_part = if r.tags.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" [{}]", r.tags)
+                    };
+                    println!(
+                        "  {} ({:<6}) {}{} — {}",
+                        bar, r.target_kind, r.target_key, tags_part, r.note
+                    );
+                }
+            }
+        }
+        Commands::ImportDataset {
+            file,
+            name,
+            save,
+            out_toml,
+        } => {
+            let suite = import_dataset_file(&file, name.as_deref())?;
+            let agentic_n = suite.prompts.iter().filter(|p| p.is_agentic).count();
+            println!(
+                "Imported dataset '{}' (id='{}'): {} prompt(s) ({} agentic)",
+                suite.name,
+                suite.id,
+                suite.prompts.len(),
+                agentic_n
+            );
+            if save {
+                store.save_config("prompt_suite", &suite.id, &suite)?;
+                println!(
+                    "Saved suite '{}' to SQLite at {}",
+                    suite.id,
+                    store.db_path().display()
+                );
+            }
+            if let Some(ref out) = out_toml {
+                export_suite_toml(&suite, out)?;
+                println!("Wrote TOML suite to {}", out.display());
+            }
+            if !save && out_toml.is_none() {
+                println!("(Preview only — pass --save to store in SQLite and/or --out-toml <path>.)");
             }
         }
         Commands::McpServe => {

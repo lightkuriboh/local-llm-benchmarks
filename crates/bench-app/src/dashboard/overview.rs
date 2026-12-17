@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 
 pub fn show(app: &mut DashboardApp, ui: &mut egui::Ui) {
     let snap = &app.snapshot;
+    let mut save_run_ann: Option<(u8, String, String)> = None;
     let total_recorded = snap.jobs.len();
     let total_planned = snap
         .meta
@@ -526,6 +527,47 @@ pub fn show(app: &mut DashboardApp, ui: &mut egui::Ui) {
                                     meta_row(ui, "Created", &theme::fmt_iso_short(&meta.created_at));
                                     meta_row(ui, "Updated", &theme::fmt_iso_short(&meta.updated_at));
                                 });
+                            if !snap.run_id.is_empty() {
+                                ui.separator();
+                                let existing = snap.annotations.get("run");
+                                let cur_stars = existing.map(|a| a.stars).unwrap_or(0);
+                                let cur_tags = existing.map(|a| a.tags.clone()).unwrap_or_default();
+                                let stored_note = existing.map(|a| a.note.clone()).unwrap_or_default();
+                                let buf_id = format!("{}|run", snap.run_id);
+                                let (note_draft, dirty) = app
+                                    .inspector
+                                    .inline_note_buffers
+                                    .entry(buf_id)
+                                    .or_insert_with(|| (stored_note.clone(), false));
+                                if !*dirty && *note_draft != stored_note {
+                                    *note_draft = stored_note;
+                                }
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new("Run Rating:").small().strong().color(TEXT_MUTED));
+                                    if let Some(new_s) = theme::star_rating_widget(ui, cur_stars, true, true) {
+                                        save_run_ann = Some((new_s, note_draft.clone(), cur_tags.clone()));
+                                    }
+                                    ui.label(
+                                        RichText::new(format!("({} item(s) annotated)", snap.annotations.len()))
+                                            .small()
+                                            .color(TEXT_MUTED),
+                                    );
+                                });
+                                ui.horizontal(|ui| {
+                                    let resp = ui.add(
+                                        egui::TextEdit::singleline(note_draft)
+                                            .hint_text("Run-level inspection note...")
+                                            .desired_width((ui.available_width() - 80.0).max(120.0)),
+                                    );
+                                    if resp.changed() {
+                                        *dirty = true;
+                                    }
+                                    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                    if enter || ui.add_enabled(*dirty, egui::Button::new("Save Note").small()).clicked() {
+                                        save_run_ann = Some((cur_stars, note_draft.clone(), cur_tags));
+                                    }
+                                });
+                            }
                         });
                         ui.add_space(8.0);
                     }
@@ -617,6 +659,10 @@ pub fn show(app: &mut DashboardApp, ui: &mut egui::Ui) {
                 }
             }
         });
+
+    if let Some((stars, note, tags)) = save_run_ann {
+        app.save_result_annotation("run", "run", stars, &note, &tags);
+    }
 }
 
 fn meta_row(ui: &mut egui::Ui, label: &str, value: &str) {

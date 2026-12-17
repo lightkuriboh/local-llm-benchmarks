@@ -1,7 +1,7 @@
 use crate::dashboard::theme::{
     self, ACCENT_AMBER, ACCENT_CYAN, ACCENT_GREEN, ACCENT_RED, TEXT_MUTED,
 };
-use crate::dashboard::DashboardApp;
+use crate::dashboard::{inspector, DashboardApp};
 use bench_core::{open_in_file_manager, read_text_file_capped, IfEvalSummaryRecord};
 use eframe::egui::{self, RichText};
 use egui_extras::{Column, TableBuilder};
@@ -471,8 +471,7 @@ pub fn show(app: &mut DashboardApp, ui: &mut egui::Ui) {
                 }
 
                 // Lazy-load verbatim prompt.md & response.md
-                let cache_key = (sel_slug.clone(), sel_eng.clone(), item.prompt_id.clone());
-                if app.if_text_cache_key.as_ref() != Some(&cache_key) {
+                let prompt_dir = {
                     let base_dir = sel_summary
                         .as_ref()
                         .and_then(|s| {
@@ -500,7 +499,21 @@ pub fn show(app: &mut DashboardApp, ui: &mut egui::Ui) {
                                 .join("rtx3090")
                                 .join("direct")
                         });
-                    let prompt_dir = base_dir.join(item.prompt_id.replace('_', "-"));
+                    base_dir.join(item.prompt_id.replace('_', "-"))
+                };
+                let prompt_dir_str = prompt_dir.to_string_lossy().into_owned();
+                inspector::show_inline_annotation_strip(
+                    app,
+                    ui,
+                    &format!("if_ann_{}_{}_{}", sel_slug, sel_eng, item.prompt_id),
+                    &prompt_dir_str,
+                    "trial",
+                    "Rating:",
+                );
+                ui.add_space(4.0);
+
+                let cache_key = (sel_slug.clone(), sel_eng.clone(), item.prompt_id.clone());
+                if app.if_text_cache_key.as_ref() != Some(&cache_key) {
                     app.if_cached_prompt = read_text_file_capped(&prompt_dir.join("prompt.md"), 64 * 1024)
                         .unwrap_or_else(|_| "(prompt.md not found on disk)".into());
                     app.if_cached_response = read_text_file_capped(&prompt_dir.join("response.md"), 128 * 1024)

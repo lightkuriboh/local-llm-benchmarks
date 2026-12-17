@@ -472,3 +472,170 @@ pub fn pick_path_native(title: &str, directory: bool) -> Option<std::path::PathB
         None
     }
 }
+
+/// Optional native Linux save-file dialog using `zenity` or `kdialog`.
+pub fn pick_save_path_native(title: &str, default_name: &str) -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut z = std::process::Command::new("zenity");
+        z.args([
+            "--file-selection",
+            "--save",
+            "--confirm-overwrite",
+            "--title",
+            title,
+            "--filename",
+            default_name,
+        ]);
+        if let Ok(out) = z.output() {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !s.is_empty() {
+                    return Some(std::path::PathBuf::from(s));
+                }
+            }
+            return None;
+        }
+        let mut k = std::process::Command::new("kdialog");
+        k.args(["--getsavefilename", default_name, "--title", title]);
+        if let Ok(out) = k.output() {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !s.is_empty() {
+                    return Some(std::path::PathBuf::from(s));
+                }
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (title, default_name);
+        None
+    }
+}
+
+/// Paint a crisp concave 5-point vector star using 10 fan triangles + closed outline
+/// (avoids missing Unicode star glyphs across Linux fonts).
+fn paint_star(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    outer_r: f32,
+    filled: bool,
+    fill_color: Color32,
+    stroke_color: Color32,
+) {
+    let inner_r = outer_r * 0.42_f32;
+    let mut pts = Vec::with_capacity(10);
+    for i in 0..10 {
+        let angle = -std::f32::consts::FRAC_PI_2 + (i as f32) * (std::f32::consts::PI / 5.0_f32);
+        let r = if i % 2 == 0 { outer_r } else { inner_r };
+        pts.push(egui::pos2(center.x + r * angle.cos(), center.y + r * angle.sin()));
+    }
+    if filled {
+        for i in 0..10 {
+            let next = (i + 1) % 10;
+            painter.add(egui::Shape::convex_polygon(
+                vec![center, pts[i], pts[next]],
+                fill_color,
+                Stroke::NONE,
+            ));
+        }
+    }
+    painter.add(egui::Shape::closed_line(pts, Stroke::new(1.1_f32, stroke_color)));
+}
+
+/// Interactive Lightroom-style 0..=5 vector star rating widget.
+/// Clicking the currently selected star (or clicking the optional `0` button) resets the rating to 0.
+/// Returns `Some(new_rating)` when changed.
+pub fn star_rating_widget(
+    ui: &mut egui::Ui,
+    current: u8,
+    compact: bool,
+    show_clear: bool,
+) -> Option<u8> {
+    let current = current.min(5);
+    let mut changed = None;
+    let star_size = if compact { 14.0_f32 } else { 20.0_f32 };
+    let gap = if compact { 2.0_f32 } else { 4.0_f32 };
+    let outer_r = star_size * 0.44_f32;
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        let mut hovered_idx: Option<u8> = None;
+        let mut rects_resps = Vec::with_capacity(5);
+        for i in 1..=5u8 {
+            let (rect, resp) =
+                ui.allocate_exact_size(egui::vec2(star_size, star_size), egui::Sense::click());
+            if resp.hovered() {
+                hovered_idx = Some(i);
+            }
+            if resp.clicked() {
+                changed = Some(if current == i { 0 } else { i });
+            }
+            rects_resps.push((i, rect, resp));
+        }
+        let display_val = hovered_idx.unwrap_or(current);
+        let painter = ui.painter();
+        for (i, rect, resp) in rects_resps {
+            let is_filled = i <= display_val;
+            let fill = if hovered_idx.is_some() && is_filled {
+                Color32::from_rgb(253, 224, 71)
+            } else {
+                ACCENT_AMBER
+            };
+            let stroke = if is_filled {
+                Color32::from_rgb(217, 119, 6)
+            } else {
+                Color32::from_rgb(82, 94, 116)
+            };
+            paint_star(painter, rect.center(), outer_r, is_filled, fill, stroke);
+            let tip = if current == i {
+                format!("{} / 5 stars (click again to clear)", i)
+            } else {
+                format!("Rate {} / 5 stars", i)
+            };
+            resp.on_hover_text(tip);
+        }
+        if show_clear && current > 0 {
+            ui.add_space(2.0_f32);
+            if ui
+                .add(egui::Button::new(RichText::new("0").small().color(TEXT_MUTED)).small())
+                .on_hover_text("Clear star rating")
+                .clicked()
+            {
+                changed = Some(0);
+            }
+        }
+    });
+    changed
+}
+
+/// Compact read-only 5-star vector strip for tables and list rows.
+pub fn star_rating_readonly(ui: &mut egui::Ui, stars: u8) {
+    let stars = stars.min(5);
+    let star_size = 11.0_f32;
+    let gap = 1.5_f32;
+    let total_w = star_size * 5.0_f32 + gap * 4.0_f32;
+    let (rect, _resp) = ui.allocate_exact_size(egui::vec2(total_w, star_size + 2.0_f32), egui::Sense::hover());
+    let painter = ui.painter();
+    let outer_r = star_size * 0.44_f32;
+    for i in 0..5u8 {
+        let cx = rect.left() + (i as f32) * (star_size + gap) + star_size * 0.5_f32;
+        let cy = rect.center().y;
+        let filled = (i + 1) <= stars;
+        let stroke = if filled {
+            Color32::from_rgb(217, 119, 6)
+        } else {
+            Color32::from_rgb(66, 76, 94)
+        };
+        paint_star(painter, egui::pos2(cx, cy), outer_r, filled, ACCENT_AMBER, stroke);
+    }
+}
+
+/// Format a `0..=5` rating as ASCII (for CLI output or plain-text tooltips).
+#[allow(dead_code)]
+pub fn format_stars_ascii(stars: u8) -> String {
+    let s = stars.min(5) as usize;
+    format!("[{}{}] {}/5", "*".repeat(s), "-".repeat(5 - s), s)
+}

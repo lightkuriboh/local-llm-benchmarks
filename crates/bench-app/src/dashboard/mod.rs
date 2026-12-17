@@ -3,17 +3,20 @@ pub mod coding;
 pub mod compare;
 pub mod hardware;
 pub mod if_eval;
+pub mod inspector;
 pub mod models;
 pub mod overview;
 pub mod setup;
+pub mod tasks;
 pub mod theme;
 
 use analytics::{AnalyticsMetric, AnalyticsSortCol, ScatterYAxis};
 use anyhow::Result;
 use bench_core::{
-    file_fingerprint, open_in_file_manager, sync_all_runs_in_data_dir, sync_run_dir_to_store,
-    BenchmarkStore, DashboardRunData, DiscoveredModel, HardwareEnvironment,
-    HarnessConfig, IfEvalItemRecord, ModelTarget, RunListEntry, TelemetrySample,
+    export_suite_toml, file_fingerprint, open_in_file_manager, slugify_id,
+    sync_all_runs_in_data_dir, sync_run_dir_to_store, BenchmarkStore, DashboardRunData,
+    DiscoveredModel, HardwareEnvironment, HarnessConfig, IfEvalItemRecord, ModelTarget,
+    PromptSuite, RunListEntry, TelemetrySample,
 };
 use bench_engines::ollama::discover_ollama_models;
 use bench_harness::{detect_harness_availability, discover_zed_external_agents};
@@ -24,13 +27,15 @@ use compare::CompareMode;
 use crate::presets::discover_preset_suites;
 use eframe::egui::{self, RichText};
 use if_eval::{IfLangFilter, IfSortCol, IfVerdictFilter};
+use inspector::InspectorState;
 use models::{ModelDetailTab, ModelSourceFilter, RawConfigKind};
 use setup::{DraftEngineChoice, FilePickTarget, SetupState};
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tasks::TasksState;
 use tokio::sync::mpsc;
 
 #[derive(Debug, Clone)]
@@ -48,8 +53,10 @@ pub enum DashboardTab {
     #[default]
     Overview,
     Setup,
+    Tasks,
     Models,
     Analytics,
+    Inspector,
     InstructionFollowing,
     CodingAgents,
     Compare,
@@ -57,11 +64,13 @@ pub enum DashboardTab {
 }
 
 impl DashboardTab {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 10] = [
         Self::Overview,
         Self::Setup,
+        Self::Tasks,
         Self::Models,
         Self::Analytics,
+        Self::Inspector,
         Self::InstructionFollowing,
         Self::CodingAgents,
         Self::Compare,
@@ -72,8 +81,10 @@ impl DashboardTab {
         match self {
             Self::Overview => "Overview",
             Self::Setup => "Run Setup",
+            Self::Tasks => "Tasks Studio",
             Self::Models => "Models",
             Self::Analytics => "Analytics",
+            Self::Inspector => "Inspector",
             Self::InstructionFollowing => "IF Eval (EN/VI)",
             Self::CodingAgents => "Coding Agents",
             Self::Compare => "A/B Compare",
@@ -172,6 +183,7 @@ pub struct DashboardApp {
     pub cod_filter_harness: String,
     pub cod_filter_engine: String,
     pub cod_filter_verify: CodingVerifyFilter,
+    pub cod_filter_min_stars: u8,
     pub cod_search: String,
     pub cod_selected_key: Option<(String, String)>,
     pub cod_selected_file: Option<String>,
@@ -208,6 +220,12 @@ pub struct DashboardApp {
 
     // Unified Run Setup & live execution state
     pub setup: SetupState,
+
+    // Tasks Studio CRUD & dataset annotation state
+    pub tasks: TasksState,
+
+    // Lightroom-style Results Inspector & 0-5 star rating state
+    pub inspector: InspectorState,
 }
 
 impl DashboardApp {
@@ -403,6 +421,7 @@ impl DashboardApp {
             cod_filter_harness: "all".into(),
             cod_filter_engine: "all".into(),
             cod_filter_verify: CodingVerifyFilter::All,
+            cod_filter_min_stars: 0,
             cod_search: String::new(),
             cod_selected_key: None,
             cod_selected_file: None,
@@ -431,6 +450,8 @@ impl DashboardApp {
             power_busy: false,
             power_status: String::new(),
             setup,
+            tasks: TasksState::default(),
+            inspector: InspectorState::default(),
         }
     }
 
@@ -520,6 +541,7 @@ impl DashboardApp {
         self.cod_preview_cache_key = None;
         self.hw_selected_trial_id = None;
         self.hw_replay_samples.clear();
+        self.inspector.reset_for_run();
 
         let (Some(rt), Some(store)) = (self.rt.clone(), self.store.clone()) else {
             return;
@@ -619,6 +641,24 @@ impl DashboardApp {
         });
     }
 
+    pub fn trigger_save_file_pick(
+        &mut self,
+        target: FilePickTarget,
+        title: &'static str,
+        default_name: String,
+    ) {
+        let Some(rt) = self.rt.clone() else { return };
+        let tx = self.bg_tx.clone();
+        rt.spawn(async move {
+            if let Ok(Some(path)) =
+                tokio::task::spawn_blocking(move || theme::pick_save_path_native(title, &default_name))
+                    .await
+            {
+                let _ = tx.send(BgMessage::FilePicked { target, path });
+            }
+        });
+    }
+
     pub fn save_custom_target(&mut self, target: ModelTarget) {
         if let Some(store) = &self.store {
             if let Err(e) = store.save_config("model_target", &target.id, &target) {
@@ -683,16 +723,123 @@ impl DashboardApp {
             Some(self.setup.vision_image_dir.as_str()),
             &saved,
         );
-        if !self
-            .setup
-            .preset_suites
-            .iter()
-            .any(|p| p.id == self.setup.selected_preset_id)
-        {
+        let valid_ids: std::collections::HashSet<&str> =
+            self.setup.preset_suites.iter().map(|p| p.id.as_str()).collect();
+        self.setup
+            .selected_preset_ids
+            .retain(|id| valid_ids.contains(id.as_str()));
+        if self.setup.selected_preset_ids.is_empty() {
             if let Some(first) = self.setup.preset_suites.first() {
-                self.setup.selected_preset_id = first.id.clone();
+                self.setup.selected_preset_ids.insert(first.id.clone());
             }
         }
+    }
+
+    /// Save a `PromptSuite` to SQLite (`saved_configs` kind = `"prompt_suite"`), optionally
+    /// writing it back atomically to `write_back_toml`, and reload preset suites.
+    pub fn save_prompt_suite(
+        &mut self,
+        mut suite: PromptSuite,
+        write_back_toml: Option<&Path>,
+    ) -> Option<String> {
+        suite.id = slugify_id(&suite.id, "custom-suite");
+        if suite.name.trim().is_empty() {
+            suite.name = suite.id.clone();
+        }
+        for p in &mut suite.prompts {
+            p.rating = p.rating.min(5);
+        }
+        if let Some(store) = &self.store {
+            if let Err(e) = store.save_config("prompt_suite", &suite.id, &suite) {
+                self.tasks.set_err(format!("Failed saving suite to SQLite: {}", e));
+                return None;
+            }
+        }
+        if let Some(path) = write_back_toml {
+            if let Err(e) = export_suite_toml(&suite, path) {
+                self.tasks.set_err(format!(
+                    "Saved to SQLite, but write-back to {} failed: {}",
+                    path.display(),
+                    e
+                ));
+            }
+        }
+        let saved_id = suite.id.clone();
+        self.reload_preset_suites();
+        Some(saved_id)
+    }
+
+    /// Delete a SQLite-saved `PromptSuite` by its raw suite ID (without `saved:` prefix).
+    pub fn delete_prompt_suite(&mut self, suite_id: &str) {
+        if let Some(store) = &self.store {
+            let _ = store.delete_config("prompt_suite", suite_id);
+        }
+        self.setup
+            .selected_preset_ids
+            .remove(&format!("saved:{}", suite_id));
+        self.reload_preset_suites();
+    }
+
+    /// Persist a `0..=5` star rating, note, and tags for `target_key` in the currently loaded run
+    /// and immediately mirror it into `self.snapshot.annotations` and `self.inspector`.
+    pub fn save_result_annotation(
+        &mut self,
+        target_key: &str,
+        target_kind: &str,
+        stars: u8,
+        note: &str,
+        tags: &str,
+    ) {
+        let run_id = self.snapshot.run_id.clone();
+        if run_id.is_empty() {
+            return;
+        }
+        let clamped = stars.min(5);
+        let note_clean = note.trim();
+        let tags_clean = tags.trim();
+        if let Some(store) = &self.store {
+            match store.upsert_result_annotation(
+                &run_id,
+                target_key,
+                target_kind,
+                clamped,
+                note_clean,
+                tags_clean,
+            ) {
+                Ok(Some(ann)) => {
+                    self.snapshot.annotations.insert(target_key.to_string(), ann);
+                }
+                Ok(None) => {
+                    self.snapshot.annotations.remove(target_key);
+                }
+                Err(e) => {
+                    self.status_banner = format!("Failed saving annotation: {}", e);
+                    return;
+                }
+            }
+        } else if clamped == 0 && note_clean.is_empty() && tags_clean.is_empty() {
+            self.snapshot.annotations.remove(target_key);
+        } else {
+            self.snapshot.annotations.insert(
+                target_key.to_string(),
+                bench_core::ResultAnnotation {
+                    run_id: run_id.clone(),
+                    target_key: target_key.to_string(),
+                    target_kind: target_kind.to_string(),
+                    stars: clamped,
+                    note: note_clean.to_string(),
+                    tags: tags_clean.to_string(),
+                    updated_at: chrono::Utc::now().to_rfc3339(),
+                },
+            );
+        }
+        self.inspector
+            .on_annotation_updated(&run_id, target_key, clamped, note_clean, tags_clean);
+        self.inspector.feedback = if clamped == 0 && note_clean.is_empty() && tags_clean.is_empty() {
+            "Cleared annotation.".into()
+        } else {
+            format!("Saved ({}/5).", clamped)
+        };
     }
 
     pub fn clone_catalog_into_setup(&mut self, slug: &str) {
@@ -993,6 +1140,27 @@ impl DashboardApp {
                             self.reload_preset_suites();
                         }
                         FilePickTarget::CustomSuiteToml => self.setup.custom_toml_path = s,
+                        FilePickTarget::TaskImportDataset => self.tasks.import_path = s,
+                        FilePickTarget::TaskSeedDir => self.tasks.set_seed_dir_path(s),
+                        FilePickTarget::TaskImage => self.tasks.append_image_path(s),
+                        FilePickTarget::TaskExportToml => self.tasks.export_current_toml(&path),
+                        FilePickTarget::TaskExportJsonl => self.tasks.export_current_jsonl(&path),
+                        FilePickTarget::InspectorExportCsv => {
+                            if let Some(store) = &self.store {
+                                match store.export_annotations_csv(&self.snapshot.run_id, &path, None) {
+                                    Ok(n) => self.inspector.feedback = format!("Exported {} annotation(s) to CSV.", n),
+                                    Err(e) => self.status_banner = format!("Export CSV failed: {}", e),
+                                }
+                            }
+                        }
+                        FilePickTarget::InspectorExportJson => {
+                            if let Some(store) = &self.store {
+                                match store.export_annotations_json(&self.snapshot.run_id, &path, None) {
+                                    Ok(n) => self.inspector.feedback = format!("Exported {} annotation(s) to JSON.", n),
+                                    Err(e) => self.status_banner = format!("Export JSON failed: {}", e),
+                                }
+                            }
+                        }
                     }
                 }
                 BgMessage::Runner(ev) => self.handle_runner_event(ev),
@@ -1257,8 +1425,10 @@ impl DashboardApp {
             .show(ctx, |ui| match self.active_tab {
                 DashboardTab::Overview => overview::show(self, ui),
                 DashboardTab::Setup => setup::show(self, ui),
+                DashboardTab::Tasks => tasks::show(self, ui),
                 DashboardTab::Models => models::show(self, ui),
                 DashboardTab::Analytics => analytics::show(self, ui),
+                DashboardTab::Inspector => inspector::show(self, ui),
                 DashboardTab::InstructionFollowing => if_eval::show(self, ui),
                 DashboardTab::CodingAgents => coding::show(self, ui),
                 DashboardTab::Compare => compare::show(self, ui),
@@ -1647,7 +1817,8 @@ mod tests {
             ..Default::default()
         };
 
-        // 1. Empty snapshot across all 6 tabs
+        // 1. Empty snapshot across all 10 tabs
+        assert_eq!(DashboardTab::ALL.len(), 10);
         let mut empty_app = DashboardApp::from_snapshot_for_test(
             Vec::new(),
             DashboardRunData::default(),
@@ -1697,6 +1868,17 @@ mod tests {
         app.cod_selected_key = Some(("qwen-default|llamacpp|circuit".into(), "opencode".into()));
         app.hw_selected_trial_id = Some("t-1".into());
         app.hw_replay_samples = vec![sample_telemetry()];
+        app.setup.preset_suites.push(crate::presets::SuitePreset {
+            id: "saved:demo".into(),
+            label: "Saved: Demo (1 prompts)".into(),
+            category: "saved".into(),
+            source_label: "SQLite saved".into(),
+            source_path: None,
+            suite: bench_core::starter_agentic_suite("demo", "Demo Agentic"),
+            is_vision_template: false,
+            missing_env_hint: None,
+        });
+        app.save_result_annotation("trial/t-1", "trial", 5, "Great Vietnamese!", "keeper");
 
         for tab in DashboardTab::ALL {
             app.active_tab = tab;

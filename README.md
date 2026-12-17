@@ -24,6 +24,13 @@ cargo run --release -- model-paths --data-dir ./benchmark-outputs
 # Inspect full run config (paths, sampling, recipe, GPU isolation, reproduce command) for a model
 cargo run --release -- show-config gemma4-12b-qat-custom
 
+# Import a CSV/JSONL/JSON/TOML dataset into SQLite (also editable in Tasks Studio) or TOML
+cargo run --release -- import-dataset ./my_dataset.jsonl --save --out-toml ./suites/my_dataset.toml
+
+# Rate (0-5 stars) and annotate a run or result folder, then list/export annotations
+cargo run --release -- annotate <run_id> run --stars 5 --note "Solid baseline" --tags "keeper"
+cargo run --release -- annotations <run_id> --min-stars 4 --export-csv annotations.csv
+
 # Launch the legacy in-GUI runner workbench
 cargo run --release -- gui
 
@@ -125,6 +132,7 @@ See the living tracker in **[docs/IMPLEMENTATION_PLAN.md](./docs/IMPLEMENTATION_
 - **[Implementation Plan & Cross-Platform Roadmap](./docs/IMPLEMENTATION_PLAN.md)** — P0 Linux → P1 macOS → P3 Windows tracker
 - **[Dashboard & SQLite Backend Design](./docs/DESIGN_DASHBOARD.md)** — Native Rust monitoring dashboard (`llm-bench-dashboard`), additive SQLite schema, and atomic run ingestion
 - **[Desktop Entry, Icon & GUI Runner Design](./docs/DESIGN_RUNNER_AND_DESKTOP.md)** — XDG `.desktop` installer, GPU power-limit controls, preset task suites, expandable harnesses, and live in-GUI execution
+- **[Task/Dataset CRUD & Result Annotations Design](./docs/DESIGN_TASKS_AND_ANNOTATIONS.md)** — `Tasks Studio` suite/prompt CRUD, CSV/JSONL/JSON/TOML import & write-back, multi-select `Run Setup`, Lightroom-style `Inspector` with 0–5 star ratings (`0`–`5` shortcuts), and `annotate` / `annotations` / `import-dataset` CLI
 - **[System Architecture & ADRs](./docs/DESIGN_ARCHITECTURE.md)** — Why pure Rust `egui`, why sequential VRAM flush, why Local Reverse Proxy, why dual MCP
 - **[Metrics, Timing & Telemetry Design](./docs/DESIGN_METRICS.md)** — Prefill vs. TTFT, KV cache pitfalls, exact token accounting, ITL percentiles, Joules & `tokens/J`, weighted aggregation
 - **[Harnesses, Workspace Isolation & MCP](./docs/DESIGN_HARNESSES_AND_MCP.md)** — OpenCode, Zed/ACP, Aider, Kilo, Cline, Goose, system prompt isolation, MCP Server + Client

@@ -2,13 +2,14 @@ use crate::dashboard::theme::{
     self, ACCENT_AMBER, ACCENT_BLUE, ACCENT_CYAN, ACCENT_GREEN, ACCENT_PURPLE, ACCENT_RED,
     ACCENT_SLATE, TEXT_MUTED,
 };
-use crate::dashboard::DashboardApp;
+use crate::dashboard::{DashboardApp, DashboardTab};
 use crate::presets::{load_suite_file, SuitePreset};
 use anyhow::{anyhow, Result};
 use bench_core::{
-    default_gpu_configs_for_hardware, BenchmarkPlan, DiscoveredModel, EngineRecipe, GpuRunConfig,
-    GpuSnapshot, HarnessConfig, HarnessKind, LlamaCppRecipe, ModelPathRoots, ModelTarget,
-    PromptItem, PromptSuite, SamplingParams, WorkspaceLayout, DEFAULT_SYSTEM_PROMPT,
+    default_gpu_configs_for_hardware, merge_prompt_suites, BenchmarkPlan, DiscoveredModel,
+    EngineRecipe, GpuRunConfig, GpuSnapshot, HarnessConfig, HarnessKind, LlamaCppRecipe,
+    ModelPathRoots, ModelTarget, PromptItem, PromptSuite, SamplingParams, WorkspaceLayout,
+    DEFAULT_SYSTEM_PROMPT,
 };
 use bench_harness::{default_harness_presets, detect_harness_availability, HarnessAvailability};
 use eframe::egui::{self, RichText};
@@ -39,6 +40,13 @@ pub enum FilePickTarget {
     DraftSpec,
     VisionDir,
     CustomSuiteToml,
+    TaskImportDataset,
+    TaskSeedDir,
+    TaskImage,
+    TaskExportToml,
+    TaskExportJsonl,
+    InspectorExportCsv,
+    InspectorExportJson,
 }
 
 pub struct SetupState {
@@ -117,7 +125,7 @@ pub struct SetupState {
     // Tasks / Prompt Suites
     pub task_mode: TaskSourceMode,
     pub preset_suites: Vec<SuitePreset>,
-    pub selected_preset_id: String,
+    pub selected_preset_ids: BTreeSet<String>,
     pub vision_image_dir: String,
     pub limit_prompts: bool,
     pub limit_prompts_count: usize,
@@ -203,10 +211,10 @@ impl SetupState {
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
 
-        let selected_preset_id = preset_suites
-            .first()
-            .map(|p| p.id.clone())
-            .unwrap_or_default();
+        let mut selected_preset_ids = BTreeSet::new();
+        if let Some(first) = preset_suites.first() {
+            selected_preset_ids.insert(first.id.clone());
+        }
 
         Self {
             ollama_url,
@@ -264,7 +272,7 @@ impl SetupState {
             custom_gpu_spec: String::new(),
             task_mode: TaskSourceMode::Preset,
             preset_suites,
-            selected_preset_id,
+            selected_preset_ids,
             vision_image_dir,
             limit_prompts: false,
             limit_prompts_count: 3,
@@ -453,17 +461,29 @@ impl SetupState {
     fn resolve_suite(&self) -> Result<PromptSuite> {
         let mut suite = match self.task_mode {
             TaskSourceMode::Preset => {
-                let preset = self
+                let checked: Vec<&SuitePreset> = self
                     .preset_suites
                     .iter()
-                    .find(|p| p.id == self.selected_preset_id)
-                    .ok_or_else(|| anyhow!("Select a predefined task suite."))?;
-                if preset.is_vision_template && preset.missing_env_hint.is_some() {
-                    return Err(anyhow!(
-                        "Vision suite requires VISION_IMAGE_DIR to be set before running."
-                    ));
+                    .filter(|p| self.selected_preset_ids.contains(&p.id))
+                    .collect();
+                if checked.is_empty() {
+                    return Err(anyhow!("Select at least one task suite."));
                 }
-                preset.suite.clone()
+                for preset in &checked {
+                    if preset.is_vision_template && preset.missing_env_hint.is_some() {
+                        return Err(anyhow!(
+                            "Vision suite '{}' requires VISION_IMAGE_DIR to be set before running.",
+                            preset.label
+                        ));
+                    }
+                }
+                let suites: Vec<PromptSuite> = checked.iter().map(|p| p.suite.clone()).collect();
+                let combined_name = if suites.len() == 1 {
+                    suites[0].name.clone()
+                } else {
+                    format!("Combined ({} suites)", suites.len())
+                };
+                merge_prompt_suites(&suites, "combined-gui-suite", &combined_name)
             }
             TaskSourceMode::CustomToml => self
                 .custom_toml_suite
@@ -631,9 +651,9 @@ impl SetupState {
             TaskSourceMode::Preset => self
                 .preset_suites
                 .iter()
-                .find(|p| p.id == self.selected_preset_id)
+                .filter(|p| self.selected_preset_ids.contains(&p.id))
                 .map(|p| p.suite.prompts.len())
-                .unwrap_or(0),
+                .sum(),
             TaskSourceMode::CustomToml => self
                 .custom_toml_suite
                 .as_ref()
@@ -744,15 +764,18 @@ impl SetupState {
             parts.push(quote_arg(h));
         }
         if self.task_mode == TaskSourceMode::Preset {
-            if let Some(p) = self
+            let checked: Vec<&SuitePreset> = self
                 .preset_suites
                 .iter()
-                .find(|p| p.id == self.selected_preset_id)
-            {
-                if let Some(sp) = &p.source_path {
+                .filter(|p| self.selected_preset_ids.contains(&p.id))
+                .collect();
+            if checked.len() == 1 {
+                if let Some(sp) = &checked[0].source_path {
                     parts.push("--prompts-file".into());
                     parts.push(quote_arg(&sp.to_string_lossy()));
                 }
+            } else if checked.len() > 1 {
+                parts.push("# (multi-suite merged in GUI; export a combined TOML from Tasks Studio for CLI)".into());
             }
         } else if self.task_mode == TaskSourceMode::CustomToml && !self.custom_toml_path.trim().is_empty() {
             parts.push("--prompts-file".into());
@@ -810,6 +833,7 @@ pub fn show(app: &mut DashboardApp, ui: &mut egui::Ui) {
     let mut delete_target_id: Option<String> = None;
     let mut do_clone_catalog: Option<String> = None;
     let mut do_reload_suites = false;
+    let mut do_open_tasks = false;
     let mut do_load_custom_toml = false;
     let mut do_probe_harnesses = false;
     let mut do_save_harness = false;
@@ -1394,18 +1418,66 @@ pub fn show(app: &mut DashboardApp, ui: &mut egui::Ui) {
                                 if ui.small_button("Reload Suites").clicked() {
                                     do_reload_suites = true;
                                 }
+                                if ui.small_button("Open Tasks Studio...").clicked() {
+                                    do_open_tasks = true;
+                                }
                             });
                             ui.add_space(4.0);
 
                             match app.setup.task_mode {
                                 TaskSourceMode::Preset => {
-                                    for preset in &app.setup.preset_suites {
-                                        let sel = app.setup.selected_preset_id == preset.id;
-                                        ui.horizontal_wrapped(|ui| {
-                                            if ui.radio(sel, RichText::new(&preset.label).strong()).clicked() {
-                                                app.setup.selected_preset_id = preset.id.clone();
+                                    let checked_count = app
+                                        .setup
+                                        .preset_suites
+                                        .iter()
+                                        .filter(|p| app.setup.selected_preset_ids.contains(&p.id))
+                                        .count();
+                                    let checked_prompts: usize = app
+                                        .setup
+                                        .preset_suites
+                                        .iter()
+                                        .filter(|p| app.setup.selected_preset_ids.contains(&p.id))
+                                        .map(|p| p.suite.prompts.len())
+                                        .sum();
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Check one or more suites to run ({} selected · {} total prompts):",
+                                                checked_count, checked_prompts
+                                            ))
+                                            .small()
+                                            .color(TEXT_MUTED),
+                                        );
+                                        if ui.small_button("Select All").clicked() {
+                                            for p in &app.setup.preset_suites {
+                                                if !p.is_vision_template || p.missing_env_hint.is_none() {
+                                                    app.setup.selected_preset_ids.insert(p.id.clone());
+                                                }
                                             }
-                                            theme::badge(ui, &preset.category, ACCENT_BLUE);
+                                        }
+                                        if ui.small_button("Clear").clicked() {
+                                            app.setup.selected_preset_ids.clear();
+                                        }
+                                    });
+                                    ui.add_space(2.0);
+                                    for preset in &app.setup.preset_suites {
+                                        let mut sel = app.setup.selected_preset_ids.contains(&preset.id);
+                                        let badge_col = if preset.id.starts_with("saved:") {
+                                            ACCENT_PURPLE
+                                        } else if preset.category == "agentic" {
+                                            ACCENT_AMBER
+                                        } else {
+                                            ACCENT_BLUE
+                                        };
+                                        ui.horizontal_wrapped(|ui| {
+                                            if ui.checkbox(&mut sel, RichText::new(&preset.label).strong()).changed() {
+                                                if sel {
+                                                    app.setup.selected_preset_ids.insert(preset.id.clone());
+                                                } else {
+                                                    app.setup.selected_preset_ids.remove(&preset.id);
+                                                }
+                                            }
+                                            theme::badge(ui, &preset.category, badge_col);
                                             ui.label(RichText::new(&preset.source_label).small().monospace().color(TEXT_MUTED));
                                             if let Some(hint) = &preset.missing_env_hint {
                                                 theme::badge(ui, "NEEDS VISION_IMAGE_DIR", ACCENT_AMBER);
@@ -1424,13 +1496,18 @@ pub fn show(app: &mut DashboardApp, ui: &mut egui::Ui) {
                                             do_reload_suites = true;
                                         }
                                     });
-                                    if let Some(p) = app.setup.preset_suites.iter().find(|p| p.id == app.setup.selected_preset_id) {
-                                        egui::CollapsingHeader::new(format!("Preview prompts ({})", p.suite.prompts.len()))
+                                    if checked_count > 0 {
+                                        egui::CollapsingHeader::new(format!("Preview merged prompts ({})", checked_prompts))
                                             .id_salt("setup_preset_preview")
                                             .default_open(false)
                                             .show(ui, |ui| {
-                                                for (i, pr) in p.suite.prompts.iter().enumerate() {
-                                                    ui.label(RichText::new(format!("{:02}. [{}] {} ({})", i + 1, pr.category, pr.title, pr.id)).small());
+                                                let mut idx = 0usize;
+                                                for p in app.setup.preset_suites.iter().filter(|p| app.setup.selected_preset_ids.contains(&p.id)) {
+                                                    for pr in &p.suite.prompts {
+                                                        idx += 1;
+                                                        let ag = if pr.is_agentic { " [agentic]" } else { "" };
+                                                        ui.label(RichText::new(format!("{:02}. [{}]{} {} ({} · {})", idx, pr.category, ag, pr.title, p.suite.id, pr.id)).small());
+                                                    }
                                                 }
                                             });
                                     }
@@ -1589,6 +1666,9 @@ pub fn show(app: &mut DashboardApp, ui: &mut egui::Ui) {
     }
     if do_reload_suites {
         app.reload_preset_suites();
+    }
+    if do_open_tasks {
+        app.active_tab = DashboardTab::Tasks;
     }
     if do_load_custom_toml {
         let p = PathBuf::from(app.setup.custom_toml_path.trim());
@@ -1835,5 +1915,34 @@ mod tests {
         for expected in ["direct", "opencode", "zed-acp", "aider", "cline", "goose", "claude-code", "kilo", "codex"] {
             assert!(names.contains(expected), "missing harness {}", expected);
         }
+
+        // Verify multi-suite preset selection merges cleanly
+        let p1 = SuitePreset {
+            id: "saved:s1".into(),
+            label: "S1".into(),
+            category: "saved".into(),
+            source_label: "SQLite".into(),
+            source_path: None,
+            suite: bench_core::starter_prompt_suite("s1", "Suite 1"),
+            is_vision_template: false,
+            missing_env_hint: None,
+        };
+        let p2 = SuitePreset {
+            id: "saved:s2".into(),
+            label: "S2".into(),
+            category: "saved".into(),
+            source_label: "SQLite".into(),
+            source_path: None,
+            suite: bench_core::starter_agentic_suite("s2", "Suite 2"),
+            is_vision_template: false,
+            missing_env_hint: None,
+        };
+        s.preset_suites = vec![p1, p2];
+        s.task_mode = TaskSourceMode::Preset;
+        s.selected_preset_ids.insert("saved:s1".into());
+        s.selected_preset_ids.insert("saved:s2".into());
+        let (merged_plan, merged_total) = s.build_plan(&gpus).unwrap();
+        assert_eq!(merged_plan.suite.prompts.len(), 2);
+        assert_eq!(merged_total, 6); // 1 model * 1 gpu * 1 harness * 2 prompts * 3 iters
     }
 }

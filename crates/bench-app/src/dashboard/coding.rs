@@ -2,8 +2,11 @@ use crate::dashboard::theme::{
     self, ACCENT_AMBER, ACCENT_CYAN, ACCENT_GREEN, ACCENT_PURPLE, ACCENT_RED, ACCENT_SLATE,
     TEXT_MUTED,
 };
-use crate::dashboard::DashboardApp;
-use bench_core::{open_in_file_manager, read_text_file_capped, CodingVerificationRecord};
+use crate::dashboard::{inspector, DashboardApp};
+use bench_core::{
+    canonical_annotation_key, open_in_file_manager, read_text_file_capped,
+    CodingVerificationRecord,
+};
 use eframe::egui::{self, RichText};
 use egui_extras::{Column, TableBuilder};
 use std::collections::BTreeSet;
@@ -97,6 +100,20 @@ pub fn show(app: &mut DashboardApp, ui: &mut egui::Ui) {
                     }
                 });
 
+            egui::ComboBox::from_id_salt("cod_min_stars")
+                .selected_text(if app.cod_filter_min_stars == 0 {
+                    "Stars: any".to_string()
+                } else {
+                    format!("Stars: >= {}", app.cod_filter_min_stars)
+                })
+                .width(96.0)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut app.cod_filter_min_stars, 0, "Any");
+                    for s in 1..=5u8 {
+                        ui.selectable_value(&mut app.cod_filter_min_stars, s, format!(">= {} / 5", s));
+                    }
+                });
+
             ui.add(
                 egui::TextEdit::singleline(&mut app.cod_search)
                     .hint_text("Search model...")
@@ -115,6 +132,19 @@ pub fn show(app: &mut DashboardApp, ui: &mut egui::Ui) {
                 && (app.cod_filter_harness == "all" || c.harness == app.cod_filter_harness)
                 && (app.cod_filter_engine == "all" || c.engine == app.cod_filter_engine)
                 && app.cod_filter_verify.matches(c)
+                && (app.cod_filter_min_stars == 0 || {
+                    let k = canonical_annotation_key(
+                        &app.snapshot.run_id,
+                        &app.snapshot.run_dir,
+                        &c.rel_workspace,
+                    );
+                    app.snapshot
+                        .annotations
+                        .get(&k)
+                        .map(|a| a.stars)
+                        .unwrap_or(0)
+                        >= app.cod_filter_min_stars
+                })
                 && (search_lc.is_empty() || c.model_slug.to_ascii_lowercase().contains(&search_lc))
         })
         .cloned()
@@ -149,6 +179,7 @@ pub fn show(app: &mut DashboardApp, ui: &mut egui::Ui) {
                 .column(Column::initial(215.0))
                 .column(Column::initial(68.0))
                 .column(Column::initial(64.0))
+                .column(Column::initial(74.0))
                 .column(Column::remainder())
                 .header(24.0, |mut h| {
                     for lbl in [
@@ -160,6 +191,7 @@ pub fn show(app: &mut DashboardApp, ui: &mut egui::Ui) {
                         "Verification",
                         "Dec t/s",
                         "Wall",
+                        "Rating",
                         "Actions",
                     ] {
                         h.col(|ui| {
@@ -239,6 +271,19 @@ pub fn show(app: &mut DashboardApp, ui: &mut egui::Ui) {
                             );
                         });
                         row.col(|ui| {
+                            let ann_k = canonical_annotation_key(
+                                &app.snapshot.run_id,
+                                &app.snapshot.run_dir,
+                                &c.rel_workspace,
+                            );
+                            let ann = app.snapshot.annotations.get(&ann_k);
+                            let stars = ann.map(|a| a.stars).unwrap_or(0);
+                            theme::star_rating_readonly(ui, stars);
+                            if ann.map(|a| !a.note.trim().is_empty()).unwrap_or(false) {
+                                ui.label(RichText::new("[N]").small().color(ACCENT_GREEN));
+                            }
+                        });
+                        row.col(|ui| {
                             ui.horizontal(|ui| {
                                 if ui.small_button("Files").clicked() {
                                     select_row = Some(key.clone());
@@ -301,6 +346,14 @@ pub fn show(app: &mut DashboardApp, ui: &mut egui::Ui) {
             ui.separator();
             ui.label(RichText::new(&rec.rel_workspace).small().monospace().color(TEXT_MUTED));
         });
+        inspector::show_inline_annotation_strip(
+            app,
+            ui,
+            &format!("cod_ann_{}_{}", rec.job_key, rec.harness),
+            &rec.rel_workspace,
+            "coding",
+            "Rating:",
+        );
         if let Some(info) = app.snapshot.model_path_info(&rec.model_slug).cloned() {
             let mut open_cfg = false;
             ui.horizontal_wrapped(|ui| {
