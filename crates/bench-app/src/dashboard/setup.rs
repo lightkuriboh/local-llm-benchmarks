@@ -494,6 +494,7 @@ impl SetupState {
                         seed_dir: None,
                         max_tokens_override: None,
                         images: Vec::new(),
+                        ..Default::default()
                     }],
                 }
             }

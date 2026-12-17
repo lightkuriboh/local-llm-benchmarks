@@ -313,6 +313,7 @@ impl McpBenchmarkBackend for RunnerMcpBackend {
                 seed_dir: None,
                 max_tokens_override: None,
                 images: images.clone(),
+                ..Default::default()
             })
             .collect();
 

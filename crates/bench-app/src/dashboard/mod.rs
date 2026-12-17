@@ -1619,6 +1619,18 @@ mod tests {
                 },
             )]),
             log_tail: vec!["INFO started".into(), "OK succeeded".into(), "WARN minor".into()],
+            annotations: std::collections::BTreeMap::from([(
+                "run".into(),
+                bench_core::ResultAnnotation {
+                    run_id: "rtx3090-test".into(),
+                    target_key: "run".into(),
+                    target_kind: "run".into(),
+                    stars: 4,
+                    note: "Clean baseline run".into(),
+                    tags: "baseline".into(),
+                    updated_at: "2026-12-15T02:00:00Z".into(),
+                },
+            )]),
             loaded_at_utc: "02:00:00 UTC".into(),
         }
     }

@@ -509,6 +509,7 @@ async fn run_cli_command(
                             seed_dir: None,
                             max_tokens_override: None,
                             images: images.clone(),
+                            ..Default::default()
                         })
                         .collect(),
                 }

@@ -981,31 +981,68 @@ impl ModelTarget {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PromptItem {
     pub id: String,
     pub title: String,
+    #[serde(default)]
     pub category: String,
     pub prompt: String,
     /// Optional override for system prompt on this item
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_prompt_override: Option<String>,
     /// Optional seed workspace directory copied into isolated trial workspace
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed_dir: Option<PathBuf>,
     /// Optional per-prompt max_tokens override
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens_override: Option<u32>,
     /// Optional image file paths for multimodal vision prompts (base64-encoded at request time)
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<PathBuf>,
+    /// Marks multi-step agentic/workspace coding tasks
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_agentic: bool,
+    /// Optional verification command for agentic tasks (e.g. `node verify.mjs`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_cmd: Option<String>,
+    /// Free-form curation tags (e.g. `["vietnamese", "json"]`)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    /// Optional reference / ground-truth answer or rubric
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_output: Option<String>,
+    /// Evaluator / dataset curation notes
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub notes: String,
+    /// Optional difficulty label (`easy`, `medium`, `hard`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub difficulty: Option<String>,
+    /// Dataset curation star rating (`0..=5`)
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub rating: u8,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PromptSuite {
     pub id: String,
     pub name: String,
+    #[serde(default)]
     pub description: String,
+    #[serde(default)]
     pub system_prompt_template: String,
     /// Optional skill / instruction markdown files composed into the system prompt
+    #[serde(default)]
     pub skill_files: Vec<PathBuf>,
+    #[serde(default)]
     pub prompts: Vec<PromptItem>,
 }
 

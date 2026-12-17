@@ -258,6 +258,19 @@ impl BenchmarkStore {
             );
 
             CREATE INDEX IF NOT EXISTS idx_if_items_lookup ON if_eval_items(run_id, model_slug, engine);
+
+            CREATE TABLE IF NOT EXISTS result_annotations (
+                run_id TEXT NOT NULL,
+                target_key TEXT NOT NULL,
+                target_kind TEXT NOT NULL DEFAULT 'trial',
+                stars INTEGER NOT NULL DEFAULT 0,
+                note TEXT NOT NULL DEFAULT '',
+                tags TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (run_id, target_key)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_annotations_run ON result_annotations(run_id);
             ",
         )?;
         // Backwards-compatible additive migration for existing SQLite databases

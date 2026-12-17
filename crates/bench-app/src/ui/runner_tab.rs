@@ -273,11 +273,7 @@ pub fn show(app: &mut BenchDesktopApp, ui: &mut egui::Ui) {
                             id: format!("prompt_{}", next_num),
                             title: format!("Custom Prompt {}", next_num),
                             category: "custom".into(),
-                            prompt: String::new(),
-                            system_prompt_override: None,
-                            seed_dir: None,
-                            max_tokens_override: None,
-                            images: Vec::new(),
+                            ..Default::default()
                         });
                     }
                 });

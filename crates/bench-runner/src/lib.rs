@@ -641,6 +641,7 @@ impl BenchmarkRunner {
                         seed_dir: None,
                         max_tokens_override: Some(16),
                         images: Vec::new(),
+                        ..Default::default()
                     };
                     emit(RunnerEvent::TrialStarted {
                         step_index,
@@ -1489,6 +1490,7 @@ for line in sys.stdin:
                     seed_dir: None,
                     max_tokens_override: Some(32),
                     images: Vec::new(),
+                    ..Default::default()
                 }],
             },
             targets: vec![good_target, bad_target],
@@ -1636,6 +1638,7 @@ for line in sys.stdin:
                         seed_dir: None,
                         max_tokens_override: Some(16),
                         images: Vec::new(),
+                        ..Default::default()
                     },
                     PromptItem {
                         id: "p_vision".into(),
@@ -1646,6 +1649,7 @@ for line in sys.stdin:
                         seed_dir: None,
                         max_tokens_override: Some(16),
                         images: vec![tmp.join("nonexistent.jpg")],
+                        ..Default::default()
                     },
                 ],
             },

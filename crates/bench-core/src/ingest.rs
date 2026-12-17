@@ -315,6 +315,89 @@ pub struct TrialIndexRow {
     pub ttft_ms: f64,
 }
 
+/// User inspection rating (`0..=5` stars), note, and tags for a run or result folder.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ResultAnnotation {
+    pub run_id: String,
+    pub target_key: String,
+    pub target_kind: String,
+    pub stars: u8,
+    pub note: String,
+    pub tags: String,
+    pub updated_at: String,
+}
+
+impl ResultAnnotation {
+    pub fn is_empty(&self) -> bool {
+        self.stars == 0 && self.note.trim().is_empty() && self.tags.trim().is_empty()
+    }
+}
+
+/// Canonicalize a trial/coding/IF path into a stable annotation key relative to `runs/<run_id>/`.
+///
+/// - Run-level key `"run"` is returned unchanged.
+/// - Strips `run_dir` prefix or falls back to splitting on `runs/<run_id>/` so absolute paths,
+///   relative `./benchmark-outputs/...` paths, and `models/...` paths all resolve identically.
+/// - Normalizes `\` to `/`, trims leading `./` and surrounding `/`, and strips a trailing `/workspace`.
+pub fn canonical_annotation_key(run_id: &str, run_dir: &Path, raw_path: &str) -> String {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || trimmed == "run" {
+        return "run".to_string();
+    }
+    let norm = trimmed.replace('\\', "/");
+    let run_dir_norm = run_dir
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_string();
+
+    let rel = if !run_dir_norm.is_empty() && norm.starts_with(&run_dir_norm) {
+        let rest = &norm[run_dir_norm.len()..];
+        if rest.is_empty() || rest.starts_with('/') {
+            rest
+        } else {
+            norm.as_str()
+        }
+    } else {
+        let marker = format!("runs/{}/", run_id);
+        if let Some(pos) = norm.find(&marker) {
+            &norm[pos + marker.len()..]
+        } else {
+            norm.as_str()
+        }
+    };
+
+    let mut clean = rel.trim_start_matches("./").trim_matches('/');
+    if let Some(stripped) = clean.strip_suffix("/workspace") {
+        clean = stripped.trim_end_matches('/');
+    } else if clean == "workspace" {
+        clean = "";
+    }
+    if clean.is_empty() {
+        "run".to_string()
+    } else {
+        clean.to_string()
+    }
+}
+
+/// Resolve a stored `output_dir` or `rel_workspace` to its actual directory on disk, tolerating
+/// relative paths or moved working directories.
+pub fn resolve_result_dir(run_id: &str, run_dir: &Path, raw_path: &str) -> PathBuf {
+    let key = canonical_annotation_key(run_id, run_dir, raw_path);
+    if key == "run" {
+        return run_dir.to_path_buf();
+    }
+    let candidate = run_dir.join(&key);
+    if candidate.exists() {
+        return candidate;
+    }
+    let raw = Path::new(raw_path);
+    if raw.exists() {
+        return raw.to_path_buf();
+    }
+    candidate
+}
+
 /// Lightweight entry for the dashboard run selector dropdown.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct RunListEntry {
@@ -904,6 +987,7 @@ pub struct DashboardRunData {
     pub trial_index: Vec<TrialIndexRow>,
     pub model_paths: BTreeMap<String, ModelPathInfo>,
     pub run_configs: BTreeMap<(String, String), ModelRunConfig>,
+    pub annotations: BTreeMap<String, ResultAnnotation>,
     pub log_tail: Vec<String>,
     pub loaded_at_utc: String,
 }
@@ -930,6 +1014,11 @@ impl DashboardRunData {
 
     pub fn run_config(&self, slug: &str, engine: &str) -> Option<&ModelRunConfig> {
         self.run_configs.get(&(slug.to_string(), engine.to_string()))
+    }
+
+    pub fn annotation(&self, raw_key_or_path: &str) -> Option<&ResultAnnotation> {
+        let key = canonical_annotation_key(&self.run_id, &self.run_dir, raw_key_or_path);
+        self.annotations.get(&key)
     }
 
     pub fn engines_for_model(&self, slug: &str) -> Vec<String> {
@@ -2557,6 +2646,7 @@ impl BenchmarkStore {
         let catalog = meta.as_ref().map(|m| m.catalog.as_slice()).unwrap_or(&[]);
         let model_paths = self.resolve_run_model_paths(data_dir, run_id, catalog, &jobs)?;
         let run_configs = self.load_run_configs(run_id, &run_dir, catalog)?;
+        let annotations = self.list_result_annotations_map(run_id)?;
         let log_tail = read_log_tail(&run_dir.join("master.log"), log_tail_lines);
         Ok(DashboardRunData {
             run_id: run_id.to_string(),
@@ -2570,9 +2660,170 @@ impl BenchmarkStore {
             trial_index,
             model_paths,
             run_configs,
+            annotations,
             log_tail,
             loaded_at_utc: Utc::now().format("%H:%M:%S UTC").to_string(),
         })
+    }
+
+    /// Upsert (or delete when empty) a `0..=5` star rating, note, and tags for a run or result.
+    /// Returns the stored annotation (`None` if deleted because empty).
+    pub fn upsert_result_annotation(
+        &self,
+        run_id: &str,
+        target_key: &str,
+        target_kind: &str,
+        stars: u8,
+        note: &str,
+        tags: &str,
+    ) -> Result<Option<ResultAnnotation>> {
+        let clamped = stars.min(5);
+        let note_clean = note.trim();
+        let tags_clean = tags.trim();
+        let key = target_key.trim().trim_matches('/');
+        let key = if key.is_empty() { "run" } else { key };
+        let kind = if target_kind.trim().is_empty() {
+            if key == "run" {
+                "run"
+            } else {
+                "trial"
+            }
+        } else {
+            target_kind.trim()
+        };
+
+        let conn = self.lock_conn()?;
+        if clamped == 0 && note_clean.is_empty() && tags_clean.is_empty() {
+            conn.execute(
+                "DELETE FROM result_annotations WHERE run_id = ?1 AND target_key = ?2",
+                params![run_id, key],
+            )?;
+            return Ok(None);
+        }
+
+        let updated_at = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO result_annotations (run_id, target_key, target_kind, stars, note, tags, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(run_id, target_key) DO UPDATE SET
+               target_kind = excluded.target_kind,
+               stars = excluded.stars,
+               note = excluded.note,
+               tags = excluded.tags,
+               updated_at = excluded.updated_at",
+            params![run_id, key, kind, clamped as i64, note_clean, tags_clean, updated_at],
+        )?;
+        Ok(Some(ResultAnnotation {
+            run_id: run_id.to_string(),
+            target_key: key.to_string(),
+            target_kind: kind.to_string(),
+            stars: clamped,
+            note: note_clean.to_string(),
+            tags: tags_clean.to_string(),
+            updated_at,
+        }))
+    }
+
+    /// List all annotations for `run_id`, optionally filtering by `min_stars`.
+    pub fn list_result_annotations(
+        &self,
+        run_id: &str,
+        min_stars: Option<u8>,
+    ) -> Result<Vec<ResultAnnotation>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT run_id, target_key, target_kind, stars, note, tags, updated_at
+             FROM result_annotations
+             WHERE run_id = ?1
+             ORDER BY CASE WHEN target_key = 'run' THEN 0 ELSE 1 END, stars DESC, updated_at DESC",
+        )?;
+        let rows = stmt.query_map(params![run_id], |r| {
+            Ok(ResultAnnotation {
+                run_id: r.get(0)?,
+                target_key: r.get(1)?,
+                target_kind: r.get(2)?,
+                stars: r.get::<_, i64>(3)?.clamp(0, 5) as u8,
+                note: r.get(4)?,
+                tags: r.get(5)?,
+                updated_at: r.get(6)?,
+            })
+        })?;
+        let min_s = min_stars.unwrap_or(0);
+        let mut out = Vec::new();
+        for r in rows {
+            let ann = r?;
+            if ann.stars >= min_s {
+                out.push(ann);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Load annotations keyed by `target_key`.
+    pub fn list_result_annotations_map(
+        &self,
+        run_id: &str,
+    ) -> Result<BTreeMap<String, ResultAnnotation>> {
+        let mut map = BTreeMap::new();
+        for ann in self.list_result_annotations(run_id, None)? {
+            map.insert(ann.target_key.clone(), ann);
+        }
+        Ok(map)
+    }
+
+    /// Export annotations for `run_id` as CSV (optionally filtered by `min_stars`).
+    pub fn export_annotations_csv(
+        &self,
+        run_id: &str,
+        path: impl AsRef<Path>,
+        min_stars: Option<u8>,
+    ) -> Result<usize> {
+        let rows = self.list_result_annotations(run_id, min_stars)?;
+        if let Some(parent) = path.as_ref().parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let mut wtr = csv::Writer::from_path(path)?;
+        wtr.write_record([
+            "run_id",
+            "target_key",
+            "target_kind",
+            "stars",
+            "tags",
+            "note",
+            "updated_at",
+        ])?;
+        for r in &rows {
+            wtr.write_record([
+                r.run_id.as_str(),
+                r.target_key.as_str(),
+                r.target_kind.as_str(),
+                &r.stars.to_string(),
+                r.tags.as_str(),
+                r.note.as_str(),
+                r.updated_at.as_str(),
+            ])?;
+        }
+        wtr.flush()?;
+        Ok(rows.len())
+    }
+
+    /// Export annotations for `run_id` as pretty-printed JSON (optionally filtered by `min_stars`).
+    pub fn export_annotations_json(
+        &self,
+        run_id: &str,
+        path: impl AsRef<Path>,
+        min_stars: Option<u8>,
+    ) -> Result<usize> {
+        let rows = self.list_result_annotations(run_id, min_stars)?;
+        if let Some(parent) = path.as_ref().parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        fs::write(path, serde_json::to_string_pretty(&rows)?)?;
+        Ok(rows.len())
     }
 }
 
@@ -2995,5 +3246,54 @@ mod tests {
         let mut roots = ModelPathRoots::default();
         roots.merge_dotenv("VISION_IMAGE_DIR=/tmp/photos\n");
         assert_eq!(roots.vision_image_dir, Some(PathBuf::from("/tmp/photos")));
+    }
+
+    #[test]
+    fn test_result_annotations_and_canonical_key() {
+        let run_dir = Path::new("/data/bench/runs/r1");
+        assert_eq!(canonical_annotation_key("r1", run_dir, "run"), "run");
+        assert_eq!(
+            canonical_annotation_key("r1", run_dir, "/data/bench/runs/r1/models/m/ollama/direct/p1"),
+            "models/m/ollama/direct/p1"
+        );
+        assert_eq!(
+            canonical_annotation_key("r1", run_dir, "./other/runs/r1/models/m/ollama/direct/p1/"),
+            "models/m/ollama/direct/p1"
+        );
+        assert_eq!(
+            canonical_annotation_key("r1", run_dir, "models\\m\\ollama\\opencode\\p1\\workspace"),
+            "models/m/ollama/opencode/p1"
+        );
+
+        let dir = temp_dir("ann");
+        let store = BenchmarkStore::open(dir.join("bench.db")).unwrap();
+        let saved = store
+            .upsert_result_annotation("r1", "models/m/p1", "trial", 9, "Great output", "keeper")
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.stars, 5); // clamped
+        store
+            .upsert_result_annotation("r1", "run", "run", 4, "Solid run", "")
+            .unwrap();
+        let all = store.list_result_annotations("r1", None).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].target_key, "run"); // run-level sorts first
+        assert_eq!(store.list_result_annotations("r1", Some(5)).unwrap().len(), 1);
+
+        let csv_p = dir.join("ann.csv");
+        let json_p = dir.join("ann.json");
+        assert_eq!(store.export_annotations_csv("r1", &csv_p, Some(4)).unwrap(), 2);
+        assert_eq!(store.export_annotations_json("r1", &json_p, Some(5)).unwrap(), 1);
+        assert!(fs::read_to_string(&csv_p).unwrap().contains("Great output"));
+        assert!(fs::read_to_string(&json_p).unwrap().contains("keeper"));
+
+        // Clearing to 0 stars + empty note/tags deletes the row
+        let deleted = store
+            .upsert_result_annotation("r1", "models/m/p1", "trial", 0, "  ", "")
+            .unwrap();
+        assert!(deleted.is_none());
+        assert_eq!(store.list_result_annotations("r1", None).unwrap().len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
