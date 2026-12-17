@@ -158,6 +158,8 @@ pub fn show(app: &mut DashboardApp, ui: &mut egui::Ui) {
 
     ui.add_space(8.0);
 
+    let mut copied_path: Option<(String, String)> = None;
+
     egui::ScrollArea::vertical()
         .id_salt("analytics_scroll")
         .show(ui, |ui| {
@@ -364,7 +366,8 @@ pub fn show(app: &mut DashboardApp, ui: &mut egui::Ui) {
                                 .column(Column::initial(64.0))
                                 .column(Column::initial(86.0))
                                 .column(Column::initial(68.0))
-                                .column(Column::remainder())
+                                .column(Column::initial(118.0))
+                                .column(Column::remainder().at_least(260.0))
                                 .header(24.0, |mut h| {
                                     sort_hdr(&mut h, "#", AnalyticsSortCol::Order, &mut app.an_sort_col, &mut app.an_sort_desc);
                                     sort_hdr(&mut h, "Model", AnalyticsSortCol::Model, &mut app.an_sort_col, &mut app.an_sort_desc);
@@ -384,6 +387,9 @@ pub fn show(app: &mut DashboardApp, ui: &mut egui::Ui) {
                                     h.col(|ui| {
                                         ui.strong("Tier");
                                     });
+                                    h.col(|ui| {
+                                        ui.strong("Model File Path");
+                                    });
                                 })
                                 .body(|body| {
                                     body.rows(22.0, rows.len(), |mut row| {
@@ -402,8 +408,18 @@ pub fn show(app: &mut DashboardApp, ui: &mut egui::Ui) {
                                                 lbl.push_str(" *");
                                             }
                                             let r = ui.label(RichText::new(lbl).small());
+                                            let mut tip = snap
+                                                .model_path_info(&j.model_slug)
+                                                .map(theme::model_path_tooltip)
+                                                .unwrap_or_default();
                                             if j.fallback_no_draft {
-                                                r.on_hover_text("Fell back to no-draft mode");
+                                                if !tip.is_empty() {
+                                                    tip.push('\n');
+                                                }
+                                                tip.push_str("Fell back to no-draft mode");
+                                            }
+                                            if !tip.is_empty() {
+                                                r.on_hover_text(tip);
                                             }
                                         });
                                         row.col(|ui| {
@@ -510,12 +526,47 @@ pub fn show(app: &mut DashboardApp, ui: &mut egui::Ui) {
                                                     .color(TEXT_MUTED),
                                             );
                                         });
+                                        row.col(|ui| {
+                                            let pinfo = snap.model_path_info(&j.model_slug);
+                                            let ptxt = pinfo
+                                                .map(|p| p.primary_path.as_str())
+                                                .unwrap_or("-");
+                                            let col = if pinfo.map(|p| p.is_ollama_only).unwrap_or(false) {
+                                                theme::ACCENT_PURPLE
+                                            } else {
+                                                TEXT_MUTED
+                                            };
+                                            let resp = ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(ptxt)
+                                                        .small()
+                                                        .monospace()
+                                                        .color(col),
+                                                )
+                                                .truncate()
+                                                .sense(egui::Sense::click()),
+                                            );
+                                            if resp.clicked() && ptxt != "-" {
+                                                copied_path = Some((j.model_slug.clone(), ptxt.to_string()));
+                                            }
+                                            if let Some(info) = pinfo {
+                                                resp.on_hover_text(format!(
+                                                    "{}\n(click to copy)",
+                                                    theme::model_path_tooltip(info)
+                                                ));
+                                            }
+                                        });
                                     });
                                 });
                         });
                 });
             });
         });
+
+    if let Some((slug, path)) = copied_path {
+        ui.ctx().copy_text(path);
+        app.status_banner = format!("Copied model path for {}", slug);
+    }
 }
 
 fn sort_hdr(

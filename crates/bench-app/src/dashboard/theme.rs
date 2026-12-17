@@ -1,3 +1,4 @@
+use bench_core::ModelPathInfo;
 use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, Margin, RichText, Rounding, Stroke};
 use std::path::Path;
 
@@ -282,4 +283,25 @@ pub fn gpu_series_color(idx: usize) -> Color32 {
         ACCENT_BLUE,
     ];
     PALETTE[idx % PALETTE.len()]
+}
+
+pub fn source_color(info: &ModelPathInfo) -> Color32 {
+    if info.is_ollama_only {
+        ACCENT_PURPLE
+    } else if info.source_kind == "ext_gguf" {
+        ACCENT_AMBER
+    } else {
+        ACCENT_CYAN
+    }
+}
+
+pub fn model_path_tooltip(info: &ModelPathInfo) -> String {
+    let mut out = format!("Model ({}): {}", info.source_label(), info.primary_path);
+    if let Some(mm) = info.mmproj_path.as_deref() {
+        out.push_str(&format!("\nmmproj: {}", mm));
+    }
+    if let Some(dr) = info.draft_path.as_deref() {
+        out.push_str(&format!("\ndraft: {}", dr));
+    }
+    out
 }

@@ -15,6 +15,9 @@ cargo run --release --bin llm-bench-dashboard -- --data-dir ./benchmark-outputs
 # Sync orchestrator JSON progress & evaluation artifacts into SQLite without opening the GUI
 cargo run --release -- sync --data-dir ./benchmark-outputs
 
+# Print resolved model file paths for a stored run (/ollama/<tag> for Ollama-only models)
+cargo run --release -- model-paths --data-dir ./benchmark-outputs
+
 # Launch the legacy in-GUI runner workbench
 cargo run --release -- gui
 

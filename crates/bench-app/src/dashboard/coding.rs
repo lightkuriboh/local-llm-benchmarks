@@ -175,11 +175,13 @@ pub fn show(app: &mut DashboardApp, ui: &mut egui::Ui) {
                         row.set_selected(selected);
 
                         row.col(|ui| {
-                            if ui
-                                .selectable_label(selected, RichText::new(&c.model_slug).small())
-                                .clicked()
-                            {
+                            let resp = ui
+                                .selectable_label(selected, RichText::new(&c.model_slug).small());
+                            if resp.clicked() {
                                 select_row = Some(key.clone());
+                            }
+                            if let Some(info) = app.snapshot.model_path_info(&c.model_slug) {
+                                resp.on_hover_text(theme::model_path_tooltip(info));
                             }
                         });
                         row.col(|ui| {
@@ -299,6 +301,21 @@ pub fn show(app: &mut DashboardApp, ui: &mut egui::Ui) {
             ui.separator();
             ui.label(RichText::new(&rec.rel_workspace).small().monospace().color(TEXT_MUTED));
         });
+        if let Some(info) = app.snapshot.model_path_info(&rec.model_slug).cloned() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Model path:").small().color(TEXT_MUTED));
+                if ui.small_button("Copy").clicked() {
+                    ui.ctx().copy_text(info.primary_path.clone());
+                    app.status_banner = format!("Copied model path for {}", rec.model_slug);
+                }
+                ui.label(
+                    RichText::new(&info.primary_path)
+                        .small()
+                        .monospace()
+                        .color(theme::source_color(&info)),
+                );
+            });
+        }
         ui.add_space(6.0);
 
         if rec.files.is_empty() {

@@ -3,6 +3,7 @@ pub mod coding;
 pub mod compare;
 pub mod hardware;
 pub mod if_eval;
+pub mod models;
 pub mod overview;
 pub mod theme;
 
@@ -18,6 +19,7 @@ use coding::CodingVerifyFilter;
 use compare::CompareMode;
 use eframe::egui::{self, RichText};
 use if_eval::{IfLangFilter, IfSortCol, IfVerdictFilter};
+use models::ModelSourceFilter;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -38,6 +40,7 @@ pub struct DashboardConfig {
 pub enum DashboardTab {
     #[default]
     Overview,
+    Models,
     Analytics,
     InstructionFollowing,
     CodingAgents,
@@ -46,8 +49,9 @@ pub enum DashboardTab {
 }
 
 impl DashboardTab {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Overview,
+        Self::Models,
         Self::Analytics,
         Self::InstructionFollowing,
         Self::CodingAgents,
@@ -58,6 +62,7 @@ impl DashboardTab {
     pub fn label(self) -> &'static str {
         match self {
             Self::Overview => "Overview",
+            Self::Models => "Models",
             Self::Analytics => "Analytics",
             Self::InstructionFollowing => "IF Eval (EN/VI)",
             Self::CodingAgents => "Coding Agents",
@@ -158,6 +163,12 @@ pub struct DashboardApp {
     pub cmp_mode: CompareMode,
     pub cmp_suite: String,
     pub cmp_engine: String,
+
+    // Models tab state
+    pub mod_filter_tier: String,
+    pub mod_filter_source: ModelSourceFilter,
+    pub mod_search: String,
+    pub mod_selected_slug: Option<String>,
 
     // Hardware replay state
     pub hw_trial_search: String,
@@ -334,6 +345,10 @@ impl DashboardApp {
             cmp_mode: CompareMode::DefaultVsCustom,
             cmp_suite: "if_eval".into(),
             cmp_engine: "llamacpp".into(),
+            mod_filter_tier: "all".into(),
+            mod_filter_source: ModelSourceFilter::All,
+            mod_search: String::new(),
+            mod_selected_slug: None,
             hw_trial_search: String::new(),
             hw_selected_trial_id: None,
             hw_replay_samples: Vec::new(),
@@ -419,6 +434,7 @@ impl DashboardApp {
         self.if_selected_key = None;
         self.if_items.clear();
         self.if_text_cache_key = None;
+        self.mod_selected_slug = None;
         self.cod_selected_key = None;
         self.cod_preview_cache_key = None;
         self.hw_selected_trial_id = None;
@@ -788,6 +804,7 @@ impl DashboardApp {
             )
             .show(ctx, |ui| match self.active_tab {
                 DashboardTab::Overview => overview::show(self, ui),
+                DashboardTab::Models => models::show(self, ui),
                 DashboardTab::Analytics => analytics::show(self, ui),
                 DashboardTab::InstructionFollowing => if_eval::show(self, ui),
                 DashboardTab::CodingAgents => coding::show(self, ui),
@@ -1079,6 +1096,28 @@ mod tests {
                 decode_tps: 50.0,
                 ..Default::default()
             }],
+            model_paths: std::collections::BTreeMap::from([
+                (
+                    "qwen-default".into(),
+                    bench_core::ModelPathInfo {
+                        primary_path: "/ollama/qwen:default".into(),
+                        is_ollama_only: true,
+                        source_kind: "ollama_existing".into(),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "qwen-custom".into(),
+                    bench_core::ModelPathInfo {
+                        primary_path: "/models/gguf/qwen-custom.gguf".into(),
+                        is_ollama_only: false,
+                        source_kind: "local_gguf".into(),
+                        mmproj_path: Some("/models/gguf/mmproj.gguf".into()),
+                        draft_path: Some("/models/gguf/draft.gguf".into()),
+                        rel_path: Some("qwen-custom.gguf".into()),
+                    },
+                ),
+            ]),
             log_tail: vec!["INFO started".into(), "OK succeeded".into(), "WARN minor".into()],
             loaded_at_utc: "02:00:00 UTC".into(),
         }

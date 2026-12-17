@@ -175,6 +175,12 @@ enum Commands {
         #[arg(long)]
         run_id: Option<String>,
     },
+    /// Print resolved model file paths for a stored run (/ollama/<tag> for Ollama-only models)
+    ModelPaths {
+        /// Optional run ID (defaults to the most populated / latest run)
+        #[arg(long)]
+        run_id: Option<String>,
+    },
     /// Launch the legacy in-GUI runner workbench
     Gui,
     /// Discover local Ollama models, GGUF blobs, llama-server, and harnesses
@@ -233,6 +239,7 @@ fn main() -> Result<()> {
     let data_dir = match &cmd {
         Commands::Dashboard { .. }
         | Commands::Sync { .. }
+        | Commands::ModelPaths { .. }
         | Commands::Runs { .. }
         | Commands::Show { .. } => resolve_dashboard_data_dir(cli.data_dir.as_deref()),
         _ => cli.data_dir.unwrap_or_else(default_data_dir),
@@ -852,6 +859,22 @@ async fn run_cli_command(
         Commands::Show { run_id } => {
             let trials = store.get_trials_for_run(&run_id)?;
             let agg = aggregate_trials(&trials);
+            let meta = store.get_suite_run_meta(&run_id)?;
+            let jobs = store.get_suite_jobs(&run_id)?;
+            let catalog = meta.as_ref().map(|m| m.catalog.as_slice()).unwrap_or(&[]);
+            let model_paths = store.resolve_run_model_paths(&data_dir, &run_id, catalog, &jobs)?;
+            if !model_paths.is_empty() {
+                println!("=== Model File Paths ({}) ===", model_paths.len());
+                for (slug, info) in &model_paths {
+                    println!(
+                        "  {:<38} [{:<12}] {}",
+                        slug,
+                        info.source_label(),
+                        info.primary_path
+                    );
+                }
+                println!();
+            }
             println!("=== Aggregated Leaderboard ({}) ===", run_id);
             for a in &agg {
                 println!(
@@ -893,6 +916,45 @@ async fn run_cli_command(
                     t.metrics.ttft_ms,
                     t.output_dir.display()
                 );
+            }
+        }
+        Commands::ModelPaths { run_id } => {
+            let target_id = match run_id {
+                Some(id) => id,
+                None => {
+                    let runs = store.list_run_entries()?;
+                    runs.into_iter()
+                        .max_by(|a, b| {
+                            a.recorded_jobs
+                                .cmp(&b.recorded_jobs)
+                                .then_with(|| a.trial_count.cmp(&b.trial_count))
+                                .then_with(|| a.created_at.cmp(&b.created_at))
+                        })
+                        .map(|r| r.run_id)
+                        .ok_or_else(|| anyhow!("No stored benchmark runs found"))?
+                }
+            };
+            let meta = store.get_suite_run_meta(&target_id)?;
+            let jobs = store.get_suite_jobs(&target_id)?;
+            let catalog = meta.as_ref().map(|m| m.catalog.as_slice()).unwrap_or(&[]);
+            let paths = store.resolve_run_model_paths(&data_dir, &target_id, catalog, &jobs)?;
+            println!("=== Model File Paths ({} — {} models) ===", target_id, paths.len());
+            println!("{:<38} {:<13} PATH", "MODEL", "SOURCE");
+            if let Some(m) = &meta {
+                for cm in &m.catalog {
+                    if let Some(info) = paths.get(&cm.slug) {
+                        println!("{:<38} {:<13} {}", cm.slug, info.source_label(), info.primary_path);
+                    }
+                }
+                for (slug, info) in &paths {
+                    if !m.catalog.iter().any(|cm| &cm.slug == slug) {
+                        println!("{:<38} {:<13} {}", slug, info.source_label(), info.primary_path);
+                    }
+                }
+            } else {
+                for (slug, info) in &paths {
+                    println!("{:<38} {:<13} {}", slug, info.source_label(), info.primary_path);
+                }
             }
         }
         Commands::Export { run_id, csv, json } => {

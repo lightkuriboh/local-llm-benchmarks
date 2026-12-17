@@ -37,6 +37,7 @@
 |  bench-app Desktop Frontend (`llm-bench-dashboard` / `dashboard`) |
 |   - `dashboard/mod.rs`: app shell, font loader, async sync loop   |
 |   - `dashboard/overview.rs`: KPI cards, tier bars, live log tail  |
+|   - `dashboard/models.rs`: catalog & resolved model file paths    |
 |   - `dashboard/analytics.rs`: charts, Pareto plot, leaderboard    |
 |   - `dashboard/if_eval.rs`: EN/VI leaderboard & 30-prompt viewer  |
 |   - `dashboard/coding.rs`: agent matrix, code viewer, xdg-open    |
@@ -79,20 +80,25 @@ Existing tables (`benchmark_runs`, `trial_results`, `telemetry_samples`, `saved_
    - Overall progress bar + per-tier breakdown bars (`tier1_standard`, `tier2_default`, `tier2_custom`, `tier3_ext_default`, `tier3_ext_custom`).
    - Live tail of `runs/<run_id>/master.log` (last 200 lines, filter input, auto-scroll toggle).
    - Compact live GPU isolation strip (all detected GPUs side-by-side) + CLI trigger command reference with one-click copy buttons.
-3. **Throughput & Analytics**:
+3. **Models & File Paths**:
+   - Filterable catalog across Source (`Ollama (/ollama/...)`, `Local GGUF`, `External HDD`), Tier, and substring search (matching slug, display name, quant, architecture, and path).
+   - Displays each model's resolved file path alongside one-click **Copy** and **Open Dir** actions (never calling blocking `stat()` during rendering so sleeping external HDDs stay spun down). A detail card shows full unwrapped `Model File`, `mmproj`, and `Draft Model` paths plus config and README notes.
+   - Resolution order (zero hardcoded paths): recorded `trial_results.recipe_json` (`model_source` / `mmproj_path` / `spec_draft_model`) → `GGUF_BASE_DIR` / `EXT_GGUF_BASE_DIR` (from env or `.local-bench-env`) joined with `gguf_rel_path` → `$GGUF_BASE_DIR/<rel>` / `$EXT_GGUF_BASE_DIR/<rel>` placeholder. Models stored only in Ollama (`ollama_existing` or `ollama://` without a local GGUF) are formatted as **`/ollama/<tag>`**.
+   - Model paths are also surfaced directly in the **Analytics** leaderboard (click-to-copy column + tooltip), **IF Eval** & **Coding Agents** detail headers, and **A/B Compare** hover tooltips.
+4. **Throughput & Analytics**:
    - Multi-dimensional filters (Tier, Engine, Suite, Status, substring search).
    - Interactive `egui_plot` **Bar Chart** (selectable metric: `Decode tok/s`, `Prefill tok/s`, `TTFT ms`, `Cold Load ms`, `Peak VRAM MiB`, `Efficiency tok/J`) and **Scatter Plot** (e.g. `Decode tok/s` vs. `IF Score` or `Peak VRAM MiB`).
    - Sortable virtualized `TableBuilder` with click-to-sort headers and non-selected GPU ΔVRAM isolation audit column.
-4. **Instruction Following (EN/VI)**:
+5. **Instruction Following (EN/VI)**:
    - Sortable leaderboard showing Overall (`/30`), English (`/20`), Vietnamese (`/10`), Pass %, **Finished-Only Accuracy** (excluding thinking-budget cutoffs), Thinking-Capped count, and Decode `tok/s`.
    - Master-detail 30-prompt inspector: language & verdict filters (`All`/`EN`/`VI`, `All`/`PASS`/`FAIL`/`Thinking-Capped`), token & reasoning counts, expandable rule-by-rule check results, and lazy-loaded verbatim `prompt.md` + `response.md` side-by-side viewer.
-5. **Coding Agents**:
+6. **Coding Agents**:
    - Filterable table across Project (`solar3d`, `circuit`), Harness (`opencode`, `zed-acp`), Engine, and Verification status (`VERIFY_PASS`, `HTML_OK + JS_OK`, `Has Files`, `Empty/Failed`).
    - One-click **Open `index.html`** (via system browser / `xdg-open`), **Open `workspace/`**, and inline file picker + source preview pane (capped safely at 256 KiB per file).
-6. **A/B Comparisons**:
+7. **A/B Comparisons**:
    - **Default vs. Custom README** pairing (`*-default` vs `*-custom`): grouped bar chart + delta table for Decode `tok/s` (`%` speedup), Peak VRAM delta, IF score delta, and coding verification outcomes.
    - **Engine Comparison (`llama.cpp` vs. `Ollama`)**: side-by-side throughput, cold-load latency, VRAM, and IF score deltas for identical model slugs.
-7. **Hardware & Telemetry**:
+8. **Hardware & Telemetry**:
    - Live 1 Hz multi-GPU & host CPU/RAM/Swap cards and 120-second scrolling `egui_plot` charts.
    - Historical trial replay: select any stored `trial_results` row from SQLite and inspect its recorded `telemetry_samples` (GPU power, temperature, VRAM, and SM utilization over elapsed seconds).
 
@@ -104,6 +110,7 @@ Existing tables (`benchmark_runs`, `trial_results`, `telemetry_samples`, `saved_
 - `llm-bench` (no subcommand) or `llm-bench dashboard` — launches the same monitoring-first dashboard.
 - `llm-bench gui` — launches the legacy in-GUI runner workbench.
 - `llm-bench sync [--data-dir <dir>] [--run-id <id>]` — headless CLI command to sync orchestrator JSON artifacts into `benchmarks.db`.
+- `llm-bench model-paths [--data-dir <dir>] [--run-id <id>]` — print resolved model file paths (or `/ollama/<tag>` for Ollama-only models) for a stored run (defaults to the most populated/latest run).
 
 ---
 

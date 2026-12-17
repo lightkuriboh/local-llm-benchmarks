@@ -18,6 +18,7 @@ pub enum CompareMode {
 #[derive(Debug, Clone)]
 pub struct ComparisonPair {
     pub label: String,
+    pub path_hint: String,
     pub decode_a: f64,
     pub decode_b: f64,
     pub vram_a: f64,
@@ -88,8 +89,18 @@ pub fn build_default_vs_custom_pairs(
             } else {
                 base.clone()
             };
+            let mut hint = format!("A: {}", snap.model_path_display(&ja.model_slug));
+            if let Some(info_b) = snap.model_path_info(&jb.model_slug) {
+                if info_b.primary_path != snap.model_path_display(&ja.model_slug) {
+                    hint.push_str(&format!("\nB: {}", info_b.primary_path));
+                }
+                if let Some(dr) = info_b.draft_path.as_deref() {
+                    hint.push_str(&format!("\ndraft (B): {}", dr));
+                }
+            }
             pairs.push(ComparisonPair {
                 label,
+                path_hint: hint,
                 decode_a: ja.decode_tps,
                 decode_b: jb.decode_tps,
                 vram_a: ja.peak_vram_mib,
@@ -142,8 +153,13 @@ pub fn build_engine_ab_pairs(snap: &DashboardRunData, suite: &str) -> Vec<Compar
             if ja.decode_tps <= 0.0 && jb.decode_tps <= 0.0 {
                 continue;
             }
+            let path_hint = snap
+                .model_path_info(slug)
+                .map(theme::model_path_tooltip)
+                .unwrap_or_default();
             pairs.push(ComparisonPair {
                 label: slug.clone(),
+                path_hint,
                 decode_a: ja.decode_tps,
                 decode_b: jb.decode_tps,
                 vram_a: ja.peak_vram_mib,
@@ -316,7 +332,10 @@ pub fn show(app: &mut DashboardApp, ui: &mut egui::Ui) {
                             body.rows(22.0, pairs.len(), |mut row| {
                                 let p = &pairs[row.index()];
                                 row.col(|ui| {
-                                    ui.label(RichText::new(&p.label).small().strong());
+                                    let resp = ui.label(RichText::new(&p.label).small().strong());
+                                    if !p.path_hint.is_empty() && p.path_hint != "A: -" {
+                                        resp.on_hover_text(&p.path_hint);
+                                    }
                                 });
                                 row.col(|ui| {
                                     ui.label(
