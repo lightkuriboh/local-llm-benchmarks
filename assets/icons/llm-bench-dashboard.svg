@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#171d29"/>
+      <stop offset="100%" stop-color="#0b0f17"/>
+    </linearGradient>
+    <linearGradient id="arc" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="55%" stop-color="#4ade80"/>
+      <stop offset="100%" stop-color="#fbbf24"/>
+    </linearGradient>
+    <linearGradient id="bolt" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#fde68a"/>
+      <stop offset="100%" stop-color="#f59e0b"/>
+    </linearGradient>
+  </defs>
+  <!-- Rounded dark slate container -->
+  <rect x="12" y="12" width="232" height="232" rx="52" fill="url(#bg)" stroke="#334155" stroke-width="6"/>
+  <!-- Subtle inner chip pins (top & bottom) -->
+  <g stroke="#334155" stroke-width="5" stroke-linecap="round">
+    <line x1="76" y1="26" x2="76" y2="40"/>
+    <line x1="128" y1="26" x2="128" y2="40"/>
+    <line x1="180" y1="26" x2="180" y2="40"/>
+    <line x1="76" y1="216" x2="76" y2="230"/>
+    <line x1="128" y1="216" x2="128" y2="230"/>
+    <line x1="180" y1="216" x2="180" y2="230"/>
+  </g>
+  <!-- Gauge background track -->
+  <path d="M 56 172 A 84 84 0 1 1 200 172" fill="none" stroke="#1e293b" stroke-width="18" stroke-linecap="round"/>
+  <!-- Active gradient gauge arc -->
+  <path d="M 56 172 A 84 84 0 1 1 200 172" fill="none" stroke="url(#arc)" stroke-width="16" stroke-linecap="round"/>
+  <!-- Throughput bars along bottom -->
+  <rect x="78" y="180" width="16" height="24" rx="4" fill="#38bdf8"/>
+  <rect x="104" y="168" width="16" height="36" rx="4" fill="#4f9cf9"/>
+  <rect x="130" y="156" width="16" height="48" rx="4" fill="#4ade80"/>
+  <rect x="156" y="164" width="16" height="40" rx="4" fill="#fbbf24"/>
+  <!-- Center lightning bolt -->
+  <polygon points="138,70 100,126 125,126 116,162 158,108 132,108" fill="url(#bolt)"/>
+</svg>
