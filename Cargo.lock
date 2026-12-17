@@ -398,6 +398,7 @@ dependencies = [
  "anyhow",
  "bench-core",
  "chrono",
+ "libc",
  "nvml-wrapper",
  "sysinfo",
  "tokio",

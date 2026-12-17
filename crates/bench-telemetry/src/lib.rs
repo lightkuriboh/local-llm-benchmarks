@@ -53,6 +53,10 @@ impl HardwareMonitor {
         self.gpu_backend.backend_name()
     }
 
+    pub fn query_gpu_power_limits(&self) -> Vec<GpuPowerLimits> {
+        query_gpu_power_limits()
+    }
+
     fn sample_with_sys(&self, sys: &mut System, elapsed_ms: f64) -> TelemetrySample {
         sys.refresh_cpu_usage();
         sys.refresh_memory();
@@ -281,9 +285,213 @@ impl GpuTelemetryBackend for NullGpuBackend {
     }
 }
 
+/// Power limit metadata queried for a single GPU (Watts).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GpuPowerLimits {
+    pub index: u32,
+    pub name: String,
+    pub current_limit_w: Option<f32>,
+    pub default_limit_w: Option<f32>,
+    pub min_limit_w: Option<f32>,
+    pub max_limit_w: Option<f32>,
+    pub persistence_mode: Option<bool>,
+    pub supported: bool,
+}
+
+impl GpuPowerLimits {
+    pub fn sudo_command(&self, watts: u32) -> String {
+        format!("sudo nvidia-smi -i {} -pl {}", self.index, watts)
+    }
+}
+
+/// Parse `nvidia-smi --query-gpu=index,name,power.limit,power.default_limit,power.min_limit,power.max_limit,persistence_mode --format=csv,noheader,nounits`.
+pub fn parse_nvidia_smi_power_limits_csv(csv: &str) -> Vec<GpuPowerLimits> {
+    let mut out = Vec::new();
+    for line in csv.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split(',').map(str::trim).collect();
+        if parts.len() < 6 {
+            continue;
+        }
+        let Ok(index) = parts[0].parse::<u32>() else {
+            continue;
+        };
+        let parse_opt_f32 = |s: &str| -> Option<f32> {
+            let cleaned = s.trim().trim_end_matches('W').trim();
+            if cleaned.is_empty() || cleaned.eq_ignore_ascii_case("[N/A]") || cleaned.eq_ignore_ascii_case("N/A") {
+                None
+            } else {
+                cleaned.parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0)
+            }
+        };
+        let current_limit_w = parse_opt_f32(parts[2]);
+        let default_limit_w = parse_opt_f32(parts[3]);
+        let min_limit_w = parse_opt_f32(parts[4]);
+        let max_limit_w = parse_opt_f32(parts[5]);
+        let persistence_mode = parts.get(6).and_then(|s| match s.to_ascii_lowercase().as_str() {
+            "enabled" => Some(true),
+            "disabled" => Some(false),
+            _ => None,
+        });
+        let supported = current_limit_w.is_some()
+            && min_limit_w.is_some()
+            && max_limit_w.is_some();
+        out.push(GpuPowerLimits {
+            index,
+            name: parts[1].to_string(),
+            current_limit_w,
+            default_limit_w,
+            min_limit_w,
+            max_limit_w,
+            persistence_mode,
+            supported,
+        });
+    }
+    out
+}
+
+/// Validate a requested wattage against a GPU's reported adjustable limits.
+pub fn validate_power_limit_watts(limit: &GpuPowerLimits, watts: u32) -> anyhow::Result<()> {
+    if !limit.supported {
+        return Err(anyhow::anyhow!(
+            "GPU {} ({}) does not allow runtime power-limit adjustment (firmware-locked / [N/A]).",
+            limit.index,
+            limit.name
+        ));
+    }
+    let min_w = limit.min_limit_w.unwrap_or(1.0).ceil() as u32;
+    let max_w = limit.max_limit_w.unwrap_or(1000.0).floor() as u32;
+    if watts < min_w || watts > max_w {
+        return Err(anyhow::anyhow!(
+            "Requested {} W for GPU {} ({}) is outside allowed range {}–{} W.",
+            watts,
+            limit.index,
+            limit.name,
+            min_w,
+            max_w
+        ));
+    }
+    Ok(())
+}
+
+/// Query adjustable power limits for all NVIDIA GPUs on Linux via `nvidia-smi`.
+pub fn query_gpu_power_limits() -> Vec<GpuPowerLimits> {
+    #[cfg(target_os = "linux")]
+    {
+        let out = std::process::Command::new("nvidia-smi")
+            .args([
+                "--query-gpu=index,name,power.limit,power.default_limit,power.min_limit,power.max_limit,persistence_mode",
+                "--format=csv,noheader,nounits",
+            ])
+            .output();
+        if let Ok(o) = out {
+            if o.status.success() {
+                return parse_nvidia_smi_power_limits_csv(&String::from_utf8_lossy(&o.stdout));
+            }
+        }
+        Vec::new()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Vec::new()
+    }
+}
+
+/// Apply a GPU power limit (in Watts) after validating bounds against the GPU's reported range.
+/// On Linux, runs `nvidia-smi -i <idx> -pl <watts>` directly when root, or via `pkexec` (PolicyKit prompt).
+pub fn set_gpu_power_limit(gpu_index: u32, watts: u32) -> anyhow::Result<String> {
+    let limits = query_gpu_power_limits();
+    let target = limits
+        .iter()
+        .find(|g| g.index == gpu_index)
+        .ok_or_else(|| anyhow::anyhow!("GPU {} not found via nvidia-smi.", gpu_index))?;
+    validate_power_limit_watts(target, watts)?;
+
+    #[cfg(target_os = "linux")]
+    {
+        let idx_s = gpu_index.to_string();
+        let w_s = watts.to_string();
+        let is_root = unsafe { libc::geteuid() } == 0;
+        let output = if is_root {
+            std::process::Command::new("nvidia-smi")
+                .args(["-i", &idx_s, "-pl", &w_s])
+                .output()
+        } else {
+            std::process::Command::new("pkexec")
+                .args(["nvidia-smi", "-i", &idx_s, "-pl", &w_s])
+                .output()
+        };
+        match output {
+            Ok(o) if o.status.success() => {
+                let msg = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                if msg.is_empty() {
+                    Ok(format!("Power limit for GPU {} set to {} W.", gpu_index, watts))
+                } else {
+                    Ok(msg)
+                }
+            }
+            Ok(o) => {
+                let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                let out = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                let detail = if !err.is_empty() { err } else { out };
+                Err(anyhow::anyhow!(
+                    "Failed setting GPU {} to {} W ({}). Fallback: {}",
+                    gpu_index,
+                    watts,
+                    if detail.is_empty() { format!("exit {:?}", o.status.code()) } else { detail },
+                    target.sudo_command(watts)
+                ))
+            }
+            Err(e) => Err(anyhow::anyhow!(
+                "Could not invoke privilege helper / nvidia-smi ({}). Run manually: {}",
+                e,
+                target.sudo_command(watts)
+            )),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err(anyhow::anyhow!(
+            "Runtime GPU power-limit adjustment is currently only supported on Linux. Run: {}",
+            target.sudo_command(watts)
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_parse_nvidia_smi_power_limits_and_validation() {
+        let csv = "\
+0, NVIDIA GeForce RTX 3080 Ti Laptop GPU, [N/A], 80.00, 1.00, 100.00, Disabled
+1, NVIDIA GeForce RTX 3090, 250.00, 350.00, 100.00, 400.00, Enabled
+";
+        let limits = parse_nvidia_smi_power_limits_csv(csv);
+        assert_eq!(limits.len(), 2);
+
+        assert!(!limits[0].supported);
+        assert_eq!(limits[0].current_limit_w, None);
+        assert_eq!(limits[0].persistence_mode, Some(false));
+        assert!(validate_power_limit_watts(&limits[0], 60).is_err());
+
+        assert!(limits[1].supported);
+        assert_eq!(limits[1].current_limit_w, Some(250.0));
+        assert_eq!(limits[1].default_limit_w, Some(350.0));
+        assert_eq!(limits[1].min_limit_w, Some(100.0));
+        assert_eq!(limits[1].max_limit_w, Some(400.0));
+        assert_eq!(limits[1].persistence_mode, Some(true));
+        assert!(validate_power_limit_watts(&limits[1], 250).is_ok());
+        assert!(validate_power_limit_watts(&limits[1], 100).is_ok());
+        assert!(validate_power_limit_watts(&limits[1], 400).is_ok());
+        assert!(validate_power_limit_watts(&limits[1], 99).is_err());
+        assert!(validate_power_limit_watts(&limits[1], 401).is_err());
+        assert_eq!(limits[1].sudo_command(250), "sudo nvidia-smi -i 1 -pl 250");
+    }
 
     #[tokio::test]
     async fn test_hardware_monitor_and_trial_recorder() {

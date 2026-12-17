@@ -344,17 +344,19 @@ pub struct SyncReport {
 pub struct ModelPathRoots {
     pub gguf_base_dir: Option<PathBuf>,
     pub ext_gguf_base_dir: Option<PathBuf>,
+    pub vision_image_dir: Option<PathBuf>,
 }
 
 impl ModelPathRoots {
-    /// Discover `GGUF_BASE_DIR` and `EXT_GGUF_BASE_DIR` from environment variables first,
-    /// then `.local-bench-env` located under `data_dir`, `data_dir.parent()`, or `.`.
+    /// Discover `GGUF_BASE_DIR`, `EXT_GGUF_BASE_DIR`, and `VISION_IMAGE_DIR` from environment
+    /// variables first, then `.local-bench-env` under `data_dir`, `data_dir.parent()`, or `.`.
     pub fn discover(data_dir: &Path) -> Self {
         let mut roots = Self {
             gguf_base_dir: non_empty_env_path("GGUF_BASE_DIR"),
             ext_gguf_base_dir: non_empty_env_path("EXT_GGUF_BASE_DIR"),
+            vision_image_dir: non_empty_env_path("VISION_IMAGE_DIR"),
         };
-        if roots.gguf_base_dir.is_some() && roots.ext_gguf_base_dir.is_some() {
+        if roots.all_set() {
             return roots;
         }
         let mut candidates = vec![data_dir.join(".local-bench-env")];
@@ -367,12 +369,18 @@ impl ModelPathRoots {
         for env_path in candidates {
             if let Ok(raw) = fs::read_to_string(&env_path) {
                 roots.merge_dotenv(&raw);
-                if roots.gguf_base_dir.is_some() && roots.ext_gguf_base_dir.is_some() {
+                if roots.all_set() {
                     break;
                 }
             }
         }
         roots
+    }
+
+    fn all_set(&self) -> bool {
+        self.gguf_base_dir.is_some()
+            && self.ext_gguf_base_dir.is_some()
+            && self.vision_image_dir.is_some()
     }
 
     pub fn merge_dotenv(&mut self, contents: &str) {
@@ -396,6 +404,9 @@ impl ModelPathRoots {
                 }
                 "EXT_GGUF_BASE_DIR" if self.ext_gguf_base_dir.is_none() => {
                     self.ext_gguf_base_dir = Some(PathBuf::from(val));
+                }
+                "VISION_IMAGE_DIR" if self.vision_image_dir.is_none() => {
+                    self.vision_image_dir = Some(PathBuf::from(val));
                 }
                 _ => {}
             }
@@ -2194,7 +2205,10 @@ impl BenchmarkStore {
             } else {
                 "unknown"
             };
-            let fallback = if !j.display_name.is_empty() && source_kind == "ollama" {
+            let fallback = if !j.display_name.is_empty()
+                && !j.display_name.contains(' ')
+                && source_kind == "ollama"
+            {
                 j.display_name.as_str()
             } else {
                 j.model_slug.as_str()
@@ -2387,12 +2401,158 @@ impl BenchmarkStore {
         log_tail_lines: usize,
     ) -> Result<DashboardRunData> {
         let run_row = self.get_run(run_id)?;
-        let meta = self.get_suite_run_meta(run_id)?;
-        let jobs = self.get_suite_jobs(run_id)?;
-        let coding = self.get_coding_verifications(run_id)?;
+        let mut meta = self.get_suite_run_meta(run_id)?;
+        let mut jobs = self.get_suite_jobs(run_id)?;
+        let mut coding = self.get_coding_verifications(run_id)?;
         let if_summaries = self.get_if_eval_summaries(run_id)?;
         let trial_index = self.list_trial_index(run_id, 5000)?;
         let run_dir = data_dir.join("runs").join(run_id);
+
+        // Synthesize suite/coding views for pure-Rust GUI/CLI runs without master_progress.json
+        if jobs.is_empty() && !trial_index.is_empty() {
+            if let Ok(trials) = self.get_trials_for_run(run_id) {
+                let suite_label = run_row
+                    .as_ref()
+                    .map(|r| r.suite_name.clone())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "direct".into());
+                let agg = crate::metrics::aggregate_trials(&trials);
+                for (idx, a) in agg.iter().enumerate() {
+                    let suite = if a.harness_name == "direct" {
+                        suite_label.clone()
+                    } else {
+                        a.harness_name.clone()
+                    };
+                    let status = if a.trials_succeeded == a.trials_attempted && a.trials_attempted > 0 {
+                        "succeeded"
+                    } else if a.trials_succeeded > 0 {
+                        "partial"
+                    } else {
+                        "failed"
+                    };
+                    let wall_s: f64 = trials
+                        .iter()
+                        .filter(|t| {
+                            !t.is_warmup
+                                && t.engine == a.engine
+                                && t.model_id == a.model_id
+                                && t.config_name == a.config_name
+                                && t.harness_name == a.harness_name
+                        })
+                        .map(|t| t.metrics.e2e_duration_ms / 1000.0)
+                        .sum();
+                    let first_err = trials
+                        .iter()
+                        .find(|t| {
+                            !t.is_warmup
+                                && t.engine == a.engine
+                                && t.model_id == a.model_id
+                                && t.config_name == a.config_name
+                                && t.harness_name == a.harness_name
+                                && t.error_message.is_some()
+                        })
+                        .and_then(|t| t.error_message.clone())
+                        .unwrap_or_default();
+                    jobs.push(SuiteJobRecord {
+                        run_id: run_id.to_string(),
+                        job_key: format!(
+                            "{}|{}|{}|{}",
+                            a.model_id,
+                            a.engine.as_str(),
+                            a.config_name,
+                            a.harness_name
+                        ),
+                        model_slug: a.model_id.clone(),
+                        display_name: format!("{} ({})", a.model_id, a.config_name),
+                        tier: "gui_or_cli".into(),
+                        sort_order: idx,
+                        engine: a.engine.as_str().to_string(),
+                        suite,
+                        status: status.into(),
+                        wall_s,
+                        decode_tps: a.weighted_decode_tps,
+                        prefill_tps: a.weighted_prefill_tps,
+                        ttft_ms: a.mean_ttft_ms,
+                        cold_load_ms: a.cold_load_duration_ms,
+                        peak_vram_mib: a.peak_vram_mib,
+                        tok_per_joule: a.agg_tokens_per_joule,
+                        non_sel_vram_delta: a.non_selected_gpu_max_vram_delta_mib,
+                        trials_succeeded: a.trials_succeeded as u32,
+                        trials_attempted: a.trials_attempted as u32,
+                        fallback_no_draft: false,
+                        error_message: first_err,
+                        finished_at: run_row
+                            .as_ref()
+                            .and_then(|r| r.finished_at)
+                            .map(|t| t.to_rfc3339())
+                            .unwrap_or_default(),
+                    });
+                }
+
+                if coding.is_empty() {
+                    for t in trials.iter().filter(|t| !t.is_warmup && t.harness_name != "direct") {
+                        let has_html = t.files_created.iter().any(|f| {
+                            let lc = f.to_ascii_lowercase();
+                            lc == "index.html" || lc.ends_with("/index.html")
+                        });
+                        let rel_workspace = t
+                            .workspace_dir
+                            .strip_prefix(&run_dir)
+                            .map(|p| p.to_string_lossy().replace('\\', "/"))
+                            .unwrap_or_else(|_| t.workspace_dir.to_string_lossy().into_owned());
+                        let status = format!("{:?}", t.status).to_ascii_lowercase();
+                        coding.push(CodingVerificationRecord {
+                            run_id: run_id.to_string(),
+                            job_key: format!("{}|{}", t.model_id, t.prompt_id),
+                            harness: t.harness_name.clone(),
+                            model_slug: t.model_id.clone(),
+                            tier: "gui_or_cli".into(),
+                            sort_order: 0,
+                            engine: t.engine.as_str().to_string(),
+                            suite: t.prompt_id.clone(),
+                            status,
+                            wall_s: t.metrics.e2e_duration_ms / 1000.0,
+                            decode_tps: t.metrics.decode_tps,
+                            prefill_tps: t.metrics.prefill_tps,
+                            file_count: t.files_created.len(),
+                            has_html,
+                            js_syntax_ok: None,
+                            verify_script_ok: None,
+                            verify_summary: format!(
+                                "{} files | {}",
+                                t.files_created.len(),
+                                if has_html { "HTML_OK" } else { "NO_HTML" }
+                            ),
+                            rel_workspace,
+                            files: t.files_created.clone(),
+                        });
+                    }
+                }
+
+                if meta.is_none() && !jobs.is_empty() {
+                    meta = Some(SuiteRunMeta {
+                        run_id: run_id.to_string(),
+                        total_planned_jobs: jobs.len() as u32,
+                        created_at: run_row
+                            .as_ref()
+                            .map(|r| r.created_at.to_rfc3339())
+                            .unwrap_or_default(),
+                        updated_at: run_row
+                            .as_ref()
+                            .and_then(|r| r.finished_at)
+                            .map(|t| t.to_rfc3339())
+                            .unwrap_or_default(),
+                        target_gpu_name: run_row
+                            .as_ref()
+                            .and_then(|r| r.environment.gpus.first())
+                            .map(|g| g.name.clone())
+                            .unwrap_or_default(),
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+
         let run_env = load_run_env_details(&run_dir);
         let catalog = meta.as_ref().map(|m| m.catalog.as_slice()).unwrap_or(&[]);
         let model_paths = self.resolve_run_model_paths(data_dir, run_id, catalog, &jobs)?;
@@ -2831,5 +2991,9 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(cm.sampling_summary(), "T=0.6 · top_p=0.95 · top_k=20 · min_p=0.0");
+
+        let mut roots = ModelPathRoots::default();
+        roots.merge_dotenv("VISION_IMAGE_DIR=/tmp/photos\n");
+        assert_eq!(roots.vision_image_dir, Some(PathBuf::from("/tmp/photos")));
     }
 }

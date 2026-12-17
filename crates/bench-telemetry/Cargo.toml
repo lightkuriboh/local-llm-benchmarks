@@ -13,3 +13,6 @@ tracing.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
 nvml-wrapper.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
