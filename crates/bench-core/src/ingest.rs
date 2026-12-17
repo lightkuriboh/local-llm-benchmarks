@@ -37,6 +37,14 @@ pub struct CatalogModelInfo {
     #[serde(default)]
     pub source_kind: String,
     #[serde(default)]
+    pub ollama_tag: Option<String>,
+    #[serde(default)]
+    pub gguf_rel_path: Option<String>,
+    #[serde(default)]
+    pub mmproj_rel_path: Option<String>,
+    #[serde(default)]
+    pub draft_rel_path: Option<String>,
+    #[serde(default)]
     pub approx_vram_gb: Option<f64>,
     #[serde(default)]
     pub supports_vision: bool,
@@ -258,6 +266,183 @@ pub struct SyncReport {
     pub skipped_no_progress: bool,
 }
 
+/// Machine-local root directories for resolving relative GGUF paths (never hardcoded).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModelPathRoots {
+    pub gguf_base_dir: Option<PathBuf>,
+    pub ext_gguf_base_dir: Option<PathBuf>,
+}
+
+impl ModelPathRoots {
+    /// Discover `GGUF_BASE_DIR` and `EXT_GGUF_BASE_DIR` from environment variables first,
+    /// then `.local-bench-env` located under `data_dir`, `data_dir.parent()`, or `.`.
+    pub fn discover(data_dir: &Path) -> Self {
+        let mut roots = Self {
+            gguf_base_dir: non_empty_env_path("GGUF_BASE_DIR"),
+            ext_gguf_base_dir: non_empty_env_path("EXT_GGUF_BASE_DIR"),
+        };
+        if roots.gguf_base_dir.is_some() && roots.ext_gguf_base_dir.is_some() {
+            return roots;
+        }
+        let mut candidates = vec![data_dir.join(".local-bench-env")];
+        if let Some(parent) = data_dir.parent() {
+            if !parent.as_os_str().is_empty() {
+                candidates.push(parent.join(".local-bench-env"));
+            }
+        }
+        candidates.push(PathBuf::from(".local-bench-env"));
+        for env_path in candidates {
+            if let Ok(raw) = fs::read_to_string(&env_path) {
+                roots.merge_dotenv(&raw);
+                if roots.gguf_base_dir.is_some() && roots.ext_gguf_base_dir.is_some() {
+                    break;
+                }
+            }
+        }
+        roots
+    }
+
+    pub fn merge_dotenv(&mut self, contents: &str) {
+        for raw_line in contents.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let line = line.strip_prefix("export ").map(str::trim).unwrap_or(line);
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            let key = k.trim();
+            let val = strip_matching_quotes(v.trim());
+            if val.is_empty() {
+                continue;
+            }
+            match key {
+                "GGUF_BASE_DIR" if self.gguf_base_dir.is_none() => {
+                    self.gguf_base_dir = Some(PathBuf::from(val));
+                }
+                "EXT_GGUF_BASE_DIR" if self.ext_gguf_base_dir.is_none() => {
+                    self.ext_gguf_base_dir = Some(PathBuf::from(val));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub fn resolve_rel(&self, source_kind: &str, rel: &str) -> String {
+        let is_ext = source_kind == "ext_gguf";
+        let base = if is_ext {
+            self.ext_gguf_base_dir.as_deref()
+        } else {
+            self.gguf_base_dir.as_deref()
+        };
+        match base {
+            Some(dir) => dir.join(rel).to_string_lossy().into_owned(),
+            None if is_ext => format!("$EXT_GGUF_BASE_DIR/{}", rel),
+            None => format!("$GGUF_BASE_DIR/{}", rel),
+        }
+    }
+}
+
+fn non_empty_env_path(key: &str) -> Option<PathBuf> {
+    std::env::var(key)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+fn strip_matching_quotes(s: &str) -> &str {
+    if s.len() >= 2 {
+        let bytes = s.as_bytes();
+        if (bytes[0] == b'"' && bytes[s.len() - 1] == b'"')
+            || (bytes[0] == b'\'' && bytes[s.len() - 1] == b'\'')
+        {
+            return &s[1..s.len() - 1];
+        }
+    }
+    s
+}
+
+/// Normalize an Ollama tag, `ollama://` URI, or `/ollama/...` path into `/ollama/<tag>`.
+pub fn normalize_ollama_virtual_path(tag_or_uri: &str) -> String {
+    let trimmed = tag_or_uri.trim();
+    if let Some(rest) = trimmed.strip_prefix("ollama://") {
+        format!("/ollama/{}", rest.trim_start_matches('/'))
+    } else if let Some(rest) = trimmed.strip_prefix("/ollama/") {
+        format!("/ollama/{}", rest.trim_start_matches('/'))
+    } else {
+        format!("/ollama/{}", trimmed)
+    }
+}
+
+/// Format a model's displayable file path (returning `/ollama/<tag>` when the model lives only in Ollama).
+pub fn format_model_file_path(
+    source_kind: &str,
+    ollama_tag: Option<&str>,
+    gguf_rel_path: Option<&str>,
+    recipe_model_source: Option<&str>,
+    fallback_name: &str,
+    roots: &ModelPathRoots,
+) -> (String, bool) {
+    if let Some(src) = recipe_model_source.map(str::trim).filter(|s| !s.is_empty()) {
+        if src.starts_with("ollama://") || src.starts_with("/ollama/") {
+            if gguf_rel_path.is_none() {
+                return (normalize_ollama_virtual_path(src), true);
+            }
+        } else {
+            return (src.to_string(), false);
+        }
+    }
+    if let Some(rel) = gguf_rel_path.map(str::trim).filter(|s| !s.is_empty()) {
+        return (roots.resolve_rel(source_kind, rel), false);
+    }
+    if let Some(tag) = ollama_tag.map(str::trim).filter(|s| !s.is_empty()) {
+        return (normalize_ollama_virtual_path(tag), true);
+    }
+    if source_kind == "ollama_existing" || source_kind == "ollama" {
+        return (normalize_ollama_virtual_path(fallback_name), true);
+    }
+    (fallback_name.to_string(), false)
+}
+
+/// Resolved filesystem (or `/ollama/<tag>` virtual) path metadata for a single model.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModelPathInfo {
+    pub primary_path: String,
+    pub is_ollama_only: bool,
+    pub source_kind: String,
+    pub mmproj_path: Option<String>,
+    pub draft_path: Option<String>,
+    pub rel_path: Option<String>,
+}
+
+impl ModelPathInfo {
+    /// Returns the parent directory for a real local/external filesystem path (without performing disk `stat`).
+    /// Returns `None` for `/ollama/...` virtual paths or unresolved `$ENV_VAR/...` placeholders.
+    pub fn parent_dir(&self) -> Option<PathBuf> {
+        if self.is_ollama_only || self.primary_path.is_empty() || self.primary_path.starts_with('$') {
+            return None;
+        }
+        Path::new(&self.primary_path)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+    }
+
+    pub fn source_label(&self) -> &'static str {
+        if self.is_ollama_only {
+            "Ollama"
+        } else {
+            match self.source_kind.as_str() {
+                "local_gguf" => "Local GGUF",
+                "ext_gguf" => "External HDD",
+                _ => "File",
+            }
+        }
+    }
+}
+
 /// Immutable snapshot passed from background worker to the `egui` dashboard.
 #[derive(Debug, Clone, Default)]
 pub struct DashboardRunData {
@@ -269,8 +454,22 @@ pub struct DashboardRunData {
     pub coding: Vec<CodingVerificationRecord>,
     pub if_summaries: Vec<IfEvalSummaryRecord>,
     pub trial_index: Vec<TrialIndexRow>,
+    pub model_paths: BTreeMap<String, ModelPathInfo>,
     pub log_tail: Vec<String>,
     pub loaded_at_utc: String,
+}
+
+impl DashboardRunData {
+    pub fn model_path_info(&self, slug: &str) -> Option<&ModelPathInfo> {
+        self.model_paths.get(slug)
+    }
+
+    pub fn model_path_display(&self, slug: &str) -> &str {
+        self.model_paths
+            .get(slug)
+            .map(|p| p.primary_path.as_str())
+            .unwrap_or("-")
+    }
 }
 
 // --- Raw orchestrator JSON deserialization types ---
@@ -1351,6 +1550,207 @@ impl BenchmarkStore {
         Ok(out)
     }
 
+    /// Resolve the displayable file path (or `/ollama/<tag>` virtual path for Ollama-only models)
+    /// for every model in `run_id`, combining catalog metadata, recorded `trial_results.recipe_json`,
+    /// and local `GGUF_BASE_DIR` / `EXT_GGUF_BASE_DIR` roots (from env or `.local-bench-env`).
+    pub fn resolve_run_model_paths(
+        &self,
+        data_dir: &Path,
+        run_id: &str,
+        catalog: &[CatalogModelInfo],
+        jobs: &[SuiteJobRecord],
+    ) -> Result<BTreeMap<String, ModelPathInfo>> {
+        let roots = ModelPathRoots::discover(data_dir);
+        #[derive(Default)]
+        struct RecipePaths {
+            engine: String,
+            model_source: Option<String>,
+            mmproj_path: Option<String>,
+            draft_path: Option<String>,
+        }
+        let mut recipe_by_model: HashMap<String, RecipePaths> = HashMap::new();
+        {
+            let conn = self.lock_conn()?;
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT model_id, engine,
+                        json_extract(recipe_json, '$.model_source'),
+                        json_extract(recipe_json, '$.mmproj_path'),
+                        json_extract(recipe_json, '$.spec_draft_model')
+                 FROM trial_results
+                 WHERE run_id = ?1",
+            )?;
+            let rows = stmt.query_map(params![run_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                ))
+            })?;
+            for r in rows {
+                let (model_id, engine, src, mm, dr) = r?;
+                let src_is_file = src
+                    .as_deref()
+                    .map(|s| !s.trim().is_empty() && !s.starts_with("ollama://"))
+                    .unwrap_or(false);
+                let entry = recipe_by_model.entry(model_id).or_default();
+                let cur_is_file = entry
+                    .model_source
+                    .as_deref()
+                    .map(|s| !s.trim().is_empty() && !s.starts_with("ollama://"))
+                    .unwrap_or(false);
+                if src_is_file && !cur_is_file {
+                    entry.engine = engine;
+                    entry.model_source = src;
+                } else if entry.model_source.is_none() {
+                    if src.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+                        entry.model_source = src;
+                    }
+                    if entry.engine.is_empty() {
+                        entry.engine = engine;
+                    }
+                }
+                if entry.mmproj_path.is_none()
+                    && mm.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false)
+                {
+                    entry.mmproj_path = mm;
+                }
+                if entry.draft_path.is_none()
+                    && dr.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false)
+                {
+                    entry.draft_path = dr;
+                }
+            }
+        }
+
+        let mut out: BTreeMap<String, ModelPathInfo> = BTreeMap::new();
+        let mut known_model_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+        for m in catalog {
+            known_model_ids.insert(m.slug.clone());
+            if let Some(tag) = m.ollama_tag.as_deref() {
+                known_model_ids.insert(tag.to_string());
+            }
+            let rec = recipe_by_model
+                .get(&m.slug)
+                .or_else(|| m.ollama_tag.as_deref().and_then(|t| recipe_by_model.get(t)));
+            let (primary_path, is_ollama_only) = format_model_file_path(
+                &m.source_kind,
+                m.ollama_tag.as_deref(),
+                m.gguf_rel_path.as_deref(),
+                rec.and_then(|r| r.model_source.as_deref()),
+                &m.slug,
+                &roots,
+            );
+            let mmproj_path = rec
+                .and_then(|r| r.mmproj_path.clone())
+                .or_else(|| {
+                    m.mmproj_rel_path
+                        .as_deref()
+                        .map(|rel| roots.resolve_rel(&m.source_kind, rel))
+                });
+            let draft_path = rec
+                .and_then(|r| r.draft_path.clone())
+                .or_else(|| {
+                    m.draft_rel_path
+                        .as_deref()
+                        .map(|rel| roots.resolve_rel(&m.source_kind, rel))
+                });
+            out.insert(
+                m.slug.clone(),
+                ModelPathInfo {
+                    primary_path,
+                    is_ollama_only,
+                    source_kind: m.source_kind.clone(),
+                    mmproj_path,
+                    draft_path,
+                    rel_path: m.gguf_rel_path.clone(),
+                },
+            );
+        }
+
+        // Cover any suite_jobs model_slugs absent from catalog (e.g., partial/legacy meta)
+        for j in jobs {
+            if out.contains_key(&j.model_slug) {
+                continue;
+            }
+            let rec = recipe_by_model
+                .get(&j.model_slug)
+                .or_else(|| recipe_by_model.get(&j.display_name));
+            let source_kind = if rec
+                .and_then(|r| r.model_source.as_deref())
+                .map(|s| !s.starts_with("ollama://") && !s.is_empty())
+                .unwrap_or(false)
+            {
+                "local_gguf"
+            } else if j.engine == "ollama" {
+                "ollama"
+            } else {
+                "unknown"
+            };
+            let fallback = if !j.display_name.is_empty() && source_kind == "ollama" {
+                j.display_name.as_str()
+            } else {
+                j.model_slug.as_str()
+            };
+            let (primary_path, is_ollama_only) = format_model_file_path(
+                source_kind,
+                None,
+                None,
+                rec.and_then(|r| r.model_source.as_deref()),
+                fallback,
+                &roots,
+            );
+            out.insert(
+                j.model_slug.clone(),
+                ModelPathInfo {
+                    primary_path,
+                    is_ollama_only,
+                    source_kind: source_kind.to_string(),
+                    mmproj_path: rec.and_then(|r| r.mmproj_path.clone()),
+                    draft_path: rec.and_then(|r| r.draft_path.clone()),
+                    rel_path: None,
+                },
+            );
+        }
+
+        // Standalone CLI runs with no catalog and no suite_jobs
+        if catalog.is_empty() && jobs.is_empty() {
+            for (model_id, rec) in recipe_by_model {
+                if known_model_ids.contains(&model_id) {
+                    continue;
+                }
+                let source_kind = if rec.engine == "ollama" {
+                    "ollama"
+                } else {
+                    "local_gguf"
+                };
+                let (primary_path, is_ollama_only) = format_model_file_path(
+                    source_kind,
+                    None,
+                    None,
+                    rec.model_source.as_deref(),
+                    &model_id,
+                    &roots,
+                );
+                out.insert(
+                    model_id,
+                    ModelPathInfo {
+                        primary_path,
+                        is_ollama_only,
+                        source_kind: source_kind.to_string(),
+                        mmproj_path: rec.mmproj_path,
+                        draft_path: rec.draft_path,
+                        rel_path: None,
+                    },
+                );
+            }
+        }
+
+        Ok(out)
+    }
+
     /// Load a complete dashboard snapshot for `run_id` using lightweight SQL queries plus log tail.
     pub fn load_dashboard_snapshot(
         &self,
@@ -1364,6 +1764,8 @@ impl BenchmarkStore {
         let coding = self.get_coding_verifications(run_id)?;
         let if_summaries = self.get_if_eval_summaries(run_id)?;
         let trial_index = self.list_trial_index(run_id, 5000)?;
+        let catalog = meta.as_ref().map(|m| m.catalog.as_slice()).unwrap_or(&[]);
+        let model_paths = self.resolve_run_model_paths(data_dir, run_id, catalog, &jobs)?;
         let run_dir = data_dir.join("runs").join(run_id);
         let log_tail = read_log_tail(&run_dir.join("master.log"), log_tail_lines);
         Ok(DashboardRunData {
@@ -1375,6 +1777,7 @@ impl BenchmarkStore {
             coding,
             if_summaries,
             trial_index,
+            model_paths,
             log_tail,
             loaded_at_utc: Utc::now().format("%H:%M:%S UTC").to_string(),
         })
@@ -1584,6 +1987,148 @@ mod tests {
         let rep = sync_run_dir_to_store(&store, &empty_run).unwrap();
         assert!(rep.skipped_no_progress);
         assert_eq!(rep.jobs_upserted, 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_model_file_path_resolution_and_dotenv() {
+        assert_eq!(
+            normalize_ollama_virtual_path("phi4:mini-q4"),
+            "/ollama/phi4:mini-q4"
+        );
+        assert_eq!(
+            normalize_ollama_virtual_path("ollama://gemma4:e2b"),
+            "/ollama/gemma4:e2b"
+        );
+        assert_eq!(
+            normalize_ollama_virtual_path("/ollama/qwen3:8b"),
+            "/ollama/qwen3:8b"
+        );
+
+        let mut roots = ModelPathRoots::default();
+        roots.merge_dotenv(
+            "# comment\nexport GGUF_BASE_DIR=\"/srv/models/gguf\"\nEXT_GGUF_BASE_DIR='/mnt/ext/gguf'\n",
+        );
+        assert_eq!(roots.gguf_base_dir, Some(PathBuf::from("/srv/models/gguf")));
+        assert_eq!(roots.ext_gguf_base_dir, Some(PathBuf::from("/mnt/ext/gguf")));
+
+        // Ollama-only -> /ollama/<tag>
+        let (p, is_ol) = format_model_file_path(
+            "ollama_existing",
+            Some("phi4:mini-q4"),
+            None,
+            Some("ollama://phi4:mini-q4"),
+            "phi4-mini-q4",
+            &roots,
+        );
+        assert_eq!(p, "/ollama/phi4:mini-q4");
+        assert!(is_ol);
+
+        // Local GGUF with exact recipe_json path wins over roots
+        let (p, is_ol) = format_model_file_path(
+            "local_gguf",
+            None,
+            Some("uncensored/a.gguf"),
+            Some("/custom/recorded/a.gguf"),
+            "model-a",
+            &roots,
+        );
+        assert_eq!(p, "/custom/recorded/a.gguf");
+        assert!(!is_ol);
+
+        // Local GGUF without recipe_json uses GGUF_BASE_DIR
+        let (p, is_ol) = format_model_file_path(
+            "local_gguf",
+            None,
+            Some("uncensored/a.gguf"),
+            None,
+            "model-a",
+            &roots,
+        );
+        assert_eq!(p, "/srv/models/gguf/uncensored/a.gguf");
+        assert!(!is_ol);
+
+        // External HDD GGUF uses EXT_GGUF_BASE_DIR
+        let (p, is_ol) = format_model_file_path(
+            "ext_gguf",
+            None,
+            Some("uncensored/b.gguf"),
+            None,
+            "model-b",
+            &roots,
+        );
+        assert_eq!(p, "/mnt/ext/gguf/uncensored/b.gguf");
+        assert!(!is_ol);
+
+        // Without roots, falls back to clean env placeholder
+        let empty = ModelPathRoots::default();
+        let (p, is_ol) = format_model_file_path(
+            "ext_gguf",
+            None,
+            Some("uncensored/b.gguf"),
+            None,
+            "model-b",
+            &empty,
+        );
+        assert_eq!(p, "$EXT_GGUF_BASE_DIR/uncensored/b.gguf");
+        assert!(!is_ol);
+        let info = ModelPathInfo {
+            primary_path: p,
+            is_ollama_only: false,
+            source_kind: "ext_gguf".into(),
+            ..Default::default()
+        };
+        assert_eq!(info.parent_dir(), None);
+
+        // Sync + resolve roundtrip with .local-bench-env and catalog fields
+        let root = temp_dir("model_paths");
+        let data_dir = root.join("benchmark-outputs");
+        let run_dir = data_dir.join("runs/r1");
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::write(
+            root.join(".local-bench-env"),
+            "GGUF_BASE_DIR=/tmp/fake_nvme\nEXT_GGUF_BASE_DIR=/tmp/fake_ext\n",
+        )
+        .unwrap();
+        fs::write(
+            run_dir.join("reproducibility_master.json"),
+            r#"{
+              "models": [
+                { "slug": "ol-only", "source_kind": "ollama_existing", "ollama_tag": "phi4:mini-q4", "tier": "tier1_standard" },
+                { "slug": "nvme-m", "source_kind": "local_gguf", "gguf_rel_path": "dir/m.gguf", "mmproj_rel_path": "dir/mm.gguf", "draft_rel_path": "dir/dr.gguf", "tier": "tier2_custom" },
+                { "slug": "ext-m", "source_kind": "ext_gguf", "gguf_rel_path": "dir/e.gguf", "tier": "tier3_ext_default" }
+              ]
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            run_dir.join("master_progress.json"),
+            r#"{ "run_id": "r1", "total_planned_jobs": 0, "jobs": {} }"#,
+        )
+        .unwrap();
+        let store = BenchmarkStore::open(data_dir.join("benchmarks.db")).unwrap();
+        sync_run_dir_to_store(&store, &run_dir).unwrap();
+        let snap = store.load_dashboard_snapshot(&data_dir, "r1", 10).unwrap();
+        assert_eq!(snap.model_path_display("ol-only"), "/ollama/phi4:mini-q4");
+        assert!(snap.model_path_info("ol-only").unwrap().is_ollama_only);
+        assert_eq!(snap.model_path_info("ol-only").unwrap().parent_dir(), None);
+        assert_eq!(
+            snap.model_path_display("nvme-m"),
+            "/tmp/fake_nvme/dir/m.gguf"
+        );
+        assert_eq!(
+            snap.model_path_info("nvme-m").unwrap().mmproj_path.as_deref(),
+            Some("/tmp/fake_nvme/dir/mm.gguf")
+        );
+        assert_eq!(
+            snap.model_path_info("nvme-m").unwrap().draft_path.as_deref(),
+            Some("/tmp/fake_nvme/dir/dr.gguf")
+        );
+        assert_eq!(
+            snap.model_path_info("nvme-m").unwrap().parent_dir(),
+            Some(PathBuf::from("/tmp/fake_nvme/dir"))
+        );
+        assert_eq!(snap.model_path_display("ext-m"), "/tmp/fake_ext/dir/e.gguf");
         let _ = fs::remove_dir_all(&root);
     }
 }
