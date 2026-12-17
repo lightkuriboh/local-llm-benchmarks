@@ -61,7 +61,6 @@ struct ModelRow {
     order: usize,
     slug: String,
     display_name: String,
-    tier: String,
     architecture: String,
     quantization: String,
     approx_vram_gb: Option<f64>,
@@ -98,7 +97,6 @@ pub fn show(app: &mut DashboardApp, ui: &mut egui::Ui) {
                 } else {
                     m.display_name.clone()
                 },
-                tier: m.tier.clone(),
                 architecture: m.architecture.clone(),
                 quantization: m.quantization.clone(),
                 approx_vram_gb: m.approx_vram_gb,
@@ -123,7 +121,6 @@ pub fn show(app: &mut DashboardApp, ui: &mut egui::Ui) {
             order: all_rows.len() + 1,
             slug: slug.clone(),
             display_name: slug.clone(),
-            tier: "unknown".into(),
             architecture: String::new(),
             quantization: String::new(),
             approx_vram_gb: None,
@@ -132,11 +129,6 @@ pub fn show(app: &mut DashboardApp, ui: &mut egui::Ui) {
             path_info: info.clone(),
             catalog: None,
         });
-    }
-
-    let mut tiers = BTreeSet::new();
-    for r in &all_rows {
-        tiers.insert(r.tier.clone());
     }
 
     let ollama_cnt = all_rows.iter().filter(|r| r.path_info.is_ollama_only).count();
@@ -165,23 +157,6 @@ pub fn show(app: &mut DashboardApp, ui: &mut egui::Ui) {
                     }
                 });
 
-            egui::ComboBox::from_id_salt("mod_tier")
-                .selected_text(if app.mod_filter_tier == "all" {
-                    "Tier: all".to_string()
-                } else {
-                    format!("Tier: {}", theme::tier_label(&app.mod_filter_tier))
-                })
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut app.mod_filter_tier, "all".into(), "All tiers");
-                    for t in &tiers {
-                        ui.selectable_value(
-                            &mut app.mod_filter_tier,
-                            t.clone(),
-                            theme::tier_label(t),
-                        );
-                    }
-                });
-
             ui.add(
                 egui::TextEdit::singleline(&mut app.mod_search)
                     .hint_text("Search model, config, or path...")
@@ -206,7 +181,6 @@ pub fn show(app: &mut DashboardApp, ui: &mut egui::Ui) {
         .iter()
         .filter(|r| {
             app.mod_filter_source.matches(&r.path_info)
-                && (app.mod_filter_tier == "all" || r.tier == app.mod_filter_tier)
                 && (q.is_empty()
                     || r.slug.to_ascii_lowercase().contains(&q)
                     || r.display_name.to_ascii_lowercase().contains(&q)
@@ -245,7 +219,6 @@ pub fn show(app: &mut DashboardApp, ui: &mut egui::Ui) {
                         .column(Column::initial(30.0))
                         .column(Column::initial(220.0))
                         .column(Column::initial(88.0))
-                        .column(Column::initial(112.0))
                         .column(Column::initial(60.0))
                         .column(Column::initial(42.0))
                         .column(Column::initial(145.0))
@@ -256,7 +229,6 @@ pub fn show(app: &mut DashboardApp, ui: &mut egui::Ui) {
                                 "#",
                                 "Model",
                                 "Source",
-                                "Tier",
                                 "Quant",
                                 "GiB",
                                 "Run Config",
@@ -298,13 +270,6 @@ pub fn show(app: &mut DashboardApp, ui: &mut egui::Ui) {
                                         ui,
                                         r.path_info.source_label(),
                                         theme::source_color(&r.path_info),
-                                    );
-                                });
-                                row.col(|ui| {
-                                    ui.label(
-                                        RichText::new(theme::tier_label(&r.tier))
-                                            .small()
-                                            .color(TEXT_MUTED),
                                     );
                                 });
                                 row.col(|ui| {

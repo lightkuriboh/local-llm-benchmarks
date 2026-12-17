@@ -191,10 +191,10 @@ pub fn show(app: &mut DashboardApp, ui: &mut egui::Ui) {
 
             ui.add_space(10.0);
 
-            // 2. Overall & per-tier progress breakdown
+            // 2. Overall & per-suite progress breakdown
             theme::card_frame().show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.strong("Run Progress & Tier Breakdown");
+                    ui.strong("Run Progress & Suite Breakdown");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
                             RichText::new(format!(
@@ -229,27 +229,17 @@ pub fn show(app: &mut DashboardApp, ui: &mut egui::Ui) {
                         }),
                 );
 
-                // Count per-tier stats
+                // Count per-suite stats
                 #[derive(Default)]
-                struct TierCounts {
+                struct SuiteCounts {
                     ok: usize,
                     part: usize,
                     fail: usize,
                     skip: usize,
-                    planned: usize,
                 }
-                let mut tier_counts: BTreeMap<(usize, String), TierCounts> = BTreeMap::new();
-                if let Some(meta) = &snap.meta {
-                    for m in &meta.catalog {
-                        let suites_per_engine = if m.supports_vision { 5 } else { 4 };
-                        let planned = m.engines.len() * suites_per_engine;
-                        let key = (theme::tier_rank(&m.tier), m.tier.clone());
-                        tier_counts.entry(key).or_default().planned += planned;
-                    }
-                }
+                let mut suite_counts: BTreeMap<String, SuiteCounts> = BTreeMap::new();
                 for j in &snap.jobs {
-                    let key = (theme::tier_rank(&j.tier), j.tier.clone());
-                    let entry = tier_counts.entry(key).or_default();
+                    let entry = suite_counts.entry(j.suite.clone()).or_default();
                     match j.status.as_str() {
                         "succeeded" => entry.ok += 1,
                         "partial" => entry.part += 1,
@@ -259,44 +249,39 @@ pub fn show(app: &mut DashboardApp, ui: &mut egui::Ui) {
                     }
                 }
 
-                if !tier_counts.is_empty() {
+                if !suite_counts.is_empty() {
                     ui.add_space(8.0);
-                    egui::Grid::new("tier_progress_grid")
+                    egui::Grid::new("suite_progress_grid")
                         .num_columns(3)
                         .spacing([12.0, 6.0])
                         .striped(false)
                         .show(ui, |ui| {
-                            for ((_, tier), tc) in tier_counts {
-                                let TierCounts {
+                            for (suite, sc) in suite_counts {
+                                let SuiteCounts {
                                     ok,
                                     part,
                                     fail,
                                     skip,
-                                    planned,
-                                } = tc;
+                                } = sc;
                                 let done = ok + part + fail + skip;
-                                let denom = planned.max(done).max(1);
-                                let f = (done as f32 / denom as f32).clamp(0.0, 1.0);
-                                ui.label(
-                                    RichText::new(theme::tier_label(&tier))
-                                        .strong()
-                                        .small(),
-                                );
+                                let denom = done.max(1);
+                                let f = (ok as f32 / denom as f32).clamp(0.0, 1.0);
+                                ui.label(RichText::new(&suite).strong().small());
                                 ui.add(
                                     egui::ProgressBar::new(f)
                                         .desired_width(280.0)
                                         .desired_height(13.0)
-                                        .fill(if done >= denom && fail == 0 {
+                                        .fill(if fail == 0 && part == 0 && skip == 0 {
                                             ACCENT_GREEN
-                                        } else if fail > 0 && done >= denom {
-                                            ACCENT_AMBER
+                                        } else if ok == 0 && part == 0 && fail > 0 {
+                                            ACCENT_RED
                                         } else {
-                                            ACCENT_CYAN
+                                            ACCENT_AMBER
                                         }),
                                 );
                                 ui.horizontal(|ui| {
                                     ui.label(
-                                        RichText::new(format!("{}/{}", done, denom))
+                                        RichText::new(format!("{}/{}", ok, done))
                                             .small()
                                             .monospace(),
                                     );

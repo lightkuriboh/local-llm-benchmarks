@@ -177,30 +177,6 @@ pub fn kpi_card(
     });
 }
 
-pub fn tier_label(tier: &str) -> &str {
-    match tier {
-        "tier1_standard" => "Tier 1 · Standard",
-        "tier2_default" => "Tier 2a · Default",
-        "tier2_custom" => "Tier 2b · Custom",
-        "tier3_ext_default" => "Tier 3a · Ext HDD Default",
-        "tier3_ext_custom" => "Tier 3b · Ext HDD Custom",
-        "gui_or_cli" => "GUI / CLI Run",
-        "unknown" | "" => "Other / Unclassified",
-        other => other,
-    }
-}
-
-pub fn tier_rank(tier: &str) -> usize {
-    match tier {
-        "tier1_standard" => 0,
-        "tier2_default" => 1,
-        "tier2_custom" => 2,
-        "tier3_ext_default" => 3,
-        "tier3_ext_custom" => 4,
-        _ => 9,
-    }
-}
-
 pub fn engine_color(engine: &str) -> Color32 {
     match engine {
         "llamacpp" => ACCENT_CYAN,

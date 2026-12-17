@@ -71,12 +71,10 @@ pub fn show(app: &mut DashboardApp, ui: &mut egui::Ui) {
     let snap = &app.snapshot;
 
     // Collect distinct filter choices
-    let mut tiers: BTreeSet<String> = BTreeSet::new();
     let mut engines: BTreeSet<String> = BTreeSet::new();
     let mut suites: BTreeSet<String> = BTreeSet::new();
     let mut statuses: BTreeSet<String> = BTreeSet::new();
     for j in &snap.jobs {
-        tiers.insert(j.tier.clone());
         engines.insert(j.engine.clone());
         suites.insert(j.suite.clone());
         statuses.insert(j.status.clone());
@@ -105,23 +103,6 @@ pub fn show(app: &mut DashboardApp, ui: &mut egui::Ui) {
                     }
                 });
 
-            egui::ComboBox::from_id_salt("an_tier")
-                .selected_text(if app.an_filter_tier == "all" {
-                    "Tier: all".to_string()
-                } else {
-                    format!("Tier: {}", theme::tier_label(&app.an_filter_tier))
-                })
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut app.an_filter_tier, "all".into(), "All tiers");
-                    for t in &tiers {
-                        ui.selectable_value(
-                            &mut app.an_filter_tier,
-                            t.clone(),
-                            theme::tier_label(t),
-                        );
-                    }
-                });
-
             egui::ComboBox::from_id_salt("an_status")
                 .selected_text(format!("Status: {}", app.an_filter_status))
                 .show_ui(ui, |ui| {
@@ -146,7 +127,6 @@ pub fn show(app: &mut DashboardApp, ui: &mut egui::Ui) {
         .filter(|j| {
             (app.an_filter_suite == "all" || j.suite == app.an_filter_suite)
                 && (app.an_filter_engine == "all" || j.engine == app.an_filter_engine)
-                && (app.an_filter_tier == "all" || j.tier == app.an_filter_tier)
                 && (app.an_filter_status == "all" || j.status == app.an_filter_status)
                 && (search_lc.is_empty()
                     || j.model_slug.to_ascii_lowercase().contains(&search_lc)
@@ -367,7 +347,6 @@ pub fn show(app: &mut DashboardApp, ui: &mut egui::Ui) {
                                 .column(Column::initial(64.0))
                                 .column(Column::initial(86.0))
                                 .column(Column::initial(68.0))
-                                .column(Column::initial(118.0))
                                 .column(Column::initial(48.0))
                                 .column(Column::remainder().at_least(240.0))
                                 .header(24.0, |mut h| {
@@ -386,9 +365,6 @@ pub fn show(app: &mut DashboardApp, ui: &mut egui::Ui) {
                                         ui.strong("Other ΔVRAM");
                                     });
                                     sort_hdr(&mut h, "Wall", AnalyticsSortCol::Wall, &mut app.an_sort_col, &mut app.an_sort_desc);
-                                    h.col(|ui| {
-                                        ui.strong("Tier");
-                                    });
                                     h.col(|ui| {
                                         ui.strong("Cfg");
                                     });
@@ -528,13 +504,6 @@ pub fn show(app: &mut DashboardApp, ui: &mut egui::Ui) {
                                                 RichText::new(theme::fmt_duration(j.wall_s))
                                                     .small()
                                                     .monospace(),
-                                            );
-                                        });
-                                        row.col(|ui| {
-                                            ui.label(
-                                                RichText::new(theme::tier_label(&j.tier))
-                                                    .small()
-                                                    .color(TEXT_MUTED),
                                             );
                                         });
                                         row.col(|ui| {

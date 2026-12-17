@@ -40,10 +40,8 @@ pub enum IfVerdictFilter {
 
 pub fn show(app: &mut DashboardApp, ui: &mut egui::Ui) {
     // 1. Filters & leaderboard
-    let mut tiers = BTreeSet::new();
     let mut engines = BTreeSet::new();
     for s in &app.snapshot.if_summaries {
-        tiers.insert(s.tier.clone());
         engines.insert(s.engine.clone());
     }
 
@@ -57,22 +55,6 @@ pub fn show(app: &mut DashboardApp, ui: &mut egui::Ui) {
                     ui.selectable_value(&mut app.if_filter_engine, "all".into(), "All engines");
                     for e in &engines {
                         ui.selectable_value(&mut app.if_filter_engine, e.clone(), e);
-                    }
-                });
-            egui::ComboBox::from_id_salt("if_tier")
-                .selected_text(if app.if_filter_tier == "all" {
-                    "Tier: all".to_string()
-                } else {
-                    format!("Tier: {}", theme::tier_label(&app.if_filter_tier))
-                })
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut app.if_filter_tier, "all".into(), "All tiers");
-                    for t in &tiers {
-                        ui.selectable_value(
-                            &mut app.if_filter_tier,
-                            t.clone(),
-                            theme::tier_label(t),
-                        );
                     }
                 });
             ui.add(
@@ -90,7 +72,6 @@ pub fn show(app: &mut DashboardApp, ui: &mut egui::Ui) {
         .iter()
         .filter(|s| {
             (app.if_filter_engine == "all" || s.engine == app.if_filter_engine)
-                && (app.if_filter_tier == "all" || s.tier == app.if_filter_tier)
                 && (search_lc.is_empty() || s.model_slug.to_ascii_lowercase().contains(&search_lc))
         })
         .cloned()
