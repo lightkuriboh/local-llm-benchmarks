@@ -533,9 +533,9 @@ pub fn show(app: &mut DashboardApp, ui: &mut egui::Ui) {
                     // CLI Trigger Commands (read-only monitoring-first helper)
                     theme::card_frame().show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.strong("CLI Trigger & Sync Commands");
+                            ui.strong("CLI Reference Commands");
                             ui.label(
-                                RichText::new("(runs stay CLI-triggered)")
+                                RichText::new("(or launch directly from Run Setup)")
                                     .small()
                                     .color(TEXT_MUTED),
                             );

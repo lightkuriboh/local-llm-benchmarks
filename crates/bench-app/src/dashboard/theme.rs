@@ -184,6 +184,7 @@ pub fn tier_label(tier: &str) -> &str {
         "tier2_custom" => "Tier 2b · Custom",
         "tier3_ext_default" => "Tier 3a · Ext HDD Default",
         "tier3_ext_custom" => "Tier 3b · Ext HDD Custom",
+        "gui_or_cli" => "GUI / CLI Run",
         "unknown" | "" => "Other / Unclassified",
         other => other,
     }
@@ -304,4 +305,170 @@ pub fn model_path_tooltip(info: &ModelPathInfo) -> String {
         out.push_str(&format!("\ndraft: {}", dr));
     }
     out
+}
+
+/// Generate a crisp 64x64 RGBA window/taskbar icon matching `assets/icons/llm-bench-dashboard.svg`
+/// (pure Rust SDF, zero external image decoding crates).
+pub fn app_window_icon() -> egui::IconData {
+    const N: u32 = 64;
+    let scale = 256.0_f32 / (N as f32);
+    let mut rgba = Vec::with_capacity((N * N * 4) as usize);
+
+    let clamp01 = |v: f32| v.clamp(0.0, 1.0);
+    let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+    let blend = |dst: [f32; 3], src: [f32; 3], a: f32| -> [f32; 3] {
+        [
+            lerp(dst[0], src[0], a),
+            lerp(dst[1], src[1], a),
+            lerp(dst[2], src[2], a),
+        ]
+    };
+    let sd_rbox = |px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32| -> f32 {
+        let dx = (px - cx).abs() - hx + r;
+        let dy = (py - cy).abs() - hy + r;
+        dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - r
+    };
+
+    let a_start = (172.0_f32 - 128.0).atan2(56.0 - 128.0);
+    let a_end = (172.0_f32 - 128.0).atan2(200.0 - 128.0);
+    let bolt = [
+        (138.0_f32, 70.0_f32),
+        (100.0, 126.0),
+        (125.0, 126.0),
+        (116.0, 162.0),
+        (158.0, 108.0),
+        (132.0, 108.0),
+    ];
+    let bars = [
+        (86.0, 192.0, 8.0, 12.0, [56.0, 189.0, 248.0]),
+        (112.0, 186.0, 8.0, 18.0, [79.0, 156.0, 249.0]),
+        (138.0, 180.0, 8.0, 24.0, [74.0, 222.0, 128.0]),
+        (164.0, 184.0, 8.0, 20.0, [251.0, 191.0, 36.0]),
+    ];
+
+    for y in 0..N {
+        let py = (y as f32 + 0.5) * scale;
+        for x in 0..N {
+            let px = (x as f32 + 0.5) * scale;
+            let db = sd_rbox(px, py, 128.0, 128.0, 116.0, 116.0, 52.0);
+            let outer_a = clamp01(0.5 - (db - 3.0) / scale);
+            if outer_a <= 0.0 {
+                rgba.extend_from_slice(&[0, 0, 0, 0]);
+                continue;
+            }
+            let tbg = clamp01((px + py) / 512.0);
+            let mut col = [lerp(23.0, 11.0, tbg), lerp(29.0, 15.0, tbg), lerp(41.0, 23.0, tbg)];
+            let border_a = clamp01(0.5 - (db.abs() - 3.5) / scale);
+            col = blend(col, [51.0, 65.0, 85.0], border_a);
+
+            // Gradient gauge arc
+            let dx = px - 128.0;
+            let dy = py - 128.0;
+            let ang = dy.atan2(dx);
+            let da = if ang > a_end && ang < a_start {
+                let d1 = (px - (128.0 + 84.0 * a_start.cos())).hypot(py - (128.0 + 84.0 * a_start.sin()));
+                let d2 = (px - (128.0 + 84.0 * a_end.cos())).hypot(py - (128.0 + 84.0 * a_end.sin()));
+                d1.min(d2) - 8.5
+            } else {
+                (dx.hypot(dy) - 84.0).abs() - 8.5
+            };
+            if da < scale {
+                let tx = clamp01((px - 44.0) / 168.0);
+                let ac = if tx < 0.55 {
+                    blend([56.0, 189.0, 248.0], [74.0, 222.0, 128.0], tx / 0.55)
+                } else {
+                    blend([74.0, 222.0, 128.0], [251.0, 191.0, 36.0], (tx - 0.55) / 0.45)
+                };
+                col = blend(col, ac, clamp01(0.5 - da / scale));
+            }
+
+            // Throughput bars
+            for &(cx, cy, hx, hy, bc) in &bars {
+                let dr = sd_rbox(px, py, cx, cy, hx, hy, 4.0);
+                col = blend(col, bc, clamp01(0.5 - dr / scale));
+            }
+
+            // Center lightning bolt
+            let mut inside = false;
+            let mut d2 = f32::MAX;
+            let mut j = bolt.len() - 1;
+            for i in 0..bolt.len() {
+                let (xi, yi) = bolt[i];
+                let (xj, yj) = bolt[j];
+                let (ex, ey) = (xj - xi, yj - yi);
+                let (wx, wy) = (px - xi, py - yi);
+                let t = clamp01((wx * ex + wy * ey) / (ex * ex + ey * ey).max(1e-6));
+                let (bx, by) = (wx - ex * t, wy - ey * t);
+                d2 = d2.min(bx * bx + by * by);
+                if ((yi > py) != (yj > py)) && (px < (xj - xi) * (py - yi) / (yj - yi) + xi) {
+                    inside = !inside;
+                }
+                j = i;
+            }
+            let dl = if inside { -d2.sqrt() } else { d2.sqrt() };
+            if dl < scale {
+                let ty = clamp01((py - 70.0) / 92.0);
+                let bc = blend([253.0, 230.0, 138.0], [245.0, 158.0, 11.0], ty);
+                col = blend(col, bc, clamp01(0.5 - dl / scale));
+            }
+
+            rgba.push(col[0].round() as u8);
+            rgba.push(col[1].round() as u8);
+            rgba.push(col[2].round() as u8);
+            rgba.push((outer_a * 255.0).round() as u8);
+        }
+    }
+
+    egui::IconData {
+        rgba,
+        width: N,
+        height: N,
+    }
+}
+
+/// Optional native Linux file/folder picker using `zenity` or `kdialog` (no extra crates).
+pub fn pick_path_native(title: &str, directory: bool) -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut z = std::process::Command::new("zenity");
+        z.args(["--file-selection", "--title", title]);
+        if directory {
+            z.arg("--directory");
+        }
+        if let Ok(out) = z.output() {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !s.is_empty() {
+                    return Some(std::path::PathBuf::from(s));
+                }
+                return None;
+            }
+            return None;
+        }
+        let mut k = std::process::Command::new("kdialog");
+        k.args([
+            if directory {
+                "--getexistingdirectory"
+            } else {
+                "--getopenfilename"
+            },
+            ".",
+            "--title",
+            title,
+        ]);
+        if let Ok(out) = k.output() {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !s.is_empty() {
+                    return Some(std::path::PathBuf::from(s));
+                }
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (title, directory);
+        None
+    }
 }

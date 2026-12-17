@@ -137,6 +137,13 @@ pub fn show(app: &mut DashboardApp, ui: &mut egui::Ui) {
 
             ui.add_space(10.0);
 
+            // 1b. GPU Power Limits control
+            theme::card_frame().show(ui, |ui| {
+                crate::dashboard::setup::show_power_limits_body(app, ui, "hw_pwr");
+            });
+
+            ui.add_space(10.0);
+
             // 2. Live 120s scrolling charts (per GPU power + VRAM + util + CPU)
             theme::card_frame().show(ui, |ui| {
                 ui.strong("Real-Time Rolling Telemetry (Last 120s, 1 Hz)");

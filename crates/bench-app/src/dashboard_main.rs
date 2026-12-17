@@ -10,7 +10,7 @@ use std::sync::Arc;
 #[command(
     name = "llm-bench-dashboard",
     version,
-    about = "Native Rust desktop monitoring & analytics dashboard for local LLM benchmarks (SQLite WAL backed; runs remain CLI-triggered)"
+    about = "Native Rust desktop dashboard & benchmark runner for local LLMs (SQLite WAL backed; Linux Wayland/X11)"
 )]
 struct DashboardCli {
     /// Custom data directory (defaults to LLM_BENCH_DATA_DIR, ./benchmark-outputs if present, else XDG data dir)
@@ -20,6 +20,10 @@ struct DashboardCli {
     /// Initial benchmark run ID to display
     #[arg(long)]
     run_id: Option<String>,
+
+    /// Ollama server base URL (used for model discovery and Ollama runs in Run Setup)
+    #[arg(long, default_value = "http://127.0.0.1:11434")]
+    ollama_url: String,
 
     /// Auto-refresh interval in seconds when watching disk artifacts
     #[arg(long, default_value_t = 5)]
@@ -60,6 +64,7 @@ fn main() -> Result<()> {
         monitor,
         DashboardConfig {
             data_dir,
+            ollama_url: cli.ollama_url,
             initial_run_id: cli.run_id,
             refresh_secs: cli.refresh_secs.max(1),
             exit_after_frames: cli.exit_after_frames,

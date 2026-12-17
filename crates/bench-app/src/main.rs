@@ -1,4 +1,4 @@
-mod presets;
+pub(crate) use bench_app::presets;
 mod ui;
 
 use anyhow::{anyhow, Result};
@@ -276,6 +276,7 @@ fn main() -> Result<()> {
                 monitor,
                 DashboardConfig {
                     data_dir,
+                    ollama_url: cli.ollama_url,
                     initial_run_id: run_id,
                     refresh_secs: refresh_secs.max(1),
                     exit_after_frames,

@@ -5,22 +5,28 @@ pub mod hardware;
 pub mod if_eval;
 pub mod models;
 pub mod overview;
+pub mod setup;
 pub mod theme;
 
 use analytics::{AnalyticsMetric, AnalyticsSortCol, ScatterYAxis};
 use anyhow::Result;
 use bench_core::{
     file_fingerprint, open_in_file_manager, sync_all_runs_in_data_dir, sync_run_dir_to_store,
-    BenchmarkStore, DashboardRunData, HardwareEnvironment, IfEvalItemRecord, RunListEntry,
-    TelemetrySample,
+    BenchmarkStore, DashboardRunData, DiscoveredModel, HardwareEnvironment,
+    HarnessConfig, IfEvalItemRecord, ModelTarget, RunListEntry, TelemetrySample,
 };
-use bench_telemetry::HardwareMonitor;
+use bench_engines::ollama::discover_ollama_models;
+use bench_harness::{detect_harness_availability, discover_zed_external_agents};
+use bench_runner::{BenchmarkRunner, RunnerEvent};
+use bench_telemetry::{set_gpu_power_limit, GpuPowerLimits, HardwareMonitor};
 use coding::CodingVerifyFilter;
 use compare::CompareMode;
+use crate::presets::discover_preset_suites;
 use eframe::egui::{self, RichText};
 use if_eval::{IfLangFilter, IfSortCol, IfVerdictFilter};
 use models::{ModelDetailTab, ModelSourceFilter, RawConfigKind};
-use std::collections::{HashMap, VecDeque};
+use setup::{DraftEngineChoice, FilePickTarget, SetupState};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -30,6 +36,7 @@ use tokio::sync::mpsc;
 #[derive(Debug, Clone)]
 pub struct DashboardConfig {
     pub data_dir: PathBuf,
+    pub ollama_url: String,
     pub initial_run_id: Option<String>,
     pub refresh_secs: u64,
     /// Optional deterministic frame cap for automated headless/live smoke testing.
@@ -40,6 +47,7 @@ pub struct DashboardConfig {
 pub enum DashboardTab {
     #[default]
     Overview,
+    Setup,
     Models,
     Analytics,
     InstructionFollowing,
@@ -49,8 +57,9 @@ pub enum DashboardTab {
 }
 
 impl DashboardTab {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Overview,
+        Self::Setup,
         Self::Models,
         Self::Analytics,
         Self::InstructionFollowing,
@@ -62,6 +71,7 @@ impl DashboardTab {
     pub fn label(self) -> &'static str {
         match self {
             Self::Overview => "Overview",
+            Self::Setup => "Run Setup",
             Self::Models => "Models",
             Self::Analytics => "Analytics",
             Self::InstructionFollowing => "IF Eval (EN/VI)",
@@ -88,11 +98,20 @@ enum BgMessage {
         trial_id: String,
         samples: Vec<TelemetrySample>,
     },
+    OllamaDiscovered(std::result::Result<Vec<DiscoveredModel>, String>),
+    PowerLimitsLoaded(Vec<GpuPowerLimits>),
+    PowerLimitApplied(std::result::Result<String, String>),
+    FilePicked {
+        target: FilePickTarget,
+        path: PathBuf,
+    },
+    Runner(RunnerEvent),
 }
 
 pub struct DashboardApp {
     rt: Option<Arc<tokio::runtime::Runtime>>,
     store: Option<BenchmarkStore>,
+    monitor: Option<Arc<HardwareMonitor>>,
     pub data_dir: PathBuf,
     pub refresh_secs: u64,
     pub auto_refresh: bool,
@@ -177,11 +196,18 @@ pub struct DashboardApp {
     pub mod_raw_cache_key: Option<(String, String, RawConfigKind)>,
     pub mod_raw_cache_content: String,
 
-    // Hardware replay state
+    // Hardware replay & GPU power limit state
     pub hw_trial_search: String,
     pub hw_selected_trial_id: Option<String>,
     pub hw_replay_samples: Vec<TelemetrySample>,
     pub hw_replay_loading: bool,
+    pub power_limits: Vec<GpuPowerLimits>,
+    pub power_draft_w: BTreeMap<u32, u32>,
+    pub power_busy: bool,
+    pub power_status: String,
+
+    // Unified Run Setup & live execution state
+    pub setup: SetupState,
 }
 
 impl DashboardApp {
@@ -224,6 +250,21 @@ impl DashboardApp {
             });
         }
 
+        let saved_targets = store.load_saved_targets().unwrap_or_default();
+        let saved_harnesses = store.load_saved_harnesses().unwrap_or_default();
+        let saved_suites = store.load_saved_suites().unwrap_or_default();
+        let preset_suites = discover_preset_suites(&cfg.data_dir, None, &saved_suites);
+        let zed_agents = discover_zed_external_agents();
+        let setup = SetupState::new(
+            &cfg.data_dir,
+            cfg.ollama_url.clone(),
+            &env_snapshot.gpus,
+            saved_targets,
+            saved_harnesses,
+            preset_suites,
+            zed_agents,
+        );
+
         let (bg_tx, bg_rx) = mpsc::unbounded_channel();
         let mut app = Self::base_state(
             cfg,
@@ -233,10 +274,14 @@ impl DashboardApp {
             bg_rx,
             hw_rx,
             hw_poll_stop,
+            setup,
         );
         app.rt = Some(rt);
         app.store = Some(store);
+        app.monitor = Some(monitor);
         app.trigger_sync_and_reload(true);
+        app.trigger_refresh_power_limits();
+        app.trigger_ollama_discovery();
         app
     }
 
@@ -256,6 +301,7 @@ impl DashboardApp {
                 .and_then(|p| p.parent())
                 .unwrap_or(std::path::Path::new("."))
                 .to_path_buf(),
+            ollama_url: "http://127.0.0.1:11434".into(),
             initial_run_id: if snapshot.run_id.is_empty() {
                 None
             } else {
@@ -264,6 +310,15 @@ impl DashboardApp {
             refresh_secs: 60,
             exit_after_frames: None,
         };
+        let setup = SetupState::new(
+            &cfg.data_dir,
+            cfg.ollama_url.clone(),
+            &env_snapshot.gpus,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
         let mut app = Self::base_state(
             cfg,
             env_snapshot,
@@ -272,6 +327,7 @@ impl DashboardApp {
             bg_rx,
             hw_rx,
             Arc::new(AtomicBool::new(true)),
+            setup,
         );
         app.auto_refresh = false;
         app.runs = runs;
@@ -284,6 +340,7 @@ impl DashboardApp {
         app
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn base_state(
         cfg: DashboardConfig,
         env_snapshot: HardwareEnvironment,
@@ -292,10 +349,12 @@ impl DashboardApp {
         bg_rx: mpsc::UnboundedReceiver<BgMessage>,
         hw_rx: mpsc::UnboundedReceiver<TelemetrySample>,
         hw_poll_stop: Arc<AtomicBool>,
+        setup: SetupState,
     ) -> Self {
         Self {
             rt: None,
             store: None,
+            monitor: None,
             data_dir: cfg.data_dir,
             refresh_secs: cfg.refresh_secs.max(1),
             auto_refresh: true,
@@ -367,6 +426,11 @@ impl DashboardApp {
             hw_selected_trial_id: None,
             hw_replay_samples: Vec::new(),
             hw_replay_loading: false,
+            power_limits: Vec::new(),
+            power_draft_w: BTreeMap::new(),
+            power_busy: false,
+            power_status: String::new(),
+            setup,
         }
     }
 
@@ -501,6 +565,246 @@ impl DashboardApp {
         self.active_tab = DashboardTab::Models;
     }
 
+    pub fn trigger_ollama_discovery(&mut self) {
+        let Some(rt) = self.rt.clone() else { return };
+        if self.setup.discovery_busy {
+            return;
+        }
+        self.setup.discovery_busy = true;
+        let url = self.setup.ollama_url.trim().to_string();
+        self.setup.discovery_status = format!("Querying {}...", url);
+        let tx = self.bg_tx.clone();
+        rt.spawn(async move {
+            let res = discover_ollama_models(&url).await.map_err(|e| e.to_string());
+            let _ = tx.send(BgMessage::OllamaDiscovered(res));
+        });
+    }
+
+    pub fn trigger_refresh_power_limits(&mut self) {
+        let Some(rt) = self.rt.clone() else { return };
+        let tx = self.bg_tx.clone();
+        rt.spawn(async move {
+            if let Ok(limits) = tokio::task::spawn_blocking(bench_telemetry::query_gpu_power_limits).await {
+                let _ = tx.send(BgMessage::PowerLimitsLoaded(limits));
+            }
+        });
+    }
+
+    pub fn trigger_apply_power_limit(&mut self, gpu_index: u32, watts: u32) {
+        let Some(rt) = self.rt.clone() else { return };
+        if self.power_busy {
+            return;
+        }
+        self.power_busy = true;
+        self.power_status = format!("Applying {} W to GPU {} (awaiting authorization)...", watts, gpu_index);
+        let tx = self.bg_tx.clone();
+        rt.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || set_gpu_power_limit(gpu_index, watts))
+                .await
+                .map_err(|e| format!("Worker error: {}", e))
+                .and_then(|r| r.map_err(|e| e.to_string()));
+            let _ = tx.send(BgMessage::PowerLimitApplied(res));
+        });
+    }
+
+    pub fn trigger_file_pick(&mut self, target: FilePickTarget, title: &'static str, directory: bool) {
+        let Some(rt) = self.rt.clone() else { return };
+        let tx = self.bg_tx.clone();
+        rt.spawn(async move {
+            if let Ok(Some(path)) =
+                tokio::task::spawn_blocking(move || theme::pick_path_native(title, directory)).await
+            {
+                let _ = tx.send(BgMessage::FilePicked { target, path });
+            }
+        });
+    }
+
+    pub fn save_custom_target(&mut self, target: ModelTarget) {
+        if let Some(store) = &self.store {
+            if let Err(e) = store.save_config("model_target", &target.id, &target) {
+                self.setup.feedback = format!("Failed saving target: {}", e);
+                return;
+            }
+        }
+        let id = target.id.clone();
+        if let Some(slot) = self.setup.saved_targets.iter_mut().find(|t| t.id == id) {
+            *slot = target;
+        } else {
+            self.setup.saved_targets.push(target);
+        }
+        self.setup.selected_saved_ids.insert(id.clone());
+        self.setup.feedback = format!("Saved and selected target '{}'.", id);
+    }
+
+    pub fn delete_custom_target(&mut self, id: &str) {
+        if let Some(store) = &self.store {
+            let _ = store.delete_config("model_target", id);
+        }
+        self.setup.saved_targets.retain(|t| t.id != id);
+        self.setup.selected_saved_ids.remove(id);
+    }
+
+    pub fn save_custom_harness(&mut self, cfg: HarnessConfig) {
+        if let Some(store) = &self.store {
+            if let Err(e) = store.save_config("harness", &cfg.name, &cfg) {
+                self.setup.feedback = format!("Failed saving harness: {}", e);
+                return;
+            }
+        }
+        let name = cfg.name.clone();
+        if let Some(slot) = self.setup.harnesses.iter_mut().find(|h| h.name == name) {
+            *slot = cfg;
+        } else {
+            self.setup.harnesses.push(cfg);
+        }
+        self.setup.custom_harness_names.insert(name.clone());
+        self.setup.harness_availability = detect_harness_availability(&self.setup.harnesses);
+        self.setup.feedback = format!("Saved custom harness '{}'.", name);
+    }
+
+    pub fn delete_custom_harness(&mut self, name: &str) {
+        if let Some(store) = &self.store {
+            let _ = store.delete_config("harness", name);
+        }
+        self.setup.harnesses.retain(|h| h.name != name);
+        self.setup.custom_harness_names.remove(name);
+        self.setup.selected_harnesses.remove(name);
+        self.setup.harness_availability = detect_harness_availability(&self.setup.harnesses);
+    }
+
+    pub fn reload_preset_suites(&mut self) {
+        let saved = self
+            .store
+            .as_ref()
+            .and_then(|s| s.load_saved_suites().ok())
+            .unwrap_or_default();
+        self.setup.preset_suites = discover_preset_suites(
+            &self.data_dir,
+            Some(self.setup.vision_image_dir.as_str()),
+            &saved,
+        );
+        if !self
+            .setup
+            .preset_suites
+            .iter()
+            .any(|p| p.id == self.setup.selected_preset_id)
+        {
+            if let Some(first) = self.setup.preset_suites.first() {
+                self.setup.selected_preset_id = first.id.clone();
+            }
+        }
+    }
+
+    pub fn clone_catalog_into_setup(&mut self, slug: &str) {
+        let Some(cm) = self.snapshot.catalog_model(slug).cloned() else {
+            return;
+        };
+        let pinfo = self.snapshot.model_path_info(slug).cloned();
+        if let Some(t) = cm.temperature {
+            self.setup.temperature = t;
+        }
+        if let Some(p) = cm.top_p {
+            self.setup.top_p = p;
+        }
+        self.setup.top_k_str = cm.top_k.map(|v| v.to_string()).unwrap_or_default();
+        self.setup.min_p_str = cm.min_p.map(|v| v.to_string()).unwrap_or_default();
+        self.setup.repeat_penalty_str = cm.repeat_penalty.map(|v| v.to_string()).unwrap_or_default();
+        self.setup.presence_penalty_str = cm.presence_penalty.map(|v| v.to_string()).unwrap_or_default();
+        if let Some(ctx) = cm.ctx_size {
+            self.setup.llama_ctx = ctx;
+        }
+        if let Some(kv) = cm.kv_cache_type.clone() {
+            self.setup.llama_ctk = kv.clone();
+            self.setup.llama_ctv = kv;
+        }
+        self.setup.llama_extra_args = cm.llama_extra_args.join(" ");
+        self.setup.ollama_modelfile_directives = cm.ollama_modelfile_directives.join("\n");
+
+        if let Some(info) = pinfo {
+            if info.is_ollama_only {
+                let tag = cm.ollama_tag.unwrap_or_else(|| slug.to_string());
+                self.setup.selected_ollama_models.insert(tag.clone());
+                self.setup.feedback = format!("Selected Ollama model '{}' with catalog sampling.", tag);
+            } else {
+                self.setup.draft_engine = DraftEngineChoice::LlamaCpp;
+                self.setup.draft_label = cm.slug;
+                self.setup.draft_config_name = if cm.use_engine_defaults { "default".into() } else { "custom".into() };
+                self.setup.draft_gguf_path = info.primary_path;
+                self.setup.draft_mmproj_path = info.mmproj_path.unwrap_or_default();
+                self.setup.draft_spec_path = info.draft_path.unwrap_or_default();
+                self.setup.draft_vision = cm.supports_vision;
+                self.setup.feedback = format!(
+                    "Loaded '{}' into GGUF Target Builder — open '+ Add Local / External GGUF Target' and click Save.",
+                    slug
+                );
+            }
+        }
+    }
+
+    pub fn start_gui_benchmark(&mut self) {
+        if self.setup.is_running {
+            return;
+        }
+        let (Some(rt), Some(store), Some(monitor)) =
+            (self.rt.clone(), self.store.clone(), self.monitor.clone())
+        else {
+            self.setup.feedback = "Runtime/store unavailable.".into();
+            return;
+        };
+        let (plan, total_steps) = match self.setup.build_plan(&self.env_snapshot.gpus) {
+            Ok(v) => v,
+            Err(e) => {
+                self.setup.feedback = e.to_string();
+                return;
+            }
+        };
+
+        self.setup.is_running = true;
+        self.setup.cancel_flag = Arc::new(AtomicBool::new(false));
+        self.setup.progress_step = 0;
+        self.setup.progress_total = total_steps;
+        self.setup.active_run_id = None;
+        self.setup.live_stream_buf.clear();
+        self.setup.event_log.clear();
+        self.setup.feedback.clear();
+        self.setup.active_banner = format!("Starting benchmark ({} steps)...", total_steps);
+
+        let cancel = Arc::clone(&self.setup.cancel_flag);
+        let data_dir = self.data_dir.clone();
+        let bg_tx = self.bg_tx.clone();
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+
+        let fwd_tx = bg_tx.clone();
+        rt.spawn(async move {
+            while let Some(ev) = ev_rx.recv().await {
+                if fwd_tx.send(BgMessage::Runner(ev)).is_err() {
+                    break;
+                }
+            }
+        });
+
+        rt.spawn(async move {
+            let runner = BenchmarkRunner::new(store, monitor, data_dir);
+            if let Err(e) = runner.execute_plan(&plan, cancel, Some(ev_tx.clone())).await {
+                let _ = ev_tx.send(RunnerEvent::Status {
+                    message: format!("Benchmark error: {}", e),
+                });
+                let _ = ev_tx.send(RunnerEvent::RunFinished {
+                    run_id: String::new(),
+                    status: "failed".into(),
+                });
+            }
+        });
+    }
+
+    pub fn cancel_gui_benchmark(&mut self) {
+        if self.setup.is_running {
+            self.setup.cancel_flag.store(true, Ordering::Relaxed);
+            self.setup.active_banner = "Cancellation requested — waiting for active step to unwind...".into();
+            self.setup.push_log("Cancellation requested by user.".into());
+        }
+    }
+
     pub fn select_if_model(&mut self, model_slug: String, engine: String) {
         self.if_selected_key = Some((model_slug.clone(), engine.clone()));
         self.if_selected_prompt_id = None;
@@ -616,6 +920,13 @@ impl DashboardApp {
                     } else {
                         format!("{} ({})", sync_note, snapshot.loaded_at_utc)
                     };
+                    // Reset Analytics suite filter if the loaded run has no jobs matching it
+                    if self.an_filter_suite != "all"
+                        && !snapshot.jobs.is_empty()
+                        && !snapshot.jobs.iter().any(|j| j.suite == self.an_filter_suite)
+                    {
+                        self.an_filter_suite = "all".into();
+                    }
                     self.snapshot = *snapshot;
                 }
                 BgMessage::SyncError(err) => {
@@ -638,6 +949,113 @@ impl DashboardApp {
                         self.hw_replay_samples = samples;
                         self.hw_replay_loading = false;
                     }
+                }
+                BgMessage::OllamaDiscovered(res) => {
+                    self.setup.discovery_busy = false;
+                    match res {
+                        Ok(list) => {
+                            self.setup.discovery_status = format!("Found {} Ollama model(s)", list.len());
+                            self.setup.discovered_models = list;
+                        }
+                        Err(e) => {
+                            self.setup.discovery_status = format!("Ollama unavailable: {}", e);
+                        }
+                    }
+                }
+                BgMessage::PowerLimitsLoaded(limits) => {
+                    for l in &limits {
+                        if let Some(cur) = l.current_limit_w {
+                            self.power_draft_w.entry(l.index).or_insert_with(|| cur.round() as u32);
+                        }
+                    }
+                    self.power_limits = limits;
+                }
+                BgMessage::PowerLimitApplied(res) => {
+                    self.power_busy = false;
+                    match res {
+                        Ok(msg) => {
+                            self.power_status = msg;
+                            self.trigger_refresh_power_limits();
+                        }
+                        Err(e) => {
+                            self.power_status = e;
+                        }
+                    }
+                }
+                BgMessage::FilePicked { target, path } => {
+                    let s = path.to_string_lossy().into_owned();
+                    match target {
+                        FilePickTarget::DraftGguf => self.setup.draft_gguf_path = s,
+                        FilePickTarget::DraftMmproj => self.setup.draft_mmproj_path = s,
+                        FilePickTarget::DraftSpec => self.setup.draft_spec_path = s,
+                        FilePickTarget::VisionDir => {
+                            self.setup.vision_image_dir = s;
+                            self.reload_preset_suites();
+                        }
+                        FilePickTarget::CustomSuiteToml => self.setup.custom_toml_path = s,
+                    }
+                }
+                BgMessage::Runner(ev) => self.handle_runner_event(ev),
+            }
+        }
+    }
+
+    fn handle_runner_event(&mut self, ev: RunnerEvent) {
+        match ev {
+            RunnerEvent::RunStarted { run_id, total_steps } => {
+                self.setup.progress_total = total_steps;
+                self.setup.active_run_id = Some(run_id.clone());
+                self.setup.active_banner = format!("Running {} ({} steps)", run_id, total_steps);
+                self.setup.push_log(format!("Run {} started ({} steps)", run_id, total_steps));
+            }
+            RunnerEvent::Status { message } => {
+                self.setup.active_banner = message.clone();
+                self.setup.push_log(message);
+            }
+            RunnerEvent::TrialStarted {
+                step_index,
+                total_steps,
+                model_id,
+                config_name,
+                harness_name,
+                prompt_title,
+                is_warmup,
+            } => {
+                self.setup.progress_step = step_index;
+                self.setup.progress_total = total_steps;
+                self.setup.live_stream_buf.clear();
+                let tag = if is_warmup { " [WARMUP]" } else { "" };
+                let msg = format!(
+                    "[{}/{}] {} ({}) via {} -> {}{}",
+                    step_index, total_steps, model_id, config_name, harness_name, prompt_title, tag
+                );
+                self.setup.active_banner = msg.clone();
+                self.setup.push_log(msg);
+            }
+            RunnerEvent::StreamDelta { text } => {
+                self.setup.append_stream(&text);
+            }
+            RunnerEvent::TrialCompleted { trial } => {
+                self.setup.push_log(format!(
+                    "  -> {:?} | {:.1} dec t/s | {:.0} pre t/s | TTFT {:.0}ms | VRAM {:.0} MiB",
+                    trial.status,
+                    trial.metrics.decode_tps,
+                    trial.metrics.prefill_tps,
+                    trial.metrics.ttft_ms,
+                    trial.telemetry.total_vram_peak_mib
+                ));
+                if let Some(err) = &trial.error_message {
+                    self.setup.push_log(format!("  !! ERROR: {}", err));
+                }
+            }
+            RunnerEvent::RunFinished { run_id, status } => {
+                self.setup.is_running = false;
+                self.setup.active_banner = format!("Run {} finished ({})", run_id, status);
+                self.setup.push_log(self.setup.active_banner.clone());
+                self.setup.run_name = format!("gui-bench-{}", chrono::Local::now().format("%m%d-%H%M"));
+                if !run_id.is_empty() {
+                    self.selected_run_id = Some(run_id.clone());
+                    self.select_run(run_id);
                 }
             }
         }
@@ -714,7 +1132,13 @@ impl DashboardApp {
                     }
 
                     // Mini progress badge
-                    if let Some(meta) = &self.snapshot.meta {
+                    if self.setup.is_running {
+                        let txt = format!(
+                            "RUNNING {}/{}",
+                            self.setup.progress_step, self.setup.progress_total
+                        );
+                        theme::badge(ui, &txt, theme::ACCENT_CYAN);
+                    } else if let Some(meta) = &self.snapshot.meta {
                         let done = self.snapshot.jobs.len();
                         let planned = (meta.total_planned_jobs as usize).max(done);
                         let is_done = planned > 0 && done >= planned;
@@ -816,7 +1240,7 @@ impl DashboardApp {
                     );
                     ui.separator();
                     ui.label(
-                        RichText::new("Read-only monitor\nTrigger runs via CLI")
+                        RichText::new("Dashboard & Runner\nGUI + CLI supported")
                             .small()
                             .color(theme::TEXT_MUTED),
                     );
@@ -832,6 +1256,7 @@ impl DashboardApp {
             )
             .show(ctx, |ui| match self.active_tab {
                 DashboardTab::Overview => overview::show(self, ui),
+                DashboardTab::Setup => setup::show(self, ui),
                 DashboardTab::Models => models::show(self, ui),
                 DashboardTab::Analytics => analytics::show(self, ui),
                 DashboardTab::InstructionFollowing => if_eval::show(self, ui),
@@ -845,6 +1270,9 @@ impl DashboardApp {
 impl eframe::App for DashboardApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.hw_poll_stop.store(true, Ordering::Relaxed);
+        if self.setup.is_running {
+            self.setup.cancel_flag.store(true, Ordering::Relaxed);
+        }
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -870,6 +1298,8 @@ impl eframe::App for DashboardApp {
             if self.frames_rendered >= cap {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
+        } else if self.setup.is_running {
+            ctx.request_repaint_after(Duration::from_millis(120));
         } else {
             ctx.request_repaint_after(Duration::from_millis(500));
         }
@@ -888,7 +1318,9 @@ pub fn launch_dashboard(
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1480.0, 940.0])
             .with_min_inner_size([1080.0, 680.0])
-            .with_title("llm-bench — Benchmark Monitoring Dashboard"),
+            .with_app_id("llm-bench-dashboard")
+            .with_icon(Arc::new(theme::app_window_icon()))
+            .with_title("LLM Bench Dashboard — Local LLM & Agentic Benchmark Suite"),
         ..Default::default()
     };
 
@@ -1259,6 +1691,37 @@ mod tests {
             let out = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
             assert!(!out.shapes.is_empty(), "Tab {:?} should emit shapes", tab);
         }
+
+        // Exercise Setup tab in active-running state + power limit controls + window icon
+        app.power_limits = vec![
+            GpuPowerLimits {
+                index: 0,
+                name: "Locked Laptop GPU".into(),
+                default_limit_w: Some(80.0),
+                supported: false,
+                ..Default::default()
+            },
+            GpuPowerLimits {
+                index: 1,
+                name: "NVIDIA GeForce RTX 3090".into(),
+                current_limit_w: Some(250.0),
+                default_limit_w: Some(350.0),
+                min_limit_w: Some(100.0),
+                max_limit_w: Some(400.0),
+                supported: true,
+                ..Default::default()
+            },
+        ];
+        app.setup.is_running = true;
+        app.setup.progress_step = 1;
+        app.setup.progress_total = 3;
+        app.setup.push_log("[1/3] running trial".into());
+        app.setup.append_stream("token stream ");
+        app.active_tab = DashboardTab::Setup;
+        let _ = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+        let icon = theme::app_window_icon();
+        assert_eq!(icon.width, 64);
+        assert_eq!(icon.rgba.len(), 64 * 64 * 4);
 
         // Exercise all 4 Models detail sub-tabs
         app.open_model_config("qwen-custom".into(), Some("llamacpp".into()));
